@@ -60,8 +60,10 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 	header := protocol.Header{
 		ProxyAddress: s.Server,
 		TlsConfig: &utls.Config{
-			ServerName:         s.Sni,
-			InsecureSkipVerify: s.Insecure || option.AllowInsecure,
+			// A certificate pin replaces CA validation as the trust anchor:
+			// the providers' certs are commonly legacy CN-only, which fails
+			// normal verification before VerifyPeerCertificate ever runs.
+			InsecureSkipVerify: s.Insecure || s.PinSHA256 != "" || option.AllowInsecure,
 		},
 		SNI:      s.Sni,
 		User:     s.User,
