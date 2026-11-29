@@ -5,6 +5,7 @@ package socks5
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 
@@ -154,10 +155,13 @@ func (pc *PktConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	copy(buf[3+tgtLen:], b)
 
 	n, err := pc.Conn.Write(buf)
-	if n > tgtLen+3 {
-		return n - tgtLen - 3, err
+	// A short write with a nil error means the transport truncated the
+	// datagram; reporting (0, nil) would tell the caller the packet was sent
+	// while nothing usable left the socket.
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
 	}
-	return 0, err
+	return max(0, min(n, len(buf))-3-tgtLen), err
 }
 
 // Close .

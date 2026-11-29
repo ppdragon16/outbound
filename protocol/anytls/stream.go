@@ -315,8 +315,13 @@ func (c *stream) SetWriteDeadline(t time.Time) error {
 type packetStream struct {
 	*stream
 
-	addr         netip.AddrPort
-	udpWriteAddr atomic.Bool
+	addr netip.AddrPort
+	// udpWriteAddr records that the first (addressed) frame was sent, so later
+	// packets use the address-less framing the server expects. Guarded by
+	// writeMu, and only set once that first write succeeded -- marking it
+	// before the write would pin a stream whose first frame failed to the
+	// wrong framing, which the server can never parse.
+	udpWriteAddr bool
 }
 
 func (ps *packetStream) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -419,7 +424,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	ps.writeMu.Lock()
 	defer ps.writeMu.Unlock()
 
-	if ps.udpWriteAddr.CompareAndSwap(false, true) {
+	if !ps.udpWriteAddr {
 		addr := ap.Addr()
 		var tgtAddrLen int
 		if addr.Is4() {
@@ -447,6 +452,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		if _, err := writeDataFrames(ps.session, ps.id, data, time.Time{}); err != nil {
 			return 0, err
 		}
+		ps.udpWriteAddr = true
 		return len(p), nil
 	}
 

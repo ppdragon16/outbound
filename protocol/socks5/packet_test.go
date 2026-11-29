@@ -2,6 +2,7 @@ package socks5
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
@@ -83,3 +84,61 @@ func TestReadFromAddrPortHappyPath(t *testing.T) {
 		t.Fatalf("payload length = %d, want 2", n)
 	}
 }
+
+// shortWriteConn accepts only part of every write and still reports success,
+// the way a UDP socket can when the datagram exceeds its send buffer.
+type shortWriteConn struct {
+	net.Conn
+	limit int
+}
+
+func (c *shortWriteConn) Write(p []byte) (int, error) {
+	if len(p) > c.limit {
+		return c.limit, nil
+	}
+	return len(p), nil
+}
+
+// TestWriteToAddrPortShortWriteIsAnError pins the fix for a silent truncation:
+// a short write with a nil error used to be reported as (0, nil), telling the
+// caller the datagram was sent when the header alone had left the socket.
+func TestWriteToAddrPortShortWriteIsAnError(t *testing.T) {
+	pc := &PktConn{Conn: &shortWriteConn{limit: 6}} // header is 3 + (1+4+2) = 10 bytes
+	payload := []byte("datagram")
+	n, err := pc.WriteToAddrPort(payload, netip.MustParseAddrPort("1.2.3.4:53"))
+	if err == nil {
+		t.Fatalf("short write reported success with n=%d", n)
+	}
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("err = %v, want io.ErrShortWrite", err)
+	}
+	if n != 0 {
+		t.Fatalf("n = %d, want 0 when the header alone did not fit", n)
+	}
+}
+
+// TestWriteToAddrPortFullWriteReportsPayloadLength keeps the happy path honest:
+// the returned count is the payload length, not the framed datagram's.
+func TestWriteToAddrPortFullWriteReportsPayloadLength(t *testing.T) {
+	var written []byte
+	pc := &PktConn{Conn: &captureConn{onWrite: func(p []byte) (int, error) {
+		written = append(written, p...)
+		return len(p), nil
+	}}}
+	payload := []byte("hello")
+	n, err := pc.WriteToAddrPort(payload, netip.MustParseAddrPort("1.2.3.4:53"))
+	if err != nil || n != len(payload) {
+		t.Fatalf("n=%d err=%v, want %d/nil", n, err, len(payload))
+	}
+	// RSV(2)+FRAG(1) + ATYP(1)+IPv4(4)+PORT(2) + payload
+	if want := 3 + 7 + len(payload); len(written) != want {
+		t.Fatalf("framed length = %d, want %d", len(written), want)
+	}
+}
+
+type captureConn struct {
+	net.Conn
+	onWrite func([]byte) (int, error)
+}
+
+func (c *captureConn) Write(p []byte) (int, error) { return c.onWrite(p) }
