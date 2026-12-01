@@ -47,9 +47,17 @@ func TestObfsReadFromAddrPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opc, ok := wrapPacketConn(inner, ob).(*obfsPacketConnUDP)
+	// A UDP-like inner now takes the OOB tier (it can be given a batch reader
+	// and its peer is addressable); both tiers expose the AddrPort fast path.
+	wrapped := wrapPacketConn(inner, ob)
+	opc, ok := wrapped.(interface {
+		ReadFromAddrPort([]byte) (int, netip.AddrPort, error)
+		WriteToAddrPort([]byte, netip.AddrPort) (int, error)
+		Close() error
+		SetReadDeadline(time.Time) error
+	})
 	if !ok {
-		t.Fatal("udp-like inner must produce obfsPacketConnUDP")
+		t.Fatalf("udp-like inner must expose the AddrPort fast path, got %T", wrapped)
 	}
 	defer opc.Close()
 

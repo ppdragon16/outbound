@@ -119,6 +119,11 @@ func xorKeyStream(dst, src []byte, key *[smKeyLen]byte) {
 	}
 }
 
+// Overhead is the salt prefixed to every packet.
+func (o *salamanderObfuscator) Overhead() int {
+	return smSaltLen
+}
+
 func (o *salamanderObfuscator) keyLocked(salt []byte) [smKeyLen]byte {
 	copy(o.keyInput[len(o.PSK):], salt[:smSaltLen])
 	return blake2b.Sum256(o.keyInput)
