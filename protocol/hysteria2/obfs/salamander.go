@@ -10,6 +10,7 @@
 package obfs
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"net"
@@ -74,9 +75,7 @@ func (o *salamanderObfuscator) Obfuscate(in, out []byte) int {
 	_, _ = o.RandSrc.Read(out[:smSaltLen])
 	key := o.keyLocked(out[:smSaltLen])
 	o.lk.Unlock()
-	for i, c := range in {
-		out[i+smSaltLen] = c ^ key[i%smKeyLen]
-	}
+	xorKeyStream(out[smSaltLen:], in, &key)
 	return outLen
 }
 
@@ -88,10 +87,36 @@ func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
 	o.lk.Lock()
 	key := o.keyLocked(in[:smSaltLen])
 	o.lk.Unlock()
-	for i, c := range in[smSaltLen:] {
-		out[i] = c ^ key[i%smKeyLen]
-	}
+	xorKeyStream(out, in[smSaltLen:], &key)
 	return outLen
+}
+
+// xorKeyStream writes src XOR keystream to dst, the keystream being key
+// repeated every smKeyLen bytes and phase-locked to the payload offset: dst[i]
+// = src[i] ^ key[i%smKeyLen]. dst must be at least len(src) long and is written
+// only within that range.
+//
+// Whole key blocks go through 64-bit words and the tail through bytes; both
+// produce identical output, so the wire format is unchanged. The Go compiler
+// does not vectorize the byte loop, which made it ~90% of the per-packet
+// obfuscation cost for a 1200-byte QUIC packet (the BLAKE2b block is ~130 ns,
+// the byte loop ~700 ns). The XOR is endianness-agnostic because the key and
+// the payload are read through the same word layout.
+func xorKeyStream(dst, src []byte, key *[smKeyLen]byte) {
+	k0 := binary.LittleEndian.Uint64(key[0:])
+	k1 := binary.LittleEndian.Uint64(key[8:])
+	k2 := binary.LittleEndian.Uint64(key[16:])
+	k3 := binary.LittleEndian.Uint64(key[24:])
+	i := 0
+	for ; i+smKeyLen <= len(src); i += smKeyLen {
+		binary.LittleEndian.PutUint64(dst[i:], binary.LittleEndian.Uint64(src[i:])^k0)
+		binary.LittleEndian.PutUint64(dst[i+8:], binary.LittleEndian.Uint64(src[i+8:])^k1)
+		binary.LittleEndian.PutUint64(dst[i+16:], binary.LittleEndian.Uint64(src[i+16:])^k2)
+		binary.LittleEndian.PutUint64(dst[i+24:], binary.LittleEndian.Uint64(src[i+24:])^k3)
+	}
+	for ; i < len(src); i++ {
+		dst[i] = src[i] ^ key[i%smKeyLen]
+	}
 }
 
 func (o *salamanderObfuscator) keyLocked(salt []byte) [smKeyLen]byte {
