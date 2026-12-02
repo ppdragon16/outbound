@@ -1,6 +1,7 @@
 package socks5
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -142,3 +143,44 @@ type captureConn struct {
 }
 
 func (c *captureConn) Write(p []byte) (int, error) { return c.onWrite(p) }
+
+// TestReadFromAddrPortOversizedReplyIsDropped pins the oversized-reply
+// contract: a datagram whose payload does not fit the caller's buffer must be
+// reported as a dropped datagram with io.ErrShortBuffer, never relayed
+// truncated. A kernel recvfrom or a transport queue copy silently cuts to the
+// buffer size, and a cut SOCKS UDP header still parses, so the old
+// read-into-the-caller's-buffer path delivered a short payload as success.
+func TestReadFromAddrPortOversizedReplyIsDropped(t *testing.T) {
+	payload := bytes.Repeat([]byte{0xAB}, 4096)
+	// RSV 0 0, FRAG 0, ATYP 1, 1.2.3.4, port 53, payload.
+	wire := []byte{0, 0, 0, 1, 1, 2, 3, 4, 0, 53}
+	wire = append(wire, payload...)
+
+	pc := &PktConn{Conn: &readStubConn{data: wire}}
+	small := make([]byte, 256)
+	n, ap, err := pc.ReadFromAddrPort(small)
+	if err == nil {
+		t.Fatalf("oversized reply returned success with n=%d", n)
+	}
+	if !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("err = %v, want io.ErrShortBuffer", err)
+	}
+	var dropped *netproxy.ErrDatagramDropped
+	if !errors.As(err, &dropped) {
+		t.Fatalf("err = %v, must carry the datagram-dropped contract", err)
+	}
+	if ap != netip.MustParseAddrPort("1.2.3.4:53") {
+		t.Fatalf("addr = %v, want 1.2.3.4:53", ap)
+	}
+
+	// A reply that fits is still delivered whole.
+	pc = &PktConn{Conn: &readStubConn{data: wire}}
+	big := make([]byte, 8192)
+	n, _, err = pc.ReadFromAddrPort(big)
+	if err != nil {
+		t.Fatalf("ReadFromAddrPort: %v", err)
+	}
+	if n != len(payload) || !bytes.Equal(big[:n], payload) {
+		t.Fatalf("payload length = %d, want %d", n, len(payload))
+	}
+}

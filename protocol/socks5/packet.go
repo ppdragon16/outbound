@@ -68,12 +68,25 @@ func (pc *PktConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	return n, net.UDPAddrFromAddrPort(ap), err
 }
 
+// maxUDPWireSize covers the full 16-bit length a UDP underlay can deliver.
+const maxUDPWireSize = 1<<16 - 1
+
 func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	if len(b) < 22 {
 		return 0, netip.AddrPort{}, errors.New("buffer too small")
 	}
 
-	n, err := pc.Conn.Read(b)
+	// Receive the whole datagram before parsing. The underlay may silently
+	// truncate an oversized reply to len(b) (a kernel recvfrom or a transport
+	// queue copy does not report the cut), and a cut SOCKS UDP header still
+	// parses, so reading straight into b would deliver a short payload as
+	// success. (Port of olicesx/outbound, the oversized-reply contract.)
+	wire := b
+	if len(b) < maxUDPWireSize {
+		wire = pool.GetBuffer(maxUDPWireSize)
+		defer pool.PutBuffer(wire)
+	}
+	n, err := pc.Conn.Read(wire)
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
@@ -91,23 +104,24 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	// FRAG != 0 marks one fragment of a datagram we never reassembled: its
 	// payload is not self-contained, so drop it instead of delivering a
 	// partial datagram as if it were whole.
-	if b[2] != 0 {
+	wire = wire[:n]
+	if wire[2] != 0 {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("fragmented SOCKS UDP datagrams are not supported"))
 	}
 
-	atyp := b[3]
+	atyp := wire[3]
 	var addr netip.Addr
 	var portOffset int
 
 	switch atyp {
 	case 0x01: // IPv4
 		var ip [4]byte
-		copy(ip[:], b[4:8])
+		copy(ip[:], wire[4:8])
 		addr = netip.AddrFrom4(ip)
 		portOffset = 8
 	case 0x04: // IPv6
 		var ip [16]byte
-		copy(ip[:], b[4:20])
+		copy(ip[:], wire[4:20])
 		addr = netip.AddrFrom16(ip)
 		portOffset = 20
 	case 0x03: // Domain
@@ -116,14 +130,21 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("unknown address type"))
 	}
 
-	port := binary.BigEndian.Uint16(b[portOffset : portOffset+2])
+	port := binary.BigEndian.Uint16(wire[portOffset : portOffset+2])
 	ap := netip.AddrPortFrom(addr, port)
 
 	dataOffset := portOffset + 2
 	if n < dataOffset {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("invalid packet structure"))
 	}
-	return copy(b, b[dataOffset:n]), ap, nil
+	payload := wire[dataOffset:n]
+	if len(payload) > len(b) {
+		// The datagram was consumed, so the next read sees the next one: only
+		// this reply is lost, and the caller drops it instead of relaying a
+		// truncated payload.
+		return 0, ap, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	return copy(b, payload), ap, nil
 }
 
 func (pc *PktConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
