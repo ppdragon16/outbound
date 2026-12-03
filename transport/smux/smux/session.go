@@ -287,9 +287,19 @@ func (s *Session) Close() error {
 		return io.ErrClosedPipe
 	}
 
+	// Tear down every stream and drain its buffer ring. sessionClose only
+	// closes the die channel; the queued PSH frames are pool buffers that
+	// would otherwise be dropped to the GC (a session at its 256 KiB stream
+	// buffer limit leaks that much per stream). The normal stream-close path
+	// recycles them through streamClosed; a session teardown never went
+	// through it, which is a silent pool leak on every dead multiplexed
+	// session (dialer abort, update-sub, idle close).
 	s.streamLock.Lock()
-	for k := range s.streams {
-		s.streams[k].sessionClose()
+	for k, stream := range s.streams {
+		stream.sessionClose()
+		delete(s.streams, k)
+		// Lock order streamLock -> bufferLock matches streamClosed.
+		_ = stream.recycleTokens()
 	}
 	s.streamLock.Unlock()
 	return s.conn.Close()
