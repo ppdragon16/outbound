@@ -68,7 +68,13 @@ type Conn struct {
 	userUUID    []byte
 
 	tlsConn net.Conn
-	input   *bytes.Reader
+	// closeConn is the conn the vision wrapper actually owns: the terminal
+	// TLS/REALITY conn handed to NewConn. c.Conn is only that conn's raw
+	// socket (tlsConn.NetConn()), so a Close promoted from it skipped the uTLS
+	// Close that recycles the pooled ClientHello and raw-input buffers — one
+	// 512B-class and one 1KiB-class buffer leaked per Vision connection.
+	closeConn net.Conn
+	input     *bytes.Reader
 	// rawInput is the underlay's buffered raw input. The utls fork exposes it
 	// as a pooled BytesBuffer interface rather than *bytes.Buffer, so it is
 	// kept as a small read-only interface: the unsafe *bytes.Buffer cast this
@@ -116,6 +122,18 @@ func (vc *Conn) Read(b []byte) (int, error) {
 // CloseWrite half-closes the write side. In direct-copy mode the FIN goes
 // straight to the underlay TCP socket; otherwise it is forwarded through the
 // vless overlay conn.
+// Close closes the terminal conn Vision unwrapped rather than the raw socket
+// held in vc.Conn, so the TLS layer releases its pooled buffers.
+func (vc *Conn) Close() error {
+	if vc.closeConn != nil {
+		return vc.closeConn.Close()
+	}
+	if vc.Conn != nil {
+		return vc.Conn.Close()
+	}
+	return nil
+}
+
 func (vc *Conn) CloseWrite() error {
 	vc.muWrite.Lock()
 	defer vc.muWrite.Unlock()

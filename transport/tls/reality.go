@@ -340,7 +340,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		{
 			err = uConn.BuildHandshakeState()
 			if err != nil {
-				c.Close()
+				_ = uConn.Close()
 				return nil, err
 			}
 			hello := uConn.HandshakeState.Hello
@@ -359,28 +359,34 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			ecdheKey := realityECDHEKey(&uConn.HandshakeState)
 			if ecdheKey == nil {
 				if retry >= realityHelloAttempts {
-					c.Close()
+					_ = uConn.Close()
 					return nil, fmt.Errorf("REALITY: fingerprint %s %s does not provide a usable TLS 1.3 key share", x.fingerprint.Client, x.fingerprint.Version)
 				}
-				c.Close()
+				_ = uConn.Close()
 				retry++
 				goto retryHandshake // rebuild the hello with a fresh key share
 			}
 			uConn.AuthKey, _ = ecdheKey.ECDH(x.publicKey)
 			if uConn.AuthKey == nil {
-				c.Close()
+				_ = uConn.Close()
 				return nil, errors.New("REALITY: SharedKey == nil")
 			}
 			if _, err := hkdf.New(sha256.New, uConn.AuthKey, hello.Random[:20], []byte("REALITY")).Read(uConn.AuthKey); err != nil {
-				c.Close()
+				_ = uConn.Close()
 				return nil, err
 			}
 			if err := realitySealAuth(hello, uConn.AuthKey); err != nil {
-				c.Close()
+				_ = uConn.Close()
 				return nil, err
 			}
 		}
 		if err := uConn.HandshakeContext(ctx); err != nil {
+			// A timed-out or rejected handshake used to return without closing
+			// anything: the underlay socket stayed open and the pooled
+			// ClientHello buffer the uTLS fork keeps in HandshakeState never
+			// went back to the pool (one class-sized buffer per failed check,
+			// the largest single source of the 512B bucket's in-use growth).
+			_ = uConn.Close()
 			return nil, err
 		}
 		if !uConn.Verified {
@@ -392,7 +398,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			if !retryHybrid && (hybridHello || time.Now().Unix() >= x.pqRetryAfter.Load()) {
 				retryHybrid = true
 				hybridHello = !hybridHello
-				_ = c.Close()
+				// Close through the uTLS conn, not just the underlay: the
+				// abandoned uConn also holds the pooled ClientHello buffer.
+				_ = uConn.Close()
 				// retryHandshake sits before the dial in this tree, so the
 				// retry dials a fresh underlay; the close above prevents the
 				// old one from leaking.

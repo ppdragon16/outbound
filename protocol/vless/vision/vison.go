@@ -79,6 +79,7 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 	var t reflect.Type
 	var p unsafe.Pointer
 	typed := false
+	c.closeConn = ic
 	if tlsConn, ok := ic.(*utls.Conn); ok {
 		c.Conn = tlsConn.NetConn()
 		c.tlsConn = tlsConn
