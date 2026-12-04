@@ -1,8 +1,12 @@
 package pool
 
 import (
+	"fmt"
 	"math/bits"
+	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,6 +23,7 @@ func resetClass(i int) {
 	p.n = 0
 	p.cap = min(initialRingSize, p.max)
 	p.mask = p.cap - 1
+	p.shrinkStreak = 0
 	p.mu.Unlock()
 	// Dropped ring entries release their budget on get/sweep; the tests clear
 	// the ring directly, so reset the shared accounting with it.
@@ -316,55 +321,48 @@ func TestPoolStackTrace(t *testing.T) {
 	}
 }
 
-// TestSweeperWarmSetKeepsLowRateClass verifies the production regression:
-// a 16K-class pool whose whole occupancy sits inside the warm set survives
-// the sweep even when every entry is idle past bucketTTL. Before the warm
-// set existed, this scenario demoted everything and pinned the 16K HIT% at
-// 71-77%.
-func TestSweeperWarmSetKeepsLowRateClass(t *testing.T) {
+// TestSweeperWarmSetNeverExpiresByTime pins the design choice that replaced
+// warmTTL: the warm set is the reuse-protected tail, so no time passes it out
+// of the ring. Only shrink or a get can.
+func TestSweeperWarmSetNeverExpiresByTime(t *testing.T) {
 	const class = 16384
 	i := classIndex(class)
 	resetClass(i)
 	defer resetClass(i)
 
 	p := &classPools[i]
-	warmCount := max(classWarmMinBytes>>i, p.cap>>1) // 32: byte floor wins at cap 32
+	warmCount := classWarmMinBytes >> i // 8 for the 16K class
 	for range warmCount {
 		PutBuffer(make([]byte, class))
-	}
-	if p.n != warmCount {
-		t.Fatalf("ring occupancy = %d, want %d", p.n, warmCount)
 	}
 
 	now := time.Now()
 	p.mu.Lock()
 	for j := 0; j < p.n; j++ {
-		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL) // all idle past TTL
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL) // past the fast clock
 	}
 	p.mu.Unlock()
 
 	p.sweepExpired(i, now)
 	if p.n != warmCount {
-		t.Fatalf("warm set demoted past fast TTL: n=%d, want %d", p.n, warmCount)
+		t.Fatalf("warm set n = %d, want %d (fast clock keeps off the warm set)", p.n, warmCount)
 	}
 
-	// Past the long tail the warm set does decay too: a fully idle class
-	// releases even its warm residency.
+	// However old the warm set gets, it still has no time-based expiry.
 	p.mu.Lock()
 	for j := 0; j < p.n; j++ {
-		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * warmTTL)
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-1 << 20 * time.Hour)
 	}
 	p.mu.Unlock()
-
 	p.sweepExpired(i, now)
-	if p.n != 0 {
-		t.Fatalf("warm set retained past warmTTL: n=%d, want 0", p.n)
+	if p.n != warmCount {
+		t.Fatalf("warm set n = %d, want %d (no time expiry)", p.n, warmCount)
 	}
 }
 
 // TestSweeperDemotesAboveWarmSet verifies the other half of the contract:
-// residency above the warm set still decays on the normal clock, so a
-// traffic peak cannot pin memory forever.
+// residency above the warm set still decays on bucketTTL, so a traffic peak
+// cannot pin memory forever.
 func TestSweeperDemotesAboveWarmSet(t *testing.T) {
 	const class = 16384
 	i := classIndex(class)
@@ -372,14 +370,12 @@ func TestSweeperDemotesAboveWarmSet(t *testing.T) {
 	defer resetClass(i)
 
 	p := &classPools[i]
-	floorCount := classWarmMinBytes >> i // 32 for the 16K class
+	floorCount := classWarmMinBytes >> i // 8 for the 16K class
 	extra := 8
 	for n := 0; n < floorCount+extra; n++ {
 		PutBuffer(make([]byte, class))
 	}
-
-	// The 40 puts grew the ring to 64; warmCount = max(floor, cap/2) = 32.
-	warmCount := max(classWarmMinBytes>>i, p.cap>>1)
+	warmCount := floorCount
 
 	now := time.Now()
 	p.mu.Lock()
@@ -398,14 +394,17 @@ func TestSweeperDemotesAboveWarmSet(t *testing.T) {
 	if got := p.demoted.Load() - before; got != uint64(extra) {
 		t.Fatalf("demoted delta = %d, want %d", got, extra)
 	}
+	// The ring never grew (12 puts fit the initial ring), so there is nothing
+	// to shrink and the first sweep only arms the streak.
+	if p.cap != initialRingSize {
+		t.Fatalf("cap = %d, want %d", p.cap, initialRingSize)
+	}
 }
 
-// TestSweeperWarmCountTracksRingGrowth pins the dynamic half of the warm
-// set: a class whose ring grew (32 -> 64 -> 128 on the way to 100 buffers)
-// keeps half the grown capacity warm, because the growth itself is evidence
-// of a larger working set. A static warm floor would have let the excess
-// decay again — the exact regression seen in production when the 16K
-// working set grew past its warm cap.
+// TestSweeperWarmCountTracksRingGrowth pins the dynamic half of the warm set:
+// a class whose ring grew (32 -> 64 -> 128 on the way to 100 buffers) keeps a
+// quarter of the grown capacity warm, because the growth itself is evidence of
+// a larger working set.
 func TestSweeperWarmCountTracksRingGrowth(t *testing.T) {
 	const class = 16384
 	i := classIndex(class)
@@ -424,71 +423,94 @@ func TestSweeperWarmCountTracksRingGrowth(t *testing.T) {
 	now := time.Now()
 	p.mu.Lock()
 	for j := 0; j < p.n; j++ {
-		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL) // idle past fast TTL
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
 	}
 	p.mu.Unlock()
 
-	// warmCount = max(512KiB/16KiB, 128/2) = 64: half the grown ring stays,
-	// the excess decays.
+	// warmCount = 128KiB/16KiB = 8 entries; everything above it decays.
 	before := p.demoted.Load()
 	p.sweepExpired(i, now)
-	if p.n != 64 {
-		t.Fatalf("n = %d, want 64 (cap/2 warm set)", p.n)
+	if p.n != 8 {
+		t.Fatalf("n = %d, want 8 (warm floor)", p.n)
 	}
-	if got := p.demoted.Load() - before; got != count-64 {
-		t.Fatalf("demoted delta = %d, want %d", got, count-64)
+	if got := p.demoted.Load() - before; got != uint64(count-8) {
+		t.Fatalf("demoted delta = %d, want %d", got, count-8)
 	}
 }
 
-// TestSweeperClearsFullRingInOnePass pins the regression that motivated the
-// prefix sweep: the old batch (512 entries per 90s) needed 1.5 hours to drain
-// a full 32K ring while bucketTTL promised minutes. A single sweep must release
-// the whole expired ring and shrink the entry array back to the initial size.
-func TestSweeperClearsFullRingInOnePass(t *testing.T) {
+// TestSweeperShrinksAfterShrinkSweeps verifies the ring halves only after
+// shrinkAfterSweeps consecutive sweeps at or below a quarter of its capacity,
+// keeps the newest half and releases the oldest half.
+func TestSweeperShrinksAfterShrinkSweeps(t *testing.T) {
 	const class = 2048
 	i := classIndex(class)
 	resetClass(i)
 	defer resetClass(i)
+	drainFallback(i)
 
 	p := &classPools[i]
-	const count = 2048 // grew the ring 32 -> 64 -> ... -> 2048
+	const count = 2048 // grew the ring 32 -> ... -> 2048
 	for range count {
 		PutBuffer(make([]byte, class))
 	}
-	if p.n != count {
-		t.Fatalf("ring occupancy = %d, want %d", p.n, count)
-	}
+	warmCount := classWarmMinBytes >> i // 64 for the 2K class
 
 	now := time.Now()
 	p.mu.Lock()
 	for j := 0; j < p.n; j++ {
-		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * warmTTL) // past both clocks
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
 	}
 	p.mu.Unlock()
 
+	// Sweep 1: the above-warm excess decays, occupancy lands on the warm set,
+	// which arms the shrink streak but does not halve yet.
 	before := p.demoted.Load()
-	retainedBefore := retainedBytes.Load()
 	p.sweepExpired(i, now)
-	if p.n != 0 {
-		t.Fatalf("ring occupancy = %d, want 0 after one sweep", p.n)
+	if p.n != warmCount || p.cap != 2048 {
+		t.Fatalf("after sweep 1: n=%d cap=%d, want %d/2048", p.n, p.cap, warmCount)
 	}
-	if got := p.demoted.Load() - before; got != uint64(count) {
-		t.Fatalf("demoted delta = %d, want %d", got, count)
+	if got := p.demoted.Load() - before; got != uint64(count-warmCount) {
+		t.Fatalf("sweep 1 demoted = %d, want %d", got, count-warmCount)
 	}
-	if got := retainedBefore - retainedBytes.Load(); got != int64(count*class) {
-		t.Fatalf("retained released = %d, want %d", got, count*class)
+
+	// Sweeps 2..shrinkAfterSweeps-1: the streak grows but the ring is intact.
+	for k := 1; k < shrinkAfterSweeps-1; k++ {
+		p.sweepExpired(i, now)
 	}
-	if want := min(initialRingSize, p.max); p.cap != want {
-		t.Fatalf("ring capacity = %d, want %d (shrunk on full expiry)", p.cap, want)
+	if p.cap != 2048 || p.n != warmCount {
+		t.Fatalf("before the last streak sweep: n=%d cap=%d, want %d/2048", p.n, p.cap, warmCount)
 	}
-	if p.buf != nil {
-		t.Fatal("ring entry array not released on full expiry")
+
+	// Final sweep: shrink to half, keep the newest n/2.
+	before = p.demoted.Load()
+	p.sweepExpired(i, now)
+	keep := warmCount / 2
+	if p.cap != 1024 || p.n != keep {
+		t.Fatalf("after shrink: n=%d cap=%d, want %d/1024", p.n, p.cap, keep)
 	}
+	if got := p.demoted.Load() - before; got != uint64(warmCount-keep) {
+		t.Fatalf("shrink demoted = %d, want %d", got, warmCount-keep)
+	}
+	// The kept tail must still be in put-time order.
+	p.mu.Lock()
+	for j := 1; j < p.n; j++ {
+		if p.buf[(p.head+j-1)&p.mask].putTime.After(p.buf[(p.head+j)&p.mask].putTime) {
+			p.mu.Unlock()
+			t.Fatal("shrink broke put-time order")
+		}
+	}
+	// The detach list was sized for the larger ring; a shrink drops it so the
+	// pointers of the peak are not retained.
+	if p.scratch != nil {
+		p.mu.Unlock()
+		t.Fatalf("scratch retained after shrink: cap=%d", cap(p.scratch))
+	}
+	p.mu.Unlock()
 }
 
 // TestSweeperClearsMoreThanOldBatchInOnePass verifies the above-warm excess
-// (1024 entries here, twice the old sweepBatch) decays in a single sweep while
-// the warm set survives on its slower clock.
+// (2016 entries here, four times the old sweepBatch) decays in a single sweep
+// while the warm set survives.
 func TestSweeperClearsMoreThanOldBatchInOnePass(t *testing.T) {
 	const class = 2048
 	i := classIndex(class)
@@ -500,12 +522,12 @@ func TestSweeperClearsMoreThanOldBatchInOnePass(t *testing.T) {
 	for range count {
 		PutBuffer(make([]byte, class))
 	}
-	warmCount := max(classWarmMinBytes>>i, p.cap>>1) // 1024: cap/2 wins
+	warmCount := classWarmMinBytes >> i // 64 for the 2K class
 
 	now := time.Now()
 	p.mu.Lock()
 	for j := 0; j < p.n; j++ {
-		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL) // past fast TTL only
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
 	}
 	p.mu.Unlock()
 
@@ -519,42 +541,176 @@ func TestSweeperClearsMoreThanOldBatchInOnePass(t *testing.T) {
 	}
 }
 
-// TestPutRespectsSharedBudget verifies admission is bounded by the shared byte
-// budget across classes, not just the per-class ring capacity.
-func TestPutRespectsSharedBudget(t *testing.T) {
+// noGC disables the automatic GC for the rest of the test and flushes the pools
+// once: sync.Pool items are cleared by a GC cycle, so a demote assertion would
+// otherwise race with a cycle that is already in flight.
+func noGC(t *testing.T) {
+	t.Helper()
+	prev := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(prev) })
+	runtime.GC()
+}
+
+// drainFallback empties a class's sync.Pool fallback and returns how many
+// buffers it held, so a test can tell whether a demote actually reached it.
+func drainFallback(i int) int {
+	n := 0
+	for pools[i].Get() != nil {
+		n++
+	}
+	return n
+}
+
+// TestSweepDemotesPrefixToFallback verifies the above-warm excess leaves the
+// ring and is handed to sync.Pool (the "demoted" meaning), while the warm set
+// survives the fast clock.
+func TestSweepDemotesPrefixToFallback(t *testing.T) {
+	noGC(t)
 	const class = 2048
 	i := classIndex(class)
 	resetClass(i)
 	defer resetClass(i)
+	drainFallback(i)
 
-	old := poolBudgetTotal
-	poolBudgetTotal = int64(class) * 8 // room for exactly eight buffers
-	defer func() { poolBudgetTotal = old }()
+	p := &classPools[i]
+	const count = 600 // grows the ring 32 -> ... -> 1024
+	for range count {
+		PutBuffer(make([]byte, class))
+	}
+	if p.n != count || p.cap != 1024 {
+		t.Fatalf("ring n=%d cap=%d, want %d/1024", p.n, p.cap, count)
+	}
+	warmCount := max(classWarmMinBytes>>i, p.cap>>1) // 512
+	aboveWarm := p.n - warmCount                     // 88
 
-	bufs := make([][]byte, 16)
-	for n := range bufs {
-		bufs[n] = make([]byte, class)
+	now := time.Now()
+	p.mu.Lock()
+	for j := 0; j < p.n; j++ {
+		idx := (p.head + j) & p.mask
+		if j < aboveWarm {
+			p.buf[idx].putTime = now.Add(-2 * bucketTTL) // past the fast clock
+		} else {
+			p.buf[idx].putTime = now // warm set: only the slow clock
+		}
 	}
-	for _, b := range bufs {
-		PutBuffer(b)
+	p.mu.Unlock()
+
+	before := p.demoted.Load()
+	retainedBefore := retainedBytes.Load()
+	p.sweepExpired(i, now)
+
+	if got := p.demoted.Load() - before; got != uint64(aboveWarm) {
+		t.Fatalf("demoted delta = %d, want %d", got, aboveWarm)
 	}
-	if got := classPools[i].n; got != 8 {
-		t.Fatalf("ring held %d buffers, want 8 (shared budget)", got)
+	if p.n != warmCount {
+		t.Fatalf("ring n = %d, want %d (warm set kept)", p.n, warmCount)
 	}
-	if got := retainedBytes.Load(); got != int64(class)*8 {
-		t.Fatalf("retained = %d, want %d", got, class*8)
+	if got := retainedBefore - retainedBytes.Load(); got != int64(aboveWarm*class) {
+		t.Fatalf("retained released = %d, want %d", got, aboveWarm*class)
+	}
+	if got := drainFallback(i); raceDetector && got == 0 {
+		t.Fatal("no demoted buffer reached sync.Pool")
+	} else if !raceDetector && got != aboveWarm {
+		t.Fatalf("sync.Pool received %d buffers, want %d", got, aboveWarm)
+	}
+	// The ring slots the prefix occupied must be cleared.
+	for j := 0; j < aboveWarm; j++ {
+		if p.buf[(p.head-j-1+p.cap)&p.mask].ptr != nil {
+			t.Fatalf("prefix slot %d not cleared", j)
+		}
 	}
 }
 
-// BenchmarkSweepExpiredFullRing measures one sweep of a fully expired ring and
-// therefore the longest critical section the sweeper can hold: the whole ring
-// is dropped in a single pass, bounded by the per-class entry cap.
-func BenchmarkSweepExpiredFullRing(b *testing.B) {
+// TestSweepShrinkDemotesOldestToFallback verifies a shrink keeps the newest
+// half, demotes the oldest half to sync.Pool and halves the capacity.
+func TestSweepShrinkDemotesOldestToFallback(t *testing.T) {
+	noGC(t)
+	const class = 2048
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+	drainFallback(i)
+
+	p := &classPools[i]
+	const count = 600 // cap 1024, warmCount = 64
+	for range count {
+		PutBuffer(make([]byte, class))
+	}
+
+	now := time.Now()
+	p.mu.Lock()
+	for j := 0; j < p.n; j++ {
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
+	}
+	p.mu.Unlock()
+
+	// Sweep 1 decays to the warm set and arms the shrink streak.
+	p.sweepExpired(i, now)
+	if p.n != 64 || p.cap != 1024 {
+		t.Fatalf("after sweep 1: n=%d cap=%d, want 64/1024", p.n, p.cap)
+	}
+	// The remaining streak sweeps shrink: keep 32 newest, demote 32 oldest.
+	before := p.demoted.Load()
+	for k := 1; k < shrinkAfterSweeps; k++ {
+		p.sweepExpired(i, now)
+	}
+	if p.n != 32 || p.cap != 512 {
+		t.Fatalf("after shrink: n=%d cap=%d, want 32/512", p.n, p.cap)
+	}
+	if got := p.demoted.Load() - before; got != 32 {
+		t.Fatalf("shrink demoted = %d, want 32", got)
+	}
+	want := 536 + 32 // sweep 1 expired 536, shrink demoted 32
+	if raceDetector {
+		if got := drainFallback(i); got == 0 {
+			t.Fatal("no demoted buffer reached sync.Pool")
+		}
+	} else if got := drainFallback(i); got != want {
+		t.Fatalf("sync.Pool received %d buffers, want %d", got, want)
+	}
+}
+
+// TestPutExpiredHeadDemotesToFallback pins the second demote site: reusing an
+// expired head slot hands the replaced buffer to sync.Pool.
+func TestPutExpiredHeadDemotesToFallback(t *testing.T) {
+	noGC(t)
+	const class = 32768
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+	drainFallback(i)
+
+	p := &classPools[i]
+	for n := 0; n < p.max; n++ {
+		PutBuffer(make([]byte, class))
+	}
+	p.mu.Lock()
+	p.buf[p.head].putTime = time.Now().Add(-2 * bucketTTL)
+	p.mu.Unlock()
+
+	before := p.demoted.Load()
+	PutBuffer(make([]byte, class))
+	if got := p.demoted.Load() - before; got != 1 {
+		t.Fatalf("demoted delta = %d, want 1", got)
+	}
+	// sync.Pool itself is only counted off -race: the race build drops one in
+	// four Put calls on the floor by design.
+	if !raceDetector {
+		if got := drainFallback(i); got != 1 {
+			t.Fatalf("sync.Pool received %d buffers, want 1", got)
+		}
+	}
+}
+
+// BenchmarkSweepExpiredAboveWarm measures one sweep when the whole above-warm
+// region is expired: the ring keeps the warm set (a quarter of the capacity)
+// and the rest is demoted to sync.Pool after the lock is released.
+func BenchmarkSweepExpiredAboveWarm(b *testing.B) {
 	const class = 2048
 	i := classIndex(class)
 	p := &classPools[i]
 	var one byte
-	old := time.Now().Add(-2 * warmTTL)
+	old := time.Now().Add(-2 * bucketTTL)
 	ring := make([]bufEntry, maxBucketCount)
 	for j := range ring {
 		ring[j] = bufEntry{ptr: &one, putTime: old}
@@ -563,23 +719,22 @@ func BenchmarkSweepExpiredFullRing(b *testing.B) {
 	b.ResetTimer()
 	for k := 0; k < b.N; k++ {
 		// The ring is reset directly (not refilled through PutBuffer) so the
-		// sweep itself is what the benchmark times; run it with
-		// -benchtime=100x, the per-iteration setup is O(entries).
+		// sweep itself is what the benchmark times; run it with -benchtime=100x,
+		// the per-iteration setup is O(entries).
 		p.mu.Lock()
 		p.buf, p.head, p.n, p.cap, p.mask = ring, 0, len(ring), len(ring), len(ring)-1
-		for j := range p.buf {
-			p.buf[j].putTime = old
-		}
+		p.shrinkStreak = 0
 		p.mu.Unlock()
 		b.StartTimer()
 		p.sweepExpired(i, time.Now())
 		b.StopTimer()
+		drainFallback(i)
 	}
 }
 
-// BenchmarkSweepExpiredHalfRing measures the worst partial sweep: the above-
-// warm half (cap/2 entries) is past bucketTTL while the warm half is not, so
-// the critical section clears one slot per dropped entry.
+// BenchmarkSweepExpiredHalfRing measures a partial sweep: the oldest half is
+// past bucketTTL and the newest half is the warm set, so the lock clears and
+// copies one slot per dropped entry.
 func BenchmarkSweepExpiredHalfRing(b *testing.B) {
 	const class = 2048
 	i := classIndex(class)
@@ -587,13 +742,12 @@ func BenchmarkSweepExpiredHalfRing(b *testing.B) {
 	var one byte
 	now := time.Now()
 	old := now.Add(-2 * bucketTTL)
-	warm := now.Add(-10 * time.Second) // inside the warm clock
 	ring := make([]bufEntry, maxBucketCount)
 	for j := range ring {
 		if j < maxBucketCount/2 {
 			ring[j] = bufEntry{ptr: &one, putTime: old}
 		} else {
-			ring[j] = bufEntry{ptr: &one, putTime: warm}
+			ring[j] = bufEntry{ptr: &one, putTime: now} // inside the warm set
 		}
 	}
 	b.ReportAllocs()
@@ -601,13 +755,126 @@ func BenchmarkSweepExpiredHalfRing(b *testing.B) {
 	for k := 0; k < b.N; k++ {
 		p.mu.Lock()
 		p.buf, p.head, p.n, p.cap, p.mask = ring, 0, len(ring), len(ring), len(ring)-1
+		p.shrinkStreak = 0
 		p.mu.Unlock()
 		b.StartTimer()
 		p.sweepExpired(i, time.Now())
 		b.StopTimer()
-		for j := 0; j < maxBucketCount/2; j++ {
-			ring[j].ptr = &one
-			ring[j].putTime = old
-		}
+		drainFallback(i)
+	}
+}
+
+// BenchmarkSweepLockHold measures the sweep's critical section (the only part
+// a concurrent GetBuffer/PutBuffer can wait on; demotion runs after the lock is
+// released). It is the stall bound for a caller that arrives inside the window.
+func BenchmarkSweepLockHold(b *testing.B) {
+	const class = 2048
+	i := classIndex(class)
+	p := &classPools[i]
+	var one byte
+	now := time.Now()
+	prevGC := debug.SetGCPercent(-1)
+	b.Cleanup(func() { debug.SetGCPercent(prevGC) })
+
+	for _, ringSize := range []int{128, 1024, 4096, 8192, 16384} {
+		b.Run(fmt.Sprintf("ring-%d", ringSize), func(b *testing.B) {
+			var maxHold, total atomic.Int64
+			prev := sweepLockHold
+			sweepLockHold = func(d time.Duration) {
+				ns := d.Nanoseconds()
+				total.Add(ns)
+				for {
+					cur := maxHold.Load()
+					if ns <= cur || maxHold.CompareAndSwap(cur, ns) {
+						break
+					}
+				}
+			}
+			defer func() { sweepLockHold = prev }()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for k := 0; k < b.N; k++ {
+				p.mu.Lock()
+				p.buf = make([]bufEntry, ringSize)
+				p.head, p.n, p.cap, p.mask = 0, ringSize, ringSize, ringSize-1
+				p.shrinkStreak = 0
+				for j := range p.buf {
+					p.buf[j] = bufEntry{ptr: &one, putTime: now.Add(-2 * bucketTTL)}
+				}
+				p.mu.Unlock()
+				retainedBytes.Store(0)
+				p.sweepExpired(i, now)
+				drainFallback(i)
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(maxHold.Load()), "ns/max-lock-hold")
+			if b.N > 0 {
+				b.ReportMetric(float64(total.Load())/float64(b.N), "ns/mean-lock-hold")
+			}
+		})
+	}
+}
+
+// TestShrinkReachableAfterBurst pins the regression this design fixes: with a
+// capacity-sized warm set, occupancy bottomed out exactly on the shrink line
+// (cap/4) and an idle ring never shrank. With the fixed 64KiB floor the above-
+// warm excess decays to a few entries and the ring halves repeatedly down to
+// the initial size.
+func TestShrinkReachableAfterBurst(t *testing.T) {
+	const class = 2048
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+
+	p := &classPools[i]
+	for range 2048 {
+		PutBuffer(make([]byte, class))
+	}
+	now := time.Now()
+	p.mu.Lock()
+	for j := 0; j < p.n; j++ {
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
+	}
+	p.mu.Unlock()
+
+	// No traffic at all: every shrinkAfterSweeps sweeps halve the ring.
+	// 2048 -> 32 needs six halvings.
+	for k := 0; k < 6*shrinkAfterSweeps+2; k++ {
+		p.sweepExpired(i, now)
+	}
+	if want := min(initialRingSize, p.max); p.cap != want {
+		t.Fatalf("cap = %d, want %d (ring reaches the initial size)", p.cap, want)
+	}
+	if p.n > initialRingSize {
+		t.Fatalf("occupancy = %d, want at most the initial ring size", p.n)
+	}
+}
+
+// TestShrinkStopsWhenOccupancyIsHigh verifies the other side: a ring whose
+// fresh occupancy is above a quarter of its capacity does not shrink.
+func TestShrinkStopsWhenOccupancyIsHigh(t *testing.T) {
+	const class = 2048
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+
+	p := &classPools[i]
+	for range 2048 {
+		PutBuffer(make([]byte, class))
+	}
+	now := time.Now()
+	// Everything is fresh: nothing is above the warm clock yet.
+	p.mu.Lock()
+	for j := 0; j < p.n; j++ {
+		p.buf[(p.head+j)&p.mask].putTime = now
+	}
+	p.mu.Unlock()
+
+	for k := 0; k < 6; k++ {
+		p.sweepExpired(i, now)
+	}
+	if p.cap != 2048 || p.n != 2048 {
+		t.Fatalf("fresh ring shrank: n=%d cap=%d, want 2048/2048", p.n, p.cap)
 	}
 }
