@@ -3,9 +3,12 @@
 package pool
 
 import (
+	"math"
 	"math/bits"
+	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,14 +23,23 @@ const (
 	num     = 17
 	maxsize = 1 << (num - 1)
 
-	// bucketByteBudget caps how many bytes each size class may retain. The
-	// per-class buffer count is derived from it, so a 4 KiB class holds up to
-	// 2048 buffers and a 32 KiB class holds up to 256 (8 MiB each).
-	bucketByteBudget = 2 << 22 // 8 MiB per size class
+	// poolBudgetDivisor converts the memory the runtime may use into the
+	// total bytes every class ring may retain together: a quarter. Ring
+	// entries hold the buffers as live references, so they count against the
+	// heap goal (GOGC/GOMEMLIMIT) rather than being reclaimable cheaply.
+	poolBudgetDivisor = 4
 
-	// maxBucketCount additionally caps the number of buffers per size class,
-	// so the tiniest classes don't retain an absurd number of entries.
-	maxBucketCount = 4096
+	// minPoolBudget and maxPoolBudget clamp the computed budget so a tiny
+	// device still gets a useful pool and a big host does not reserve an
+	// unreasonable share of its memory.
+	minPoolBudget = 8 << 20  // 8 MiB
+	maxPoolBudget = 64 << 20 // 64 MiB
+
+	// maxBucketCount caps the number of ring entries per size class, which
+	// bounds a class's ring array (32 bytes per entry) and, with it, the
+	// sweep's longest critical section: the expired prefix is dropped in one
+	// pass, so the worst lock hold is this many slot clears.
+	maxBucketCount = 1 << 14 // 16K entries = 512 KiB of ring array
 
 	// smallClassSize is the largest size class served directly by sync.Pool
 	// instead of the GC-surviving ring. A ring entry is 32 bytes, so for
@@ -76,11 +88,6 @@ const (
 	// releases its warm set — and the extra warm count a grown ring added —
 	// eventually.
 	warmTTL = time.Hour
-
-	// sweepBatch caps how many expired entries the sweeper demotes from one
-	// class per pass, so it never holds a bucket's lock long enough to stall
-	// get/put. Leftover expired entries are drained on later passes.
-	sweepBatch = 512
 )
 
 // bufEntry is a pooled buffer plus the time it was returned to the pool.
@@ -97,7 +104,8 @@ type bufEntry struct {
 // head-drift — a slice queue would abandon its front slots on every pop and
 // reallocate the backing array once the drift exhausted its capacity. The ring
 // is allocated lazily on first put (only for classes that are actually used),
-// and the sweeper evicts expired entries from the head in O(1).
+// and the sweeper drops the expired prefix (always the head side) in one pass,
+// bounded by the per-class entry cap rather than the byte budget.
 //
 // get pops the newest entry (LIFO) for cache locality and so a low-rate trickle
 // only keeps the few most-recent buffers warm: a FIFO would rotate the trickle
@@ -121,7 +129,7 @@ type classPool struct {
 	ringHit atomic.Uint64 // served directly by the ring
 	poolHit atomic.Uint64 // served by the sync.Pool fallback
 	alloc   atomic.Uint64 // both tiers missed: served by a fresh make
-	demoted atomic.Uint64 // ring entries evicted to sync.Pool (sweeper or expired-head reuse in put)
+	demoted atomic.Uint64 // ring entries released (sweeper or expired-head reuse in put)
 
 	// trace records caller stacks of outstanding GetBuffer calls (see
 	// EnableTrackingStack). It is inert unless tracking is enabled.
@@ -132,6 +140,13 @@ var (
 	pools      [num]sync.Pool // sync.Pool fallback: overflow, cleared by the GC
 	classPools [num]classPool // bounded, GC-surviving primary
 
+	// poolBudgetTotal is the total bytes all class rings may retain together,
+	// derived from the memory the process may use (see computePoolBudget).
+	// retainedBytes tracks the bytes currently held by the rings so admission
+	// stays inside that budget even when one class is hot and the others idle.
+	poolBudgetTotal int64
+	retainedBytes   atomic.Int64
+
 	// EnableTrackingStack records the caller stack of every GetBuffer and
 	// offsets it on PutBuffer, so PoolStackTrace can report leaked buffers.
 	// It is off by default and should only be enabled for leak diagnosis.
@@ -139,6 +154,7 @@ var (
 )
 
 func init() {
+	poolBudgetTotal = computePoolBudget()
 	for i := range num {
 		size := 1 << i
 		classPools[i].max = bucketMax(size)
@@ -164,13 +180,99 @@ func init() {
 }
 
 // bucketMax returns the max number of buffers a size class may retain: the
-// byte budget divided by the class size, clamped to maxBucketCount. Every
-// result is a power of two.
+// shared byte budget divided by the class size, clamped to maxBucketCount and
+// rounded down to a power of two (the ring indexes with a mask). The real cap
+// on retained memory is the shared budget checked in put; this is the per-class
+// ring capacity bound.
 func bucketMax(size int) int {
-	if m := bucketByteBudget / size; m < maxBucketCount {
-		return m
+	m := int(poolBudgetTotal / int64(size))
+	if m > maxBucketCount {
+		m = maxBucketCount
 	}
-	return maxBucketCount
+	if m < 1 {
+		m = 1
+	}
+	return 1 << (bits.Len(uint(m)) - 1)
+}
+
+// computePoolBudget derives the total retained-byte budget from the memory the
+// process may actually use, largest constraint first: an explicit
+// DAE_BUFFER_BUDGET_MB override, then the smallest of the cgroup limit,
+// GOMEMLIMIT, and the machine's RAM. A quarter of that is reserved for the
+// pool, clamped to [minPoolBudget, maxPoolBudget].
+func computePoolBudget() int64 {
+	if v := os.Getenv("DAE_BUFFER_BUDGET_MB"); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
+			return mb << 20
+		}
+	}
+	lim := int64(math.MaxInt64)
+	if v := debug.SetMemoryLimit(-1); v > 0 && v < lim {
+		lim = v
+	}
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",                   // cgroup v2
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
+	} {
+		if m := readMemoryLimit(path); m > 0 && m < lim {
+			lim = m
+		}
+	}
+	if m := memTotal(); m > 0 && m < lim {
+		lim = m
+	}
+	if lim == math.MaxInt64 {
+		lim = maxPoolBudget * poolBudgetDivisor
+	}
+	b := lim / poolBudgetDivisor
+	if b < minPoolBudget {
+		b = minPoolBudget
+	}
+	if b > maxPoolBudget {
+		b = maxPoolBudget
+	}
+	return b
+}
+
+// readMemoryLimit reads a cgroup memory limit file. "max" (v2) and the value
+// used for "unlimited" (v1) both mean no limit and return 0.
+func readMemoryLimit(path string) int64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v >= 1<<60 {
+		return 0
+	}
+	return v
+}
+
+// memTotal returns MemTotal from /proc/meminfo, or 0 when it is unavailable.
+func memTotal() int64 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kb <= 0 {
+			return 0
+		}
+		return kb << 10
+	}
+	return 0
 }
 
 // GetBuffer gets a buffer from pool, size should in range: [1, 65536],
@@ -225,40 +327,88 @@ func PutBuffer(buf []byte) {
 	}
 }
 
-// sweepExpired demotes ring entries idle past this class's TTL: residency
-// above the warm set (classWarmBytes) decays on bucketTTL, the warm set
-// itself on warmTTL. Up to sweepBatch per call so it never holds the bucket
-// lock long enough to stall get/put; leftover expired entries drain on
-// later passes. Entries sit in the ring in put-time order, so the head is
-// always the oldest and a single comparison decides each slot. Called
-// periodically by the background sweeper; separate method so tests can
-// drive it with a synthetic clock.
+// sweepExpired releases ring entries idle past this class's TTL: residency
+// above the warm set (classWarmMinBytes) decays on bucketTTL, the warm set
+// itself on warmTTL.
+//
+// Entries are inserted in put-time order, so the expired ones always form a
+// prefix of the ring. One binary search finds that prefix and the whole prefix
+// is dropped in a single pass: the old fixed sweepBatch (512 entries per 90s,
+// ~341/min) needed 1.5 hours to drain a full 32K ring while bucketTTL promised
+// minutes, so idle memory outlived its TTL by hours. Dropping references is
+// O(1) per slot (no sync.Pool handoff under the lock), and the GC frees the
+// buffers, so the critical section is bounded by the per-class entry cap
+// rather than by the byte budget. Called periodically by the background
+// sweeper; separate method so tests can drive it with a synthetic clock.
 func (p *classPool) sweepExpired(i int, now time.Time) {
 	// Warm set: the byte floor, or half the current ring capacity —
-	// whichever is larger. The cap term follows real working-set growth
-	// (see classWarmMinBytes).
+	// whichever is larger (see classWarmMinBytes).
 	warmCount := max(classWarmMinBytes>>i, p.cap>>1)
-	fastExpired := now.Add(-bucketTTL)
-	longExpired := now.Add(-warmTTL)
 	p.mu.Lock()
-	for j := 0; j < sweepBatch && p.n > 0; j++ {
-		head := p.buf[p.head]
-		var expired bool
-		if p.n > warmCount {
-			expired = head.putTime.Before(fastExpired) // above warm set: fast decay
-		} else {
-			expired = head.putTime.Before(longExpired) // warm set: slow decay
-		}
-		if !expired {
-			break // head is the oldest entry; nothing behind it is older
-		}
-		pools[i].Put(head.ptr) // demote to the GC-cleared fallback
-		p.demoted.Add(1)
-		p.buf[p.head] = bufEntry{}
-		p.head = (p.head + 1) & p.mask
-		p.n--
+	defer p.mu.Unlock()
+	k := p.expiredPrefix(now, warmCount)
+	if k == 0 {
+		return
 	}
-	p.mu.Unlock()
+	size := int64(1) << i
+	if k == p.n {
+		// Everything is expired: drop the ring wholesale and shrink its entry
+		// array back to the initial size, so an idle class also releases the
+		// array a traffic peak grew (1 MiB for a 32K ring). The buffers become
+		// unreachable and the GC frees them on its next cycle.
+		retainedBytes.Add(-size * int64(p.n))
+		p.demoted.Add(uint64(p.n))
+		p.buf = nil
+		p.n, p.head = 0, 0
+		p.cap = min(initialRingSize, p.max)
+		p.mask = p.cap - 1
+		return
+	}
+	for j := 0; j < k; j++ {
+		p.buf[(p.head+j)&p.mask] = bufEntry{}
+	}
+	p.head = (p.head + k) & p.mask
+	p.n -= k
+	retainedBytes.Add(-size * int64(k))
+	p.demoted.Add(uint64(k))
+}
+
+// expiredPrefix returns how many of the ring's oldest entries are expired.
+// Entries are kept in put-time order, so expired ones always form a prefix:
+// entries above the warm set expire on bucketTTL, the warm set on warmTTL, and
+// the warm set is never older than the entries above it.
+func (p *classPool) expiredPrefix(now time.Time, warmCount int) int {
+	n := p.n
+	aboveWarm := n - warmCount
+	if aboveWarm < 0 {
+		aboveWarm = 0
+	}
+	fastExpired := now.Add(-bucketTTL)
+	// First entry in [0, aboveWarm) that is not past bucketTTL.
+	lo, hi := 0, aboveWarm
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.buf[(p.head+mid)&p.mask].putTime.Before(fastExpired) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < aboveWarm {
+		return lo
+	}
+	// The whole above-warm part is expired; the warm part decays on warmTTL.
+	slowExpired := now.Add(-warmTTL)
+	lo, hi = aboveWarm, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.buf[(p.head+mid)&p.mask].putTime.Before(slowExpired) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // get pops the newest buffer (LIFO), or nil if the pool is empty. It
@@ -275,15 +425,18 @@ func (p *classPool) get(class, req int) []byte {
 	ptr := p.buf[idx].ptr
 	p.buf[idx] = bufEntry{}
 	p.n--
+	retainedBytes.Add(-int64(class))
 	return unsafe.Slice(ptr, class)[:req]
 }
 
-// put appends ptr to the ring unless it is full. It reports whether the buffer
-// was accepted (false means the caller should fall back to sync.Pool). When the
-// ring is full it reuses the head slot only if that entry has already expired —
-// entries are inserted in time order so the head is the oldest, and if it is not
-// expired then nothing is. Bulk expiry is the sweeper's job; put evicts at most
-// one entry to keep the hot path O(1).
+// put appends ptr to the ring unless it is full or the shared byte budget is
+// exhausted. It reports whether the buffer was accepted (false means the caller
+// should fall back to sync.Pool). When the ring is full it reuses the head slot
+// only if that entry has already expired — entries are inserted in time order
+// so the head is the oldest, and if it is not expired then nothing is. Bulk
+// expiry is the sweeper's job; put evicts at most one entry to keep the hot
+// path O(1). Buffers are counted into retainedBytes on admission and out again
+// on get/sweep, so the budget bounds all classes together.
 func (p *classPool) put(i int, ptr *byte) bool {
 	now := time.Now()
 	p.mu.Lock()
@@ -291,27 +444,31 @@ func (p *classPool) put(i int, ptr *byte) bool {
 	if p.buf == nil {
 		p.buf = make([]bufEntry, p.cap)
 	}
+	size := 1 << i
 	if p.n == p.cap {
 		if now.Sub(p.buf[p.head].putTime) > bucketTTL {
 			// Reuse the expired head slot (no growth needed). The expired
-			// buffer it replaces is demoted to the GC-cleared fallback, same
-			// as the sweeper, so it stays reusable until GC and demoted remains
-			// an exact count of ring evictions.
-			pools[i].Put(p.buf[p.head].ptr)
+			// buffer it replaces is dropped; the GC frees it on its next cycle.
+			// No sync.Pool handoff runs inside the lock, and demoted stays an
+			// exact count of ring evictions.
 			p.demoted.Add(1)
 			p.buf[p.head] = bufEntry{ptr: ptr, putTime: now}
 			p.head = (p.head + 1) & p.mask
 			return true
 		}
-		// Ring full and head fresh: grow if below the hard cap, else overflow.
-		if p.cap < p.max {
-			p.grow()
-		} else {
+		// Ring full and head fresh: grow only while the shared byte budget
+		// allows it, else overflow to the GC-cleared fallback.
+		if p.cap >= p.max || retainedBytes.Load()+int64(size) > poolBudgetTotal {
 			return false
 		}
+		p.grow()
+	}
+	if retainedBytes.Load()+int64(size) > poolBudgetTotal {
+		return false
 	}
 	p.buf[(p.head+p.n)&p.mask] = bufEntry{ptr: ptr, putTime: now}
 	p.n++
+	retainedBytes.Add(int64(size))
 	return true
 }
 
@@ -340,7 +497,7 @@ type Stats struct {
 	RingHit   uint64 // served directly by the ring
 	PoolHit   uint64 // served by the sync.Pool fallback
 	Alloc     uint64 // both tiers missed: served by a fresh make
-	Demoted   uint64 // ring entries evicted to sync.Pool by the sweeper
+	Demoted   uint64 // ring entries released by the sweeper or expired-head reuse
 	Occupancy int    // live buffers currently held by the ring
 	Max       int    // current ring capacity (grows from initialRingSize)
 }
