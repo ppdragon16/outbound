@@ -99,6 +99,10 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	// 5. Encrypt In-place
 	ciph, err := CreateCipher(c.masterKey, salt, c.cipherConf)
 	if err != nil {
+		// The pooled buffer now holds the plaintext datagram; wipe it before
+		// the deferred Put hands it to an unrelated connection.
+		// (Memory hygiene ported from dae_next e4c2a30e.)
+		clear(plaintext)
 		return 0, err
 	}
 	// Destination and Source overlap for in-place AEAD

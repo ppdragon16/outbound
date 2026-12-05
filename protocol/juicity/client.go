@@ -206,6 +206,10 @@ func (t *clientImpl) sendAuthentication(quicConn quic.Connection) (err error) {
 		}
 		buf := auth.PackFromPool()
 		_, err = uniStream.Write(buf)
+		// The frame carries this session's IV, PSK and metadata: wipe it before
+		// the pooled buffer goes to an unrelated connection.
+		// (Memory hygiene ported from dae_next 43768c83.)
+		clear(buf)
 		pool.PutBuffer(buf)
 		if err != nil {
 			_ = t.Close()
