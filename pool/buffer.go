@@ -60,24 +60,14 @@ const (
 	// entries — a ring-size bound, not a clock.
 	bucketTTL = 3 * time.Minute
 
-	// classWarmMinBytes is the warm set of a class, expressed in bytes:
-	//
-	//	warmCount = classWarmMinBytes >> i
-	//
-	// Entries above the warm set (the oldest ones) decay on bucketTTL; the
-	// warm set is the reuse-protected tail and never expires by time. It is a
-	// small fixed floor rather than a fraction of the ring: the warm set only
-	// has to cover a class's idle concurrency, because during a burst the
-	// young entries above it keep the working set resident anyway. Simulation
-	// with a sparse 16K class showed four entries were enough for a
-	// concurrency of four (576 allocations without a warm set, 4 with it), and
-	// anything larger changed nothing. 128 KiB doubles that margin (16K: 8
-	// entries, 2K: 64) for a class whose idle concurrency is higher, while
-	// keeping idle residency bounded by 128 KiB per class. A fixed floor also
-	// keeps the shrink line (a quarter of the capacity) reachable: a
-	// capacity-sized warm set made occupancy bottom out exactly on the line,
-	// so an idle ring never shrank.
-	classWarmMinBytes = 128 << 10
+	// warmCapShift places the warm set: entries newer than cap/2^warmCapShift
+	// are protected from bucketTTL, everything older decays after three
+	// minutes. A small fraction rather than a fixed byte floor keeps the
+	// protection proportional to the ring (a burst that grew the capacity also
+	// grew the protected tail) and leaves the shrink line (cap/4) reachable, so
+	// an idle ring still collapses. With the minimum ring of 32 entries the
+	// protected tail is the bottom two.
+	warmCapShift = 4
 
 	// shrinkAfterSweeps is how many consecutive sweeps a class must spend at
 	// or below a quarter of its capacity before the ring is halved. Sweeps are
@@ -345,7 +335,7 @@ func PutBuffer(buf []byte) {
 // byte budget. Called periodically by the background sweeper; separate method
 // so tests can drive it with a synthetic clock.
 func (p *classPool) sweepExpired(i int, now time.Time) {
-	warmCount := classWarmMinBytes >> i
+	warmCount := p.cap >> warmCapShift
 	size := int64(1) << i
 
 	var holdStart time.Time

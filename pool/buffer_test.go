@@ -331,7 +331,7 @@ func TestSweeperWarmSetNeverExpiresByTime(t *testing.T) {
 	defer resetClass(i)
 
 	p := &classPools[i]
-	warmCount := classWarmMinBytes >> i // 8 for the 16K class
+	warmCount := p.cap >> warmCapShift
 	for range warmCount {
 		PutBuffer(make([]byte, class))
 	}
@@ -370,7 +370,7 @@ func TestSweeperDemotesAboveWarmSet(t *testing.T) {
 	defer resetClass(i)
 
 	p := &classPools[i]
-	floorCount := classWarmMinBytes >> i // 8 for the 16K class
+	floorCount := p.cap >> warmCapShift
 	extra := 8
 	for n := 0; n < floorCount+extra; n++ {
 		PutBuffer(make([]byte, class))
@@ -453,7 +453,7 @@ func TestSweeperShrinksAfterShrinkSweeps(t *testing.T) {
 	for range count {
 		PutBuffer(make([]byte, class))
 	}
-	warmCount := classWarmMinBytes >> i // 64 for the 2K class
+	warmCount := p.cap >> warmCapShift
 
 	now := time.Now()
 	p.mu.Lock()
@@ -481,7 +481,7 @@ func TestSweeperShrinksAfterShrinkSweeps(t *testing.T) {
 		t.Fatalf("before the last streak sweep: n=%d cap=%d, want %d/2048", p.n, p.cap, warmCount)
 	}
 
-	// Final sweep: shrink to half, keep the newest n/2.
+	// Final sweep: the ring halves around the newest half of the warm set.
 	before = p.demoted.Load()
 	p.sweepExpired(i, now)
 	keep := warmCount / 2
@@ -522,7 +522,7 @@ func TestSweeperClearsMoreThanOldBatchInOnePass(t *testing.T) {
 	for range count {
 		PutBuffer(make([]byte, class))
 	}
-	warmCount := classWarmMinBytes >> i // 64 for the 2K class
+	warmCount := p.cap >> warmCapShift
 
 	now := time.Now()
 	p.mu.Lock()
@@ -580,8 +580,8 @@ func TestSweepDemotesPrefixToFallback(t *testing.T) {
 	if p.n != count || p.cap != 1024 {
 		t.Fatalf("ring n=%d cap=%d, want %d/1024", p.n, p.cap, count)
 	}
-	warmCount := max(classWarmMinBytes>>i, p.cap>>1) // 512
-	aboveWarm := p.n - warmCount                     // 88
+	warmCount := p.cap >> warmCapShift
+	aboveWarm := p.n - warmCount // 88
 
 	now := time.Now()
 	p.mu.Lock()
@@ -649,7 +649,7 @@ func TestSweepShrinkDemotesOldestToFallback(t *testing.T) {
 	if p.n != 64 || p.cap != 1024 {
 		t.Fatalf("after sweep 1: n=%d cap=%d, want 64/1024", p.n, p.cap)
 	}
-	// The remaining streak sweeps shrink: keep 32 newest, demote 32 oldest.
+	// The remaining streak sweeps shrink: keep the newest 32, demote 32.
 	before := p.demoted.Load()
 	for k := 1; k < shrinkAfterSweeps; k++ {
 		p.sweepExpired(i, now)
@@ -660,7 +660,7 @@ func TestSweepShrinkDemotesOldestToFallback(t *testing.T) {
 	if got := p.demoted.Load() - before; got != 32 {
 		t.Fatalf("shrink demoted = %d, want 32", got)
 	}
-	want := 536 + 32 // sweep 1 expired 536, shrink demoted 32
+	want := 536 + 32 // sweep 1 expired 536, the shrink sweep demoted 32
 	if raceDetector {
 		if got := drainFallback(i); got == 0 {
 			t.Fatal("no demoted buffer reached sync.Pool")
