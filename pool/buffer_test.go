@@ -24,6 +24,8 @@ func resetClass(i int) {
 	p.cap = min(initialRingSize, p.max)
 	p.mask = p.cap - 1
 	p.shrinkStreak = 0
+	p.gets.Store(0)
+	p.puts.Store(0)
 	p.mu.Unlock()
 	// Dropped ring entries release their budget on get/sweep; the tests clear
 	// the ring directly, so reset the shared accounting with it.
@@ -876,5 +878,77 @@ func TestShrinkStopsWhenOccupancyIsHigh(t *testing.T) {
 	}
 	if p.cap != 2048 || p.n != 2048 {
 		t.Fatalf("fresh ring shrank: n=%d cap=%d, want 2048/2048", p.n, p.cap)
+	}
+}
+
+// TestShrinkWaitsForHeldBuffers pins the long-lived-connection case: a class
+// whose ring was drained by buffers a caller still holds (high gets-minus-puts)
+// must not shrink, because the buffers will come back and need room. Once they
+// are returned and the ring's excess decays, shrink proceeds normally.
+func TestShrinkWaitsForHeldBuffers(t *testing.T) {
+	const class = 2048
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+
+	p := &classPools[i]
+	// Fill the ring through paired get/put calls, as a real workload does, so
+	// gets and puts stay balanced while the ring grows.
+	const count = 600
+	// Take a batch and return it as a batch: this fills the ring and leaves
+	// gets and puts balanced (no outstanding buffers).
+	batch := make([][]byte, count)
+	for k := range batch {
+		batch[k] = GetBuffer(class)
+	}
+	for _, b := range batch {
+		PutBuffer(b)
+	}
+	if p.cap != 1024 || p.n != count {
+		t.Fatalf("ring n=%d cap=%d, want %d/1024", p.n, p.cap, count)
+	}
+
+	// Hold every buffer: the ring drains, the live set does not.
+	held := make([][]byte, count)
+	for k := range held {
+		held[k] = GetBuffer(class)
+	}
+	if p.n != 0 {
+		t.Fatalf("ring n = %d, want 0 while every buffer is held", p.n)
+	}
+	now := time.Now()
+	for k := 0; k < 6; k++ {
+		p.sweepExpired(i, now)
+	}
+	if p.cap != 1024 {
+		t.Fatalf("cap shrank to %d while %d buffers were in use", p.cap, count)
+	}
+
+	// Return them: the ring refills and the live set is the occupancy again.
+	for _, b := range held {
+		PutBuffer(b)
+	}
+	if p.n != count {
+		t.Fatalf("ring n = %d after returning the buffers, want %d", p.n, count)
+	}
+	for k := 0; k < 3; k++ {
+		p.sweepExpired(i, now)
+	}
+	if p.cap != 1024 {
+		t.Fatalf("cap = %d, want 1024 while the returned ring is still full", p.cap)
+	}
+
+	// Age the ring out: the excess above the warm set decays, the live set
+	// falls below a quarter of the capacity and the ring halves.
+	p.mu.Lock()
+	for j := 0; j < p.n; j++ {
+		p.buf[(p.head+j)&p.mask].putTime = now.Add(-2 * bucketTTL)
+	}
+	p.mu.Unlock()
+	for k := 0; k < shrinkAfterSweeps; k++ {
+		p.sweepExpired(i, now)
+	}
+	if p.cap != 512 {
+		t.Fatalf("cap = %d, want 512 after the held buffers are no longer live", p.cap)
 	}
 }

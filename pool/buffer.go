@@ -344,9 +344,19 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	}
 	p.mu.Lock()
 	k := p.expiredPrefix(now, warmCount)
-	// Shrink: the occupancy left after this sweep's expiry is at or below a
-	// quarter of the capacity, for shrinkAfterSweeps sweeps in a row.
-	shrink := p.cap > initialRingSize && k <= p.n && p.n-k <= p.cap>>2
+	// Shrink: the live set -- what the ring holds after this sweep's expiry
+	// plus the buffers a caller is still holding (gets minus puts) -- is at or
+	// below a quarter of the capacity, for shrinkAfterSweeps sweeps in a row.
+	// Counting the outstanding buffers matters for long-lived per-connection
+	// buffers: they drain the ring while demand is still there, and shrinking
+	// then would leave no room for their return. A caller that puts buffers it
+	// created itself only makes the estimate smaller (bounded by the clamp), so
+	// the direction of that error is toward shrinking, as before.
+	live := int64(p.n - k)
+	if outs := int64(p.gets.Load()) - int64(p.puts.Load()); outs > 0 {
+		live += outs
+	}
+	shrink := p.cap > initialRingSize && live <= int64(p.cap>>2)
 	if shrink {
 		p.shrinkStreak++
 		if p.shrinkStreak < shrinkAfterSweeps {
