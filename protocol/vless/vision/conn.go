@@ -95,7 +95,7 @@ type Conn struct {
 	// the stream.
 	readBuffersUnsafe          bool
 	cipher                     uint16
-	remainingServerHello       uint16
+	remainingServerHello       int
 	readRemainingContent       int
 	readRemainingPadding       int
 	readFilterUUID             bool

@@ -1,7 +1,10 @@
 package hysteria2
 
 import (
+	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +37,10 @@ type Feature1 struct {
 }
 
 func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
-	host, port := parseServerAddrString(header.ProxyAddress)
+	host, port, err := parseServerAddrString(header.ProxyAddress)
+	if err != nil {
+		return nil, err
+	}
 	config := &client.Config{
 		TLSConfig: utls.Config{
 			ServerName:            header.TlsConfig.ServerName,
@@ -57,14 +63,17 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		config.Auth = header.User + ":" + header.Password
 	}
 	if feature := header.Feature1; feature != nil {
-		config.BandwidthConfig = feature.(*Feature1).BandwidthConfig
-		config.UDPHopInterval = feature.(*Feature1).UDPHopInterval
-		config.ObfsPassword = feature.(*Feature1).ObfsPassword
+		f, ok := feature.(*Feature1)
+		if !ok || f == nil {
+			return nil, fmt.Errorf("invalid hysteria2 feature config: %T", feature)
+		}
+		config.BandwidthConfig = f.BandwidthConfig
+		config.UDPHopInterval = f.UDPHopInterval
+		config.ObfsPassword = f.ObfsPassword
 	}
 
 	serverAddr := net.JoinHostPort(host, port)
 	portHopping := isPortHoppingPort(port)
-	var err error
 	if portHopping {
 		config.Addrs, err = udphop.ResolveUDPHopAddrs(serverAddr)
 	} else {
@@ -98,14 +107,33 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	}, nil
 }
 
-// parseServerAddrString parses server address string.
-// Server address can be in either "host:port" or "host" format (in which case we assume port 443).
-func parseServerAddrString(addrStr string) (host, port string) {
-	h, p, err := net.SplitHostPort(addrStr)
-	if err != nil {
-		return addrStr, "443"
+// parseServerAddrString parses a server address.
+// The address can be "host:port", "host" (port 443), or a bracketed IPv6
+// literal without a port. Malformed input is rejected instead of being passed
+// on as a host: a leading/trailing bracket or an empty host used to reach the
+// QUIC dialer as an unresolvable name and fail much later, and a port of 0
+// silently dialled nothing.
+func parseServerAddrString(addrStr string) (host, port string, err error) {
+	if h, p, splitErr := net.SplitHostPort(addrStr); splitErr == nil {
+		portNum, convErr := strconv.ParseUint(p, 10, 16)
+		if convErr != nil || portNum == 0 {
+			return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
+		}
+		if h == "" {
+			return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
+		}
+		return h, p, nil
 	}
-	return h, p
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(addrStr, "["), "]")
+	if trimmed == "" {
+		return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
+	}
+	if strings.Contains(trimmed, ":") {
+		if ip, ipErr := netip.ParseAddr(trimmed); ipErr != nil || !ip.Is6() {
+			return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
+		}
+	}
+	return trimmed, "443", nil
 }
 
 // isPortHoppingPort returns whether the port string is a port hopping port.

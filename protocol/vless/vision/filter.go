@@ -37,7 +37,10 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 				vc.isTLS = true
 				if buffer[5] == tlsHandshakeTypeServerHello {
 					//logrus.Infof("isTLS12orAbove")
-					vc.remainingServerHello = binary.BigEndian.Uint16(buffer[index+3:]) + 5
+					// The TLS record length is 16 bits; keep the running
+					// counter in an int so a 0xFFFF length does not wrap when
+					// the 5-byte header is added.
+					vc.remainingServerHello = int(binary.BigEndian.Uint16(buffer[index+3:])) + 5
 					vc.isTLS12orAbove = true
 					if lenP-index >= 79 && vc.remainingServerHello >= 79 {
 						sessionIDLen := int(buffer[index+43])
@@ -53,13 +56,13 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 	}
 
 	if vc.remainingServerHello > 0 {
-		end := int(vc.remainingServerHello)
+		end := vc.remainingServerHello
 		i := max(index, 0)
 		if i+end > lenP {
 			end = lenP
-			vc.remainingServerHello -= uint16(end - i)
+			vc.remainingServerHello -= end - i
 		} else {
-			vc.remainingServerHello -= uint16(end)
+			vc.remainingServerHello -= end
 			end += i
 		}
 		if bytes.Contains(buffer[i:end], tls13SupportedVersions) {

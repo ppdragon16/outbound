@@ -381,10 +381,13 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 	if data.Net == "" {
 		data.Net = "tcp"
 	}
-	if data.Net == "grpc" {
+	// Share links are hand-written often enough that the transport name case
+	// cannot be trusted: "GRPC"/"MEEK" used to fall through and lose the
+	// service name / url they carry.
+	if strings.EqualFold(data.Net, "grpc") {
 		data.Path = u.Query().Get("serviceName")
 	}
-	if data.Net == "meek" {
+	if strings.EqualFold(data.Net, "meek") {
 		data.Path = u.Query().Get("url")
 	}
 	if data.Type == "" {
@@ -584,7 +587,9 @@ func (s *V2Ray) ExportToURL() string {
 	case "vmess":
 		s.V = "2"
 		b, _ := json.Marshal(s)
-		return "vmess://" + strings.TrimSuffix(base64.StdEncoding.EncodeToString(b), "=")
+		// Raw, not TrimSuffix: padding may be one OR two '=', so trimming a
+		// single one left an invalid base64 body that no client could parse.
+		return "vmess://" + base64.RawStdEncoding.EncodeToString(b)
 	}
 	//log.Warn("unexpected protocol: %v", v.Protocol)
 	return ""

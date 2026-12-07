@@ -42,6 +42,16 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	if err != nil {
 		return nil, fmt.Errorf("parse UUID: %w", err)
 	}
+	// Feature1 carries the congestion controller name. An unchecked assertion
+	// panicked the daemon on a malformed link instead of rejecting the config.
+	var cc string
+	if header.Feature1 != nil {
+		var ok bool
+		cc, ok = header.Feature1.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid juicity congestion controller: %T", header.Feature1)
+		}
+	}
 	// ensure server's incoming stream can handle correctly, increase to 1.1x
 	maxOpenIncomingStreams := int64(100)
 	quicMaxOpenIncomingStreams := int64(maxOpenIncomingStreams)
@@ -102,12 +112,12 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 					// to avoid allocating a CUBIC sender that would be
 					// immediately replaced via SetCongestionControl.
 					InitialCongestionControl: congestion.NewInitialSender(
-						header.Feature1.(string), proxyAddrs[0],
+						cc, proxyAddrs[0],
 					),
 				},
 				Uuid:                 id,
 				Password:             header.Password,
-				CongestionController: header.Feature1.(string),
+				CongestionController: cc,
 				Ctx:                  ctx,
 				Cancel:               cancel,
 				UnderlayAuth:         make(chan *UnderlayAuth, 64),

@@ -32,15 +32,16 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	cipher, _ := ParseCipherFromSecurity(Cipher(header.Cipher).ToSecurity())
 	metadata.Cipher = string(cipher)
 
-	// UUID mapping
-	password := header.Password
-	if l := len([]byte(password)); l < 32 || l > 36 {
-		password = common.StringToUUID5(password)
-	}
-
-	id, err := uuid.Parse(password)
+	// UUID mapping: a password that already is a UUID is used verbatim;
+	// anything else is hashed to UUIDv5. Length alone is not a reliable test —
+	// a 32-36 byte non-UUID password (e.g. a base64 secret) must be hashed,
+	// not parsed and rejected.
+	id, err := uuid.Parse(header.Password)
 	if err != nil {
-		return nil, err
+		id, err = uuid.Parse(common.StringToUUID5(header.Password))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &Dialer{
