@@ -143,14 +143,14 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		offset := 0
 		typ := uint8(header[offset])
 		offset += 1
-		timestamp := time.Unix(int64(binary.BigEndian.Uint64(header[offset:offset+8])), 0)
+		timestamp := binary.BigEndian.Uint64(header[offset : offset+8])
 		offset += 8
 
 		if typ != HeaderTypeServerStream {
 			return 0, fmt.Errorf("received unexpected header type: %d", typ)
 		}
 
-		if timestamp.Before(time.Now().Add(-ciphers.TimestampTolerance)) {
+		if !timestampInWindow(timestamp, time.Now()) {
 			return 0, protocol.ErrReplayAttack
 		}
 

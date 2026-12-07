@@ -211,7 +211,7 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 
 	// Timestamp
 	ts := binary.BigEndian.Uint64(decrypted[1:9])
-	if time.Unix(int64(ts), 0).Before(time.Now().Add(-ciphers.TimestampTolerance)) {
+	if !timestampInWindow(ts, time.Now()) {
 		return 0, netip.AddrPort{}, protocol.ErrReplayAttack
 	}
 
