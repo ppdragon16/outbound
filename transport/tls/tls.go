@@ -49,15 +49,19 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 		tlsImplentation: option.TlsImplementation,
 		passthroughUdp:  s.PassthroughUdp,
 	}
-	if s.Sni == "" {
+	// Derive the SNI locally: a TLSConfig is shared by every dial through the
+	// same upstream, so writing s.Sni here raced concurrent dials and let one
+	// dial's host decide another's SNI.
+	sni := s.Sni
+	if sni == "" {
 		host, _, err := net.SplitHostPort(s.Host)
 		if err != nil {
 			return nil, err
 		}
-		s.Sni = host
+		sni = host
 	}
 	t.tlsConfig = &utls.Config{
-		ServerName:         s.Sni,
+		ServerName:         sni,
 		InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
 	}
 	if len(s.Alpn) > 0 {
@@ -86,7 +90,7 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 		}
 		t.utlsID = utlsID
 		t.utlsConfig = &utls.Config{
-			ServerName:         s.Sni,
+			ServerName:         sni,
 			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
 			NextProtos:         t.tlsConfig.NextProtos,
 			// 内存优化：只保留成熟、低分配的传统曲线
