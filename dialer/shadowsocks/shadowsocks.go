@@ -243,7 +243,10 @@ func ParseSip003Opts(opts string) Sip003Opts {
 			sip003Opts.Obfs = a[1]
 		case "obfs-path", "obfs-uri", "path":
 			if !strings.HasPrefix(a[1], "/") {
-				a[1] += "/"
+				// A plugin path without a leading slash must get one prepended:
+				// appending turned "ws" into "ws/" and then reached the plugin
+				// as a single-segment path.
+				a[1] = "/" + a[1]
 			}
 			sip003Opts.Path = a[1]
 		case "obfs-host", "host":
@@ -276,14 +279,21 @@ func (s *Sip003) String() string {
 	if s.Opts.Path != "" {
 		list = append(list, "obfs-uri="+s.Opts.Path)
 	}
+	if s.Opts.Tls != "" {
+		// Parsed as "tls" (a bare option); without this the round trip through
+		// String() dropped it and the exported link lost TLS.
+		list = append(list, "tls")
+	}
 	return strings.Join(list, ";")
 }
 
 func (s *Shadowsocks) ExportToURL() string {
 	// sip002
 	u := &url.URL{
-		Scheme:   "ss",
-		User:     url.User(strings.TrimSuffix(base64.URLEncoding.EncodeToString([]byte(s.Cipher+":"+s.Password)), "=")),
+		Scheme: "ss",
+		// RawURLEncoding, not TrimSuffix: padding may be one OR two '=', and
+		// trimming a single one left an invalid SIP002 userinfo for some pairs.
+		User:     url.User(base64.RawURLEncoding.EncodeToString([]byte(s.Cipher + ":" + s.Password))),
 		Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Fragment: s.Name,
 	}
