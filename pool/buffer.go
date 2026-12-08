@@ -114,12 +114,13 @@ type classPool struct {
 	// Cumulative counters surfaced via PoolStats (see Stats). Updated with
 	// atomics so they never contend with the ring mutex. Reuse efficiency is
 	// the ratio of hits (ringHit+poolHit) to gets.
-	gets    atomic.Uint64 // GetBuffer calls for this class (poolable sizes)
-	puts    atomic.Uint64 // PutBuffer calls that pooled a buffer in this class
-	ringHit atomic.Uint64 // served directly by the ring
-	poolHit atomic.Uint64 // served by the sync.Pool fallback
-	alloc   atomic.Uint64 // both tiers missed: served by a fresh make
-	demoted atomic.Uint64 // ring entries demoted to sync.Pool (sweeper or expired-head reuse in put)
+	gets      atomic.Uint64 // GetBuffer calls for this class (poolable sizes)
+	puts      atomic.Uint64 // PutBuffer calls that pooled a buffer in this class
+	ringHit   atomic.Uint64 // served directly by the ring
+	poolHit   atomic.Uint64 // served by the sync.Pool fallback
+	alloc     atomic.Uint64 // both tiers missed: served by a fresh make
+	demoted   atomic.Uint64 // ring entries demoted to sync.Pool (sweeper or expired-head reuse in put)
+	abandoned atomic.Uint64 // GetBuffer results the caller deliberately left to the GC (see AbandonBuffer)
 
 	// scratch is the detach list the sweeper fills under the lock with the
 	// pointers of the expired prefix (and of a shrink) and hands to sync.Pool
@@ -320,6 +321,17 @@ func PutBuffer(buf []byte) {
 	}
 }
 
+// AbandonBuffer settles the accounting for a buffer obtained from GetBuffer
+// that will never come back: the caller is deliberately leaving it to the GC
+// (for example a Close that cannot wait for an in-flight reader). Nothing is
+// recycled; without this call the class's in-use estimate would count the
+// buffer as outstanding forever.
+func AbandonBuffer(buf []byte) {
+	if size := cap(buf); size >= 1 && size <= maxsize && size&(size-1) == 0 {
+		classPools[bits.Len32(uint32(size-1))].abandoned.Add(1)
+	}
+}
+
 // sweepExpired demotes ring entries idle past bucketTTL to the GC-cleared
 // sync.Pool fallback and, when the ring has stayed at or below a quarter of
 // its capacity for shrinkAfterSweeps sweeps, halves it.
@@ -353,7 +365,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	// created itself only makes the estimate smaller (bounded by the clamp), so
 	// the direction of that error is toward shrinking, as before.
 	live := int64(p.n - k)
-	if outs := int64(p.gets.Load()) - int64(p.puts.Load()); outs > 0 {
+	if outs := int64(p.gets.Load()) - int64(p.puts.Load()) - int64(p.abandoned.Load()); outs > 0 {
 		live += outs
 	}
 	shrink := p.cap > initialRingSize && live <= int64(p.cap>>2)
@@ -528,6 +540,7 @@ type Stats struct {
 	PoolHit   uint64 // served by the sync.Pool fallback
 	Alloc     uint64 // both tiers missed: served by a fresh make
 	Demoted   uint64 // ring entries demoted to sync.Pool (sweep, shrink or expired-head reuse)
+	Abandoned uint64 // buffers the caller left to the GC instead of returning them
 	Occupancy int    // live buffers currently held by the ring
 	Max       int    // current ring capacity (grows from initialRingSize)
 }
@@ -578,6 +591,7 @@ func (p *classPool) stats() Stats {
 		PoolHit:   p.poolHit.Load(),
 		Alloc:     p.alloc.Load(),
 		Demoted:   p.demoted.Load(),
+		Abandoned: p.abandoned.Load(),
 		Occupancy: n,
 		Max:       c,
 	}

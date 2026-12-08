@@ -952,3 +952,45 @@ func TestShrinkWaitsForHeldBuffers(t *testing.T) {
 		t.Fatalf("cap = %d, want 512 after the held buffers are no longer live", p.cap)
 	}
 }
+
+// TestAbandonBufferSettlesAccounting pins the deliberate-drop path: the get is
+// balanced for accounting purposes, nothing is recycled, and a non-poolable
+// cap is ignored.
+func TestAbandonBufferSettlesAccounting(t *testing.T) {
+	const class = 4096
+	i := classIndex(class)
+	resetClass(i)
+	defer resetClass(i)
+	drainFallback(i)
+
+	b := GetBuffer(class)
+	b[0] = 1
+	AbandonBuffer(b)
+
+	var snap StatsSnapshot
+	PoolStats(&snap)
+	if got := snap[i].Abandoned; got != 1 {
+		t.Fatalf("Abandoned = %d, want 1", got)
+	}
+	if got := snap[i].Puts; got != 0 {
+		t.Fatalf("Puts = %d, want 0 (abandon must not count as a put)", got)
+	}
+	if got := snap[i].Occupancy; got != 0 {
+		t.Fatalf("Occupancy = %d, want 0 (abandon must not recycle)", got)
+	}
+	// The abandoned buffer is still referenced by b, so the pool cannot hand
+	// the same array out again.
+	b2 := GetBuffer(class)
+	if &b2[0] == &b[0] {
+		t.Fatal("abandoned buffer was recycled")
+	}
+	PutBuffer(b2)
+
+	// A non-power-of-2 cap cannot be attributed to a class and is ignored.
+	before := snap[i].Abandoned
+	AbandonBuffer(make([]byte, 3000))
+	PoolStats(&snap)
+	if got := snap[i].Abandoned; got != before {
+		t.Fatalf("Abandoned = %d after a non-poolable cap, want %d", got, before)
+	}
+}

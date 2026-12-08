@@ -170,6 +170,18 @@ func (b *PooledBuffer) Reset() {
 	b.off = 0
 }
 
+// Abandon is Reset without recycling: the caller knows the buffer may still be
+// referenced elsewhere (e.g. a Close that raced with an in-flight read) and
+// leaves it to the GC. The pool's accounting is settled so the class's in-use
+// estimate does not count it forever.
+func (b *PooledBuffer) Abandon() {
+	if b.buf != nil {
+		AbandonBuffer(b.buf)
+	}
+	b.buf = nil
+	b.off = 0
+}
+
 func (b *PooledBuffer) tryGrowByReslice(n int) (int, bool) {
 	if l := len(b.buf); n <= cap(b.buf)-l {
 		b.buf = b.buf[:l+n]
