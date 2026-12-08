@@ -153,7 +153,15 @@ func (c *Conn) Pending() int {
 // per burst — are dropped; that beats deadlocking the deadline escape
 // hatches that call Close.
 func (c *Conn) Close() error {
-	return c.Conn.Close()
+	// Pending bytes are dropped (see above). Close the socket first: a Flush
+	// parked in Write holds c.mu and only returns once the conn is closed, so
+	// taking the lock afterwards cannot deadlock. Releasing under it keeps the
+	// buffer from going to the pool while a writer still holds it.
+	err := c.Conn.Close()
+	c.mu.Lock()
+	c.release()
+	c.mu.Unlock()
+	return err
 }
 
 // CloseWrite flushes the coalesced records and then half-closes the underlying

@@ -83,6 +83,10 @@ func (c *PacketConn) WriteTo(b []byte, to string) (n int, err error) {
 		return 0, err
 	}
 	pb := pool.GetBuffer(len(addr) + len(b))
+	// bytes.Buffer keeps pb as its backing array (and may reallocate it on a
+	// long packet); the buffer itself is never recycled by the encode/write
+	// path below.
+	defer pool.PutBuffer(pb)
 	copy(pb, addr)
 	copy(pb[len(addr):], b)
 	buf := bytes.NewBuffer(pb)

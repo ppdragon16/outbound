@@ -147,6 +147,14 @@ func (c *ServerConn) Close() error {
 	default:
 		c.cancel()
 	}
+	// Cancel first so a Read parked in Recv returns and releases muReading;
+	// then return a partially consumed hunk buffer to the pool.
+	c.muReading.Lock()
+	if c.buf != nil {
+		pool.PutBuffer(c.buf)
+		c.buf = nil
+	}
+	c.muReading.Unlock()
 	return nil
 }
 func (c *ServerConn) LocalAddr() net.Addr {

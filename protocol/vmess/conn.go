@@ -96,7 +96,18 @@ func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c
 }
 
 func (c *Conn) Close() error {
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	// A half-consumed chunk is owned by the connection until the next Read.
+	// Close the socket first (which unblocks a reader), then release it under
+	// the read lock.
+	c.readMutex.Lock()
+	if c.leftToRead != nil {
+		pool.PutBuffer(c.leftToRead)
+		c.leftToRead = nil
+		c.indexToRead = 0
+	}
+	c.readMutex.Unlock()
+	return err
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -160,6 +171,7 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	for i := start; i < numChunks; i++ {
 		data := c.sealFromPool(b[n:common.Min(n+payloadSize, len(b))])
 		if _, err = c.Conn.Write(data); err != nil {
+			pool.PutBuffer(data)
 			return n, err
 		}
 		pool.PutBuffer(data)
@@ -546,7 +558,12 @@ func (c *Conn) readChunkFromPool() (b []byte, err error) {
 		pool.PutBuffer(b)
 		return nil, err
 	}
-	return c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), b[:len(b)-int(padding)], nil)
+	out, err := c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), b[:len(b)-int(padding)], nil)
+	if err != nil {
+		pool.PutBuffer(b)
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *Conn) EncryptRespHeaderFromPool(header []byte) (b []byte, err error) {

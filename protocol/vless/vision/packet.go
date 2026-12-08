@@ -185,6 +185,7 @@ func (pc *PacketConn) prefixPacketFromAddrPort(address netip.AddrPort) ([]byte, 
 	l := len(prefix) - 2
 	err := PutPacketAddr(prefix[7:], address)
 	if err != nil {
+		pool.PutBuffer(prefix)
 		return nil, err
 	}
 	if pc.needHandshake {

@@ -295,7 +295,18 @@ func (u *udpHopPacketConn) Close() error {
 	if u.prevConn != nil {
 		err = oops.Join(err, u.prevConn.Close())
 	}
-	return err
+	// ReadFrom holds the other end of recvQueue; drain the pooled buffers a
+	// closing reader will never consume.
+	for {
+		select {
+		case p := <-u.recvQueue:
+			if p.Buf != nil {
+				pool.PutBuffer(p.Buf)
+			}
+		default:
+			return err
+		}
+	}
 }
 
 func (u *udpHopPacketConn) LocalAddr() net.Addr {

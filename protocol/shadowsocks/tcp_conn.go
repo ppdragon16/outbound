@@ -145,7 +145,10 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	// Copy to user buffer and store leftovers
 	n = copy(b, decrypted)
 	if len(decrypted) > n {
-		c.bufReader.fill(tempBuf, n)
+		// decrypted has the same backing array (and size-class cap) as
+		// tempBuf, but len == payloadLength: filling tempBuf would make the
+		// ReusableReader hand the AEAD tag to the caller as plaintext.
+		c.bufReader.fill(decrypted, n)
 	} else {
 		pool.PutBuffer(tempBuf)
 	}

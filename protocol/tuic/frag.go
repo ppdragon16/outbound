@@ -212,7 +212,14 @@ func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, a
 		}
 		d.count = 1
 		d.frags[m.FRAG_ID] = m
-	} else if d.frags[m.FRAG_ID] == nil {
+	} else if int(m.FRAG_TOTAL) != len(d.frags) || int(m.FRAG_ID) >= len(d.frags) {
+		// A later fragment disagrees with the first one's FRAG_TOTAL (or would
+		// index past the slice): drop it rather than leaking it or panicking.
+		m.Release()
+	} else if d.frags[m.FRAG_ID] != nil {
+		// Duplicate fragment: the slot already holds this piece.
+		m.Release()
+	} else {
 		d.frags[m.FRAG_ID] = m
 		d.count++
 		if int(d.count) == len(d.frags) {

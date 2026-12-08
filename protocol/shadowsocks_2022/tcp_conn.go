@@ -61,6 +61,7 @@ type TCPConn struct {
 
 	readMutex  sync.Mutex
 	writeMutex sync.Mutex
+	closeOnce  sync.Once
 
 	bufReader *ReusableReader
 
@@ -91,9 +92,30 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 }
 
 func (c *TCPConn) Close() error {
-	pool.PutBuffer(c.payloadLengthBuf)
-	c.bufReader.reset()
-	return c.Conn.Close()
+	var err error
+	c.closeOnce.Do(func() {
+		// Close the underlying conn first: a Read parked in ReadFull wakes on
+		// it and releases readMutex, so the recycle below cannot race a live
+		// reader (and the same buffer cannot be put twice).
+		err = c.Conn.Close()
+		for range 10 {
+			if c.readMutex.TryLock() {
+				pool.PutBuffer(c.payloadLengthBuf)
+				c.bufReader.reset()
+				c.readMutex.Unlock()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// A reader is still inside the critical section; do not recycle arrays
+		// it may touch. Settle the accounting instead.
+		pool.AbandonBuffer(c.payloadLengthBuf)
+		c.bufReader.abandon()
+	})
+	if err == nil {
+		err = c.Conn.Close()
+	}
+	return err
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -211,18 +233,21 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	// Slow path
 	payload := pool.GetBuffer(payloadLength + c.cipherConf.TagLen)
 	if _, err = io.ReadFull(c.Conn, payload); err != nil {
+		pool.PutBuffer(payload)
 		return 0, err
 	}
-	payload, err = c.cipherRead.Open(payload[:0], nonceRead, payload, nil)
+	decrypted, err := c.cipherRead.Open(payload[:0], nonceRead, payload, nil)
 	if err != nil {
+		// Keep the original slice: Open returns nil on auth failure, so
+		// putting the result would leak the buffer.
 		pool.PutBuffer(payload)
 		return 0, protocol.ErrFailAuth
 	}
 	common.BytesIncLittleEndian(nonceRead)
 
-	n = copy(b, payload)
-	if len(payload) > n {
-		c.bufReader.fill(payload, n)
+	n = copy(b, decrypted)
+	if len(decrypted) > n {
+		c.bufReader.fill(decrypted, n)
 	} else {
 		pool.PutBuffer(payload)
 	}
@@ -394,6 +419,14 @@ func (r *ReusableReader) read(p []byte) int {
 
 func (r *ReusableReader) reset() {
 	pool.PutBuffer(r.data)
+	r.data = nil
+	r.offset = 0
+}
+
+// abandon settles the accounting without recycling the array, for callers that
+// cannot prove nobody else still references it.
+func (r *ReusableReader) abandon() {
+	pool.AbandonBuffer(r.data)
 	r.data = nil
 	r.offset = 0
 }

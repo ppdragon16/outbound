@@ -51,7 +51,7 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 		n := copy(b, ho.buf[ho.offset:])
 		ho.offset += n
 		if ho.offset == len(ho.buf) {
-			pool.PutBuffer(ho.buf)
+			// ho.buf is a slice of the append-grown headerBuf, not a pool buffer.
 			ho.buf = nil
 		}
 		return n, nil
@@ -89,7 +89,7 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 				ho.buf = ho.headerBuf
 				ho.offset = idx + 4 + n
 			} else {
-				pool.PutBuffer(ho.headerBuf)
+				// headerBuf is append-grown heap storage, never pooled.
 				ho.headerBuf = nil
 			}
 			return n, nil

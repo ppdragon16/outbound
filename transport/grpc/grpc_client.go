@@ -190,6 +190,12 @@ func (c *ClientConn) Close() error {
 		c.cancel()
 	}
 	c.closer()
+	c.muReading.Lock()
+	if c.buf != nil {
+		pool.PutBuffer(c.buf)
+		c.buf = nil
+	}
+	c.muReading.Unlock()
 	return nil
 }
 func (c *ClientConn) CloseWrite() error {
