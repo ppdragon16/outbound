@@ -49,7 +49,7 @@ func (h *Hasher) pushSubtree(cv [8]uint32, height int) {
 }
 
 func (h *Hasher) rootNode() guts.Node {
-	n := guts.CompressChunk(h.buf[:h.buflen], &h.key, h.counter, h.flags)
+	n := guts.CompressSlice(h.buf[:h.buflen], &h.key, h.counter, h.flags)
 	for i := range 64 {
 		if h.hasSubtreeAtHeight(i) {
 			n = guts.ParentNode(h.stack[i], guts.ChainingValue(n), &h.key, h.flags)
@@ -68,7 +68,7 @@ func (h *Hasher) Write(p []byte) (int, error) {
 		h.buflen += n
 		p = p[n:]
 		if h.buflen == guts.ChunkSize && len(p) > 0 {
-			n := guts.CompressChunk(h.buf[:], &h.key, h.counter, h.flags)
+			n := guts.CompressSlice(h.buf[:], &h.key, h.counter, h.flags)
 			h.pushSubtree(guts.ChainingValue(n), 0)
 			h.buflen = 0
 		}
@@ -76,7 +76,7 @@ func (h *Hasher) Write(p []byte) (int, error) {
 
 	// 处理完整的块 (Synchronous loop)
 	for len(p) > guts.ChunkSize {
-		n := guts.CompressChunk(p[:guts.ChunkSize], &h.key, h.counter, h.flags)
+		n := guts.CompressSlice(p[:guts.ChunkSize], &h.key, h.counter, h.flags)
 		h.pushSubtree(guts.ChainingValue(n), 0)
 		p = p[guts.ChunkSize:]
 	}
