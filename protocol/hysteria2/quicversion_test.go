@@ -70,14 +70,24 @@ func TestQuicVersionPreference(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewClient: %v", err)
 			}
-			// The blackhole never answers, so Connect never completes; only the
-			// first flight matters here. Connect bounds itself internally.
-			go func() {
-				if err := c.Connect(); err != nil {
-					t.Logf("connect err: %v", err)
+			// The blackhole never answers, so Connect cannot succeed; only the
+			// first flight matters here. Connect bounds itself internally, and
+			// the goroutine is joined before the test returns: logging from it
+			// after the subtest finished panics the test binary ("Log in
+			// goroutine after ... has completed").
+			connectErr := make(chan error, 1)
+			go func() { connectErr <- c.Connect() }()
+			defer func() {
+				_ = c.Disconnect()
+				select {
+				case err := <-connectErr:
+					if err != nil {
+						t.Logf("connect err: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Errorf("Connect did not return after Disconnect")
 				}
 			}()
-			defer func() { _ = c.Disconnect() }()
 
 			select {
 			case pkt := <-pktCh:
