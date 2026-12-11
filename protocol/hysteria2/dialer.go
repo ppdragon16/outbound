@@ -10,6 +10,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
@@ -70,6 +71,19 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		config.BandwidthConfig = f.BandwidthConfig
 		config.UDPHopInterval = f.UDPHopInterval
 		config.ObfsPassword = f.ObfsPassword
+	}
+	// Prefer the header's declared receive bandwidth; fall back to the
+	// BandwidthConfig rate for callers that only set the latter.
+	rx := header.QuicRxBytesPerSec
+	if rx == 0 {
+		rx = config.BandwidthConfig.MaxRx
+	}
+	if rx > 0 {
+		win := quicwin.ForRxBytesPerSecWithRTT(rx, header.QuicRxRTT)
+		config.QUICConfig.InitialStreamReceiveWindow = win.InitialStream
+		config.QUICConfig.MaxStreamReceiveWindow = win.MaxStream
+		config.QUICConfig.InitialConnectionReceiveWindow = win.InitialConn
+		config.QUICConfig.MaxConnectionReceiveWindow = win.MaxConn
 	}
 
 	serverAddr := net.JoinHostPort(host, port)

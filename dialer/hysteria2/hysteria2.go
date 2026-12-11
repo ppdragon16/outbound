@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -25,15 +26,17 @@ func init() {
 }
 
 type Hysteria2 struct {
-	Name         string
-	User         string
-	Password     string
-	Server       string
-	Insecure     bool
-	Sni          string
-	PinSHA256    string
-	MaxTx        uint64
-	MaxRx        uint64
+	Name      string
+	User      string
+	Password  string
+	Server    string
+	Insecure  bool
+	Sni       string
+	PinSHA256 string
+	MaxTx     uint64
+	MaxRx     uint64
+	// RTT overrides the global RTT assumption used for window sizing.
+	RTT          time.Duration
 	ObfsPassword string
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
 	QuicV2 bool
@@ -75,26 +78,33 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 		UDPHopInterval: option.UDPHopInterval,
 		ObfsPassword:   s.ObfsPassword,
 	}
-	if s.MaxTx > 0 && s.MaxRx > 0 {
+	maxRx, maxTx := s.MaxRx, s.MaxTx
+	if maxRx == 0 && option.BandwidthMaxRx != "" {
+		v, perr := bandwidth.Parse(option.BandwidthMaxRx)
+		if perr != nil {
+			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", perr)
+		}
+		maxRx = v
+	}
+	if maxTx == 0 && option.BandwidthMaxTx != "" {
+		v, perr := bandwidth.Parse(option.BandwidthMaxTx)
+		if perr != nil {
+			return nil, fmt.Errorf("invalid bandwidth value for MaxTx: %w", perr)
+		}
+		maxTx = v
+	}
+	if maxRx > 0 && maxTx > 0 {
 		feature1.BandwidthConfig = client.BandwidthConfig{
-			MaxRx: s.MaxRx,
-			MaxTx: s.MaxTx,
+			MaxRx: maxRx,
+			MaxTx: maxTx,
 		}
-	} else if option.BandwidthMaxRx != "" && option.BandwidthMaxTx != "" {
-		maxRx, err := bandwidth.Parse(option.BandwidthMaxRx)
-		if err != nil {
-			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", err)
-		}
-		maxTx, err := bandwidth.Parse(option.BandwidthMaxTx)
-		if err != nil {
-			return nil, fmt.Errorf("invalid bandwidth value for MaxTx: %w", err)
-		}
-		if maxRx > 0 && maxTx > 0 {
-			feature1.BandwidthConfig = client.BandwidthConfig{
-				MaxRx: maxRx,
-				MaxTx: maxTx,
-			}
-		}
+	}
+	// The declared download rate also sizes the QUIC receive windows; it is
+	// independent of whether Brutal (which needs both directions) is enabled.
+	header.QuicRxBytesPerSec = maxRx
+	header.QuicRxRTT = s.RTT
+	if header.QuicRxRTT == 0 {
+		header.QuicRxRTT = option.BandwidthRTT
 	}
 	header.Feature1 = feature1
 
@@ -149,13 +159,22 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		}
 	}
 	var maxTx, maxRx uint64
-	if q.Get("maxTx") != "" && q.Get("maxRx") != "" {
-		maxTx, err = strconv.ParseUint(q.Get("maxTx"), 10, 64)
+	if v := q.Get("maxTx"); v != "" {
+		maxTx, err = bandwidth.Parse(v)
 		if err != nil {
 			return nil, dialer.InvalidParameterErr
 		}
-		maxRx, err = strconv.ParseUint(q.Get("maxRx"), 10, 64)
+	}
+	if v := q.Get("maxRx"); v != "" {
+		maxRx, err = bandwidth.Parse(v)
 		if err != nil {
+			return nil, dialer.InvalidParameterErr
+		}
+	}
+	var rtt time.Duration
+	if v := q.Get("rtt"); v != "" {
+		rtt, err = time.ParseDuration(v)
+		if err != nil || rtt <= 0 {
 			return nil, dialer.InvalidParameterErr
 		}
 	}
@@ -180,6 +199,7 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		PinSHA256:    q.Get("pinSHA256"),
 		MaxTx:        maxTx,
 		MaxRx:        maxRx,
+		RTT:          rtt,
 		ObfsPassword: obfsPassword,
 		QuicV2:       QuicV2Requested(q),
 	}
@@ -207,9 +227,14 @@ func (s *Hysteria2) ExportToURL() string {
 	if s.PinSHA256 != "" {
 		q.Set("pinSHA256", s.PinSHA256)
 	}
-	if s.MaxTx > 0 && s.MaxRx > 0 {
+	if s.MaxTx > 0 {
 		q.Set("maxTx", strconv.FormatUint(s.MaxTx, 10))
+	}
+	if s.MaxRx > 0 {
 		q.Set("maxRx", strconv.FormatUint(s.MaxRx, 10))
+	}
+	if s.RTT > 0 {
+		q.Set("rtt", s.RTT.String())
 	}
 	if s.ObfsPassword != "" {
 		q.Set("obfs", "salamander")

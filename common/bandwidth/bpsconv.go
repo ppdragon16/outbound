@@ -10,6 +10,7 @@ package bandwidth
 
 import (
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -60,3 +61,14 @@ func Parse(s string) (uint64, error) {
 }
 
 // /////// reference end
+
+// FromQuery returns the first non-empty value among keys parsed as a
+// bandwidth (plain bytes/s or a value with a unit suffix, see Parse).
+func FromQuery(q url.Values, keys ...string) (uint64, error) {
+	for _, key := range keys {
+		if v := strings.TrimSpace(q.Get(key)); v != "" {
+			return Parse(v)
+		}
+	}
+	return 0, nil
+}

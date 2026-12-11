@@ -10,6 +10,7 @@ import (
 	"time"
 
 	C "github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
@@ -91,16 +92,17 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 		return d.sharedTransport, addrs, nil
 	}
+	win := quicwin.ForRxBytesPerSecWithRTT(header.QuicRxBytesPerSec, header.QuicRxRTT)
 	d.clientRing = newClientRing(func(capabilityCallback func(n int64)) *clientImpl {
 		ctx, cancel := context.WithCancel(context.Background())
 		return &clientImpl{
 			ClientOption: &ClientOption{
 				TlsConfig: header.TlsConfig,
 				QuicConfig: &quic.Config{
-					InitialStreamReceiveWindow:     common.InitialStreamReceiveWindow,
-					MaxStreamReceiveWindow:         common.MaxStreamReceiveWindow,
-					InitialConnectionReceiveWindow: common.InitialConnectionReceiveWindow,
-					MaxConnectionReceiveWindow:     common.MaxConnectionReceiveWindow,
+					InitialStreamReceiveWindow:     win.InitialStream,
+					MaxStreamReceiveWindow:         win.MaxStream,
+					InitialConnectionReceiveWindow: win.InitialConn,
+					MaxConnectionReceiveWindow:     win.MaxConn,
 					MaxIncomingStreams:             quicMaxOpenIncomingStreams,
 					KeepAlivePeriod:                5 * time.Second,
 					DisablePathMTUDiscovery:        false,

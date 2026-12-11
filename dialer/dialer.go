@@ -21,6 +21,7 @@ type ExtraOption struct {
 	UtlsImitate         string
 	BandwidthMaxTx      string
 	BandwidthMaxRx      string
+	BandwidthRTT        time.Duration
 	UDPHopInterval      time.Duration
 }
 

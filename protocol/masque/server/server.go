@@ -33,7 +33,7 @@ import (
 	quic "github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
 
-	"github.com/daeuniverse/outbound/protocol/tuic/common"
+	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	quiccongestion "github.com/daeuniverse/quic-go/congestion"
 	"github.com/daeuniverse/quic-go/quicvarint"
@@ -107,13 +107,14 @@ func New(conf Config) (*Server, error) {
 	// Mirror the client's transport tuning: the relay carries whatever the
 	// peer sends, and the default cubic controller plus small windows cap a
 	// long-RTT path far below the line rate.
+	win := quicwin.ForRxBytesPerSec(0)
 	quicConf := &quic.Config{
 		Allow0RTT:                      true,
 		InitialCongestionControl:       initialCC(conf.CongestionControl, conf.Bandwidth),
-		InitialStreamReceiveWindow:     common.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         common.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: common.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     common.MaxConnectionReceiveWindow,
+		InitialStreamReceiveWindow:     win.InitialStream,
+		MaxStreamReceiveWindow:         win.MaxStream,
+		InitialConnectionReceiveWindow: win.InitialConn,
+		MaxConnectionReceiveWindow:     win.MaxConn,
 		KeepAlivePeriod:                10 * time.Second,
 		MaxIncomingStreams:             conf.MaxIncomingStreams,
 	}

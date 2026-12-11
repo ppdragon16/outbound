@@ -1,6 +1,9 @@
 package tuic
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestTuicURLQuicV2(t *testing.T) {
 	parsed, err := ParseTuicURL("tuic://uuid:pass@example.com:443?quic_version=2")
@@ -100,5 +103,51 @@ func TestTuicURLZeroRTT(t *testing.T) {
 	}
 	if parsed.ZeroRTT {
 		t.Fatal("0-RTT must be opt-in")
+	}
+}
+
+func TestTuicURLMaxRx(t *testing.T) {
+	// Plain bytes/s and unit-suffixed values both parse; the value survives a
+	// round trip so the panel link keeps the per-link bandwidth.
+	for _, tc := range []struct {
+		link string
+		want uint64
+	}{
+		{"tuic://uuid:pass@example.com:443?maxRx=62500000", 62500000},
+		{"tuic://uuid:pass@example.com:443?maxRx=500mbps", 62500000},
+		{"tuic://uuid:pass@example.com:443", 0},
+	} {
+		parsed, err := ParseTuicURL(tc.link)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.link, err)
+		}
+		if parsed.MaxRx != tc.want {
+			t.Fatalf("%s: MaxRx = %d, want %d", tc.link, parsed.MaxRx, tc.want)
+		}
+		reparsed, err := ParseTuicURL(parsed.ExportToURL())
+		if err != nil {
+			t.Fatalf("%s: reparse: %v", tc.link, err)
+		}
+		if reparsed.MaxRx != tc.want {
+			t.Fatalf("%s: round trip lost maxRx: %q", tc.link, parsed.ExportToURL())
+		}
+	}
+	if _, err := ParseTuicURL("tuic://uuid:pass@example.com:443?maxRx=abc"); err == nil {
+		t.Fatal("malformed maxRx must be rejected")
+	}
+
+	withRTT, err := ParseTuicURL("tuic://uuid:pass@example.com:443?maxRx=500mbps&rtt=300ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withRTT.RTT != 300*time.Millisecond {
+		t.Fatalf("RTT = %v, want 300ms", withRTT.RTT)
+	}
+	reparsedRTT, err := ParseTuicURL(withRTT.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsedRTT.RTT != withRTT.RTT {
+		t.Fatalf("round trip lost rtt: %q", withRTT.ExportToURL())
 	}
 }

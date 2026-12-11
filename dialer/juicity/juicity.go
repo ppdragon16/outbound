@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -32,6 +34,11 @@ type Juicity struct {
 	AllowInsecure         bool
 	CongestionControl     string
 	PinnedCertchainSha256 string
+	// MaxRx is the link's declared receive bandwidth (bytes/s) from ?maxRx=,
+	// used to size the QUIC receive windows; 0 means "use the global option".
+	MaxRx uint64
+	// RTT overrides the global RTT assumption used for window sizing.
+	RTT time.Duration
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
 	QuicV2   bool
 	Protocol string
@@ -82,13 +89,27 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 	if s.QuicV2 {
 		flags |= protocol.Flags_Quic_PreferV2
 	}
+	// Per-link bandwidth and RTT win over the global options.
+	rxBytesPerSec := s.MaxRx
+	if rxBytesPerSec == 0 && option.BandwidthMaxRx != "" {
+		rxBytesPerSec, err = bandwidth.Parse(option.BandwidthMaxRx)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", err)
+		}
+	}
+	rtt := s.RTT
+	if rtt == 0 {
+		rtt = option.BandwidthRTT
+	}
 	if d, err = protocol.NewDialer("juicity", d, protocol.Header{
-		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-		Feature1:     s.CongestionControl,
-		TlsConfig:    tlsConfig,
-		User:         s.User,
-		Password:     s.Password,
-		Flags:        flags,
+		ProxyAddress:      net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+		QuicRxBytesPerSec: rxBytesPerSec,
+		QuicRxRTT:         rtt,
+		Feature1:          s.CongestionControl,
+		TlsConfig:         tlsConfig,
+		User:              s.User,
+		Password:          s.Password,
+		Flags:             flags,
 	}); err != nil {
 		return nil, err
 	}
@@ -132,6 +153,17 @@ func ParseJuicityURL(u string) (data *Juicity, err error) {
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
+	maxRx, err := bandwidth.FromQuery(t.Query(), "maxRx", "max_rx")
+	if err != nil {
+		return nil, dialer.InvalidParameterErr
+	}
+	var rtt time.Duration
+	if v := t.Query().Get("rtt"); v != "" {
+		rtt, err = time.ParseDuration(v)
+		if err != nil || rtt <= 0 {
+			return nil, dialer.InvalidParameterErr
+		}
+	}
 	password, _ := t.User.Password()
 	data = &Juicity{
 		Name:                  t.Fragment,
@@ -144,6 +176,8 @@ func ParseJuicityURL(u string) (data *Juicity, err error) {
 		CongestionControl:     t.Query().Get("congestion_control"),
 		QuicV2:                QuicV2Requested(t.Query()),
 		PinnedCertchainSha256: t.Query().Get("pinned_certchain_sha256"),
+		MaxRx:                 maxRx,
+		RTT:                   rtt,
 		Protocol:              "juicity",
 	}
 	return data, nil
@@ -163,6 +197,12 @@ func (t *Juicity) ExportToURL() string {
 	common.SetValue(&q, "sni", t.Sni)
 	common.SetValue(&q, "congestion_control", t.CongestionControl)
 	common.SetValue(&q, "pinned_certchain_sha256", t.PinnedCertchainSha256)
+	if t.MaxRx > 0 {
+		q.Set("maxRx", strconv.FormatUint(t.MaxRx, 10))
+	}
+	if t.RTT > 0 {
+		q.Set("rtt", t.RTT.String())
+	}
 	if t.QuicV2 {
 		common.SetValue(&q, "quic_version", "2")
 	}

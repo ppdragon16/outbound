@@ -1,17 +1,26 @@
 package protocol
 
+import "time"
+
 import utls "github.com/refraction-networking/utls"
 
 type Header struct {
 	ProxyAddress string
-	SNI          string
-	Feature1     any
-	Feature2     any
-	TlsConfig    *utls.Config
-	Cipher       string
-	User         string
-	Password     string
-	Flags        Flags
+	// QuicRxBytesPerSec is the declared receive bandwidth (bytes/s) of the
+	// underlying link, used by QUIC outbounds to size their receive windows.
+	// 0 means "unknown" (use the protocol defaults).
+	QuicRxBytesPerSec uint64
+	// QuicRxRTT is the RTT assumption used to convert QuicRxBytesPerSec into a
+	// BDP-sized window. 0 means "use the default" (200ms).
+	QuicRxRTT time.Duration
+	SNI       string
+	Feature1  any
+	Feature2  any
+	TlsConfig *utls.Config
+	Cipher    string
+	User      string
+	Password  string
+	Flags     Flags
 }
 
 type Flags uint64

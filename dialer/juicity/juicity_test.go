@@ -1,6 +1,9 @@
 package juicity
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestJuicityURLQuicV2(t *testing.T) {
 	parsed, err := ParseJuicityURL("juicity://uuid:pass@example.com:443?quic_version=2")
@@ -25,5 +28,42 @@ func TestJuicityURLQuicV2(t *testing.T) {
 	}
 	if off.QuicV2 {
 		t.Fatal("QUIC v2 must be opt-in")
+	}
+}
+
+func TestJuicityURLMaxRx(t *testing.T) {
+	parsed, err := ParseJuicityURL("juicity://uuid:pass@example.com:443?maxRx=500mbps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.MaxRx != 62500000 {
+		t.Fatalf("MaxRx = %d, want 62500000", parsed.MaxRx)
+	}
+	reparsed, err := ParseJuicityURL(parsed.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.MaxRx != parsed.MaxRx {
+		t.Fatalf("round trip lost maxRx: %q", parsed.ExportToURL())
+	}
+	if _, err := ParseJuicityURL("juicity://uuid:pass@example.com:443?maxRx=abc"); err == nil {
+		t.Fatal("malformed maxRx must be rejected")
+	}
+}
+
+func TestJuicityURLRTT(t *testing.T) {
+	parsed, err := ParseJuicityURL("juicity://uuid:pass@example.com:443?maxRx=500mbps&rtt=300ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.RTT != 300*time.Millisecond {
+		t.Fatalf("RTT = %v, want 300ms", parsed.RTT)
+	}
+	reparsed, err := ParseJuicityURL(parsed.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.RTT != parsed.RTT {
+		t.Fatalf("round trip lost rtt: %q", parsed.ExportToURL())
 	}
 }

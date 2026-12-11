@@ -6,10 +6,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -37,7 +39,12 @@ type Tuic struct {
 	// Cwnd is the congestion_control parameter: for "brutal" it carries the
 	// target bandwidth in bytes per second (community convention, matching
 	// sing-box and the tuic brutal forks).
-	Cwnd         int
+	Cwnd int
+	// MaxRx is the link's declared receive bandwidth (bytes/s) from ?maxRx=,
+	// used to size the QUIC receive windows; 0 means "use the global option".
+	MaxRx uint64
+	// RTT overrides the global RTT assumption used for window sizing.
+	RTT          time.Duration
 	Alpn         []string
 	Protocol     string
 	UdpRelayMode string
@@ -69,10 +76,24 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 	if s.ZeroRTT {
 		flags |= protocol.Flags_Quic_ZeroRTT
 	}
+	// Per-link bandwidth and RTT win over the global options.
+	rxBytesPerSec := s.MaxRx
+	if rxBytesPerSec == 0 && option.BandwidthMaxRx != "" {
+		rxBytesPerSec, err = bandwidth.Parse(option.BandwidthMaxRx)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", err)
+		}
+	}
+	rtt := s.RTT
+	if rtt == 0 {
+		rtt = option.BandwidthRTT
+	}
 	if d, err = protocol.NewDialer("tuic", d, protocol.Header{
-		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-		Feature1:     s.CongestionControl,
-		Feature2:     s.Cwnd,
+		ProxyAddress:      net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+		QuicRxBytesPerSec: rxBytesPerSec,
+		QuicRxRTT:         rtt,
+		Feature1:          s.CongestionControl,
+		Feature2:          s.Cwnd,
 		TlsConfig: &utls.Config{
 			NextProtos:         s.Alpn,
 			MinVersion:         utls.VersionTLS13,
@@ -141,6 +162,17 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
+	maxRx, err := bandwidth.FromQuery(t.Query(), "maxRx", "max_rx")
+	if err != nil {
+		return nil, dialer.InvalidParameterErr
+	}
+	var rtt time.Duration
+	if v := t.Query().Get("rtt"); v != "" {
+		rtt, err = time.ParseDuration(v)
+		if err != nil || rtt <= 0 {
+			return nil, dialer.InvalidParameterErr
+		}
+	}
 	password, _ := t.User.Password()
 	data = &Tuic{
 		Name:              t.Fragment,
@@ -155,6 +187,8 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 		QuicV2:            QuicV2Requested(t.Query()),
 		ZeroRTT:           protocol.ZeroRTTRequested(t.Query()),
 		Cwnd:              cwndFromQuery(t),
+		MaxRx:             maxRx,
+		RTT:               rtt,
 		Alpn:              alpn,
 		UdpRelayMode:      strings.ToLower(t.Query().Get("udp_relay_mode")),
 		Protocol:          "tuic",
@@ -193,6 +227,12 @@ func (t *Tuic) ExportToURL() string {
 	}
 	if t.Cwnd > 0 {
 		common.SetValue(&q, "cwnd", strconv.Itoa(t.Cwnd))
+	}
+	if t.MaxRx > 0 {
+		q.Set("maxRx", strconv.FormatUint(t.MaxRx, 10))
+	}
+	if t.RTT > 0 {
+		q.Set("rtt", t.RTT.String())
 	}
 	if len(t.Alpn) > 0 {
 		common.SetValue(&q, "alpn", strings.Join(t.Alpn, ","))

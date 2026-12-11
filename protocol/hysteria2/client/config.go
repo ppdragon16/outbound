@@ -7,6 +7,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/oops"
 	"github.com/daeuniverse/outbound/protocol/direct"
@@ -16,13 +17,9 @@ import (
 )
 
 const (
-	defaultStreamReceiveWindow    = 8 * 1024 * 1024  // 8MB initial
-	defaultConnReceiveWindow      = 20 * 1024 * 1024 // 20MB initial
-	defaultMaxStreamReceiveWindow = 32 * 1024 * 1024 // 32MB ceiling (netem sweep peak)
-	defaultMaxConnReceiveWindow   = 64 * 1024 * 1024 // 64MB ceiling (stream x2)
-	defaultMaxIdleTimeout         = 30 * time.Second
-	defaultKeepAlivePeriod        = 10 * time.Second
-	defaultHandshakeIdleTimeout   = 10 * time.Second
+	defaultMaxIdleTimeout       = 30 * time.Second
+	defaultKeepAlivePeriod      = 10 * time.Second
+	defaultHandshakeIdleTimeout = 10 * time.Second
 )
 
 type Config struct {
@@ -69,22 +66,22 @@ func (c *Config) verifyAndFill() error {
 		return oops.In("Hysteria2 Config Verify").With("field", "Addrs").With("reason", "must be non-empty").New("invalid config")
 	}
 	if c.QUICConfig.InitialStreamReceiveWindow == 0 {
-		c.QUICConfig.InitialStreamReceiveWindow = defaultStreamReceiveWindow
+		c.QUICConfig.InitialStreamReceiveWindow = quicwin.DefaultInitialStream
 	} else if c.QUICConfig.InitialStreamReceiveWindow < 16384 {
 		return oops.In("Hysteria2 Config Verify").With("field", "QUICConfig.InitialStreamReceiveWindow").With("reason", "must be at least 16384").New("invalid config")
 	}
 	if c.QUICConfig.MaxStreamReceiveWindow == 0 {
-		c.QUICConfig.MaxStreamReceiveWindow = defaultMaxStreamReceiveWindow
+		c.QUICConfig.MaxStreamReceiveWindow = quicwin.DefaultMaxStream
 	} else if c.QUICConfig.MaxStreamReceiveWindow < 16384 {
 		return oops.In("Hysteria2 Config Verify").With("field", "QUICConfig.MaxStreamReceiveWindow").With("reason", "must be at least 16384").New("invalid config")
 	}
 	if c.QUICConfig.InitialConnectionReceiveWindow == 0 {
-		c.QUICConfig.InitialConnectionReceiveWindow = defaultConnReceiveWindow
+		c.QUICConfig.InitialConnectionReceiveWindow = quicwin.DefaultInitialConn
 	} else if c.QUICConfig.InitialConnectionReceiveWindow < 16384 {
 		return oops.In("Hysteria2 Config Verify").With("field", "QUICConfig.InitialConnectionReceiveWindow").With("reason", "must be at least 16384").New("invalid config")
 	}
 	if c.QUICConfig.MaxConnectionReceiveWindow == 0 {
-		c.QUICConfig.MaxConnectionReceiveWindow = defaultMaxConnReceiveWindow
+		c.QUICConfig.MaxConnectionReceiveWindow = quicwin.DefaultMaxConn
 	} else if c.QUICConfig.MaxConnectionReceiveWindow < 16384 {
 		return oops.In("Hysteria2 Config Verify").With("field", "QUICConfig.MaxConnectionReceiveWindow").With("reason", "must be at least 16384").New("invalid config")
 	}

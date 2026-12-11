@@ -24,9 +24,9 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
-	"github.com/daeuniverse/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 )
 
@@ -194,6 +194,7 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	if sni == "" {
 		sni = host
 	}
+	win := quicwin.ForRxBytesPerSec(0)
 	c := &Client{
 		addr:      addr,
 		authority: addr,
@@ -210,10 +211,10 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 			// default, plus the netem-tuned receive windows and a keepalive.
 			// Without these a long-RTT path with any loss collapses to a few
 			// hundred kbit/s, which is exactly where a tunnel gets used.
-			InitialStreamReceiveWindow:     common.InitialStreamReceiveWindow,
-			MaxStreamReceiveWindow:         common.MaxStreamReceiveWindow,
-			InitialConnectionReceiveWindow: common.InitialConnectionReceiveWindow,
-			MaxConnectionReceiveWindow:     common.MaxConnectionReceiveWindow,
+			InitialStreamReceiveWindow:     win.InitialStream,
+			MaxStreamReceiveWindow:         win.MaxStream,
+			InitialConnectionReceiveWindow: win.InitialConn,
+			MaxConnectionReceiveWindow:     win.MaxConn,
 			KeepAlivePeriod:                10 * time.Second,
 		},
 		alive: atomic.Bool{},
