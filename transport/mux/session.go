@@ -76,6 +76,8 @@ func (s *session) run() {
 	// TCP segment. run() is the session's only reader of s.conn, and no
 	// read deadline is ever set on it, so buffering is safe here. The
 	// adaptive reader starts at 2KiB and grows to 32KiB under burst load.
+	// Everything below MUST read through br: mixing buffered header reads
+	// with raw s.conn payload reads drops bytes the reader already buffered.
 	br := iout.NewAdaptiveReader(s.conn)
 	defer br.Release()
 
@@ -125,11 +127,11 @@ func (s *session) run() {
 			st, ok := s.streams[sid]
 			s.streamsMu.RUnlock()
 			if ok {
-				if err := st.readData(s.conn); err != nil {
+				if err := st.readData(br); err != nil {
 					return
 				}
 			} else {
-				if _, err := io.ReadFull(s.conn, dataLen[:]); err != nil {
+				if _, err := io.ReadFull(br, dataLen[:]); err != nil {
 					return
 				}
 				dLen := int(binary.BigEndian.Uint16(dataLen[:]))
