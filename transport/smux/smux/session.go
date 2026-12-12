@@ -32,7 +32,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -434,10 +433,12 @@ func (s *Session) recvLoop() {
 	var hdr rawHeader
 	var updHdr updHeader
 
-	// Buffered + adaptive reads: see common/iout.AdaptiveReader. recvLoop
-	// is the session's only reader of s.conn.
-	br := iout.NewAdaptiveReader(s.conn)
-	defer br.Release()
+	// Read frames straight from the transport. The framing is self-delimiting
+	// (8-byte header, then a known payload length), so a read-ahead buffer
+	// only inserts one more copy: payloads are large enough to bypass any
+	// buffer anyway, and a record-oriented transport (TLS) already buffers
+	// beneath us. transport/mux keeps iout.AdaptiveReader because it reads
+	// several tiny fields per message, where the syscall amortization pays.
 
 	for {
 		// Wait until we have tokens or session is closed.
@@ -454,7 +455,7 @@ func (s *Session) recvLoop() {
 
 		// As long as we have tokens, try to read frames.
 		// read header first
-		_, err := io.ReadFull(br, hdr[:])
+		_, err := io.ReadFull(s.conn, hdr[:])
 		if err != nil {
 			s.notifyReadError(err)
 			return
@@ -526,7 +527,7 @@ func (s *Session) recvLoop() {
 			// is consumed, and only the head still carries cap == 2^n, which
 			// pool.PutBuffer requires to recycle the buffer.
 			buf := pool.GetBuffer(int(hdr.Length()))
-			written, err := io.ReadFull(br, buf)
+			written, err := io.ReadFull(s.conn, buf)
 			if err != nil {
 				s.notifyReadError(err)
 
@@ -558,7 +559,7 @@ func (s *Session) recvLoop() {
 				return
 			}
 
-			_, err := io.ReadFull(br, updHdr[:])
+			_, err := io.ReadFull(s.conn, updHdr[:])
 			if err != nil {
 				s.notifyReadError(err)
 				return
