@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"testing"
+
+	"github.com/daeuniverse/outbound/pool"
 )
 
 // chunkReader delivers a fixed blob in chunks, recording the size of every
@@ -104,4 +106,35 @@ func TestFrameReaderAdaptiveGrowthAndRemainder(t *testing.T) {
 		t.Fatal("bypass read must not count as growth evidence")
 	}
 	_ = cr.maxReq
+}
+
+// A session that was busy once must not pin a large buffer forever: small
+// fills halve the buffer one step at a time, back to the starting size.
+func TestFrameReaderShrinksWhenIdle(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5A}, 8)
+	cr := &chunkReader{data: append([]byte{}, payload...)}
+	r := NewAdaptiveReader(cr)
+	// Pretend a past burst grew the buffer to the cap.
+	pool.PutBuffer(r.buf)
+	r.buf = pool.GetBuffer(maxAdaptiveReadBufferSize)
+
+	for r.buf != nil && len(r.buf) > minAdaptiveReadBufferSize {
+		before := len(r.buf)
+		p := make([]byte, 8)
+		n, err := r.Read(p)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if n > 0 && !bytes.Equal(p[:n], payload[:n]) {
+			t.Fatalf("corrupted payload after shrink: %x", p[:n])
+		}
+		if len(r.buf) >= before && r.start == 0 && r.end == 0 && n == 0 {
+			// EOF with no leftovers: the only shrink left is below min.
+			break
+		}
+	}
+	if len(r.buf) != minAdaptiveReadBufferSize {
+		t.Fatalf("idle buffer = %d, want %d", len(r.buf), minAdaptiveReadBufferSize)
+	}
+	r.Release()
 }

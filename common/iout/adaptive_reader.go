@@ -22,11 +22,12 @@ const (
 // with 2KiB, a QUIC-video session absorbing multi-frame TCP segments wants
 // as much as 32KiB.
 //
-// Growth policy mirrors the relay loop's: whenever a fill consumed the
-// entire buffer (i.e. the kernel had at least cap bytes ready - evidence
-// the working set exceeds our capacity), the buffer doubles, up to the cap.
-// Shrinkage is deliberately not implemented: sessions that were busy once
-// tend to be busy again, and the cap bounds the cost.
+// Growth and shrinkage mirror the relay loop's: whenever a fill consumed the
+// entire buffer (i.e. the kernel had at least cap bytes ready - evidence the
+// working set exceeds our capacity), the buffer doubles up to the cap; when a
+// fill yields less than half the buffer (the session went quiet), it halves
+// once per fill, down to the starting size. That keeps a session that was
+// busy once from pinning a 32KiB buffer for its whole (possibly long) life.
 //
 // Like bufio, large reads that fit the caller's slice bypass the buffer
 // with a single syscall straight into it (no copy, no growth signal).
@@ -93,6 +94,16 @@ func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
 	r.start, r.end = 0, 0
 	n, err = r.conn.Read(r.buf)
 	r.lastFillFull = n == len(r.buf)
+	if !r.lastFillFull && len(r.buf) > minAdaptiveReadBufferSize && n < len(r.buf)>>1 {
+		// Quiet session: shrink one step (the same evidence the relay loop
+		// uses). Copy the freshly read bytes into the smaller buffer before
+		// recycling the old one.
+		newSize := len(r.buf) >> 1
+		shrunk := pool.GetBuffer(newSize)
+		copy(shrunk, r.buf[:n])
+		pool.PutBuffer(r.buf)
+		r.buf = shrunk
+	}
 	copied := copy(p, r.buf[:n])
 	if copied < n {
 		// Stash the bytes the caller had no room for; hand them out on the
