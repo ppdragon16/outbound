@@ -67,12 +67,13 @@ func (h *harness) send(n int) {
 	}
 }
 
-// loseByTimer declares the oldest n outstanding packets lost via the legacy
-// OnCongestionEvent callback (loss-detection-timer path, RACK tail loss).
+// loseByTimer declares the oldest n outstanding packets lost via a loss-only
+// OnCongestionEventEx callback (matching quic-go's OnLossDetectionTimeout).
 func (h *harness) loseByTimer(n int) {
 	if n > len(h.outstanding) {
 		n = len(h.outstanding)
 	}
+	prior := h.inflight
 	var lost []congestion.LostPacketInfo
 	for i := 0; i < n; i++ {
 		o := h.outstanding[i]
@@ -80,9 +81,7 @@ func (h *harness) loseByTimer(n int) {
 		h.inflight -= o.size
 	}
 	h.outstanding = h.outstanding[n:]
-	for _, l := range lost {
-		h.s.OnCongestionEvent(l.PacketNumber, l.BytesLost, h.inflight)
-	}
+	h.s.OnCongestionEventEx(prior, h.clock.now, nil, lost)
 }
 
 // fill tops up in-flight to the congestion window (saturated sender).
@@ -389,28 +388,26 @@ func TestSamplerLostSendStates(t *testing.T) {
 	}
 }
 
-// TestTimerLossPath: losses declared by the loss-detection timer (legacy
-// OnCongestionEvent callback) must fold into the loss model on the next ACK
-// event, and the sampler must count them consistently.
+// TestTimerLossPath: losses declared by the loss-detection timer arrive as a
+// loss-only OnCongestionEventEx(acked=nil, lost=...) event, updating the
+// sampler, loss model, and bytesInFlight immediately without spuriously
+// advancing delivery rounds or zeroing bwLatest. Legacy OnCongestionEvent
+// remains a no-op so it cannot double-count losses.
 func TestTimerLossPath(t *testing.T) {
 	h := newHarness(t)
+	h.round()
+	bwLatestBefore := h.s.bwLatest
+	roundBefore := h.s.roundCount
+
 	h.send(20)
 	h.clock.now = h.clock.now.Add(roundRTT)
 	h.loseByTimer(3)
-	if !h.s.sampler.IsAppLimited() && h.s.sampler.TotalBytesLost() != 3*mss {
+
+	if h.s.sampler.TotalBytesLost() != 3*mss {
 		t.Fatalf("sampler totalBytesLost = %d, want %d", h.s.sampler.TotalBytesLost(), 3*mss)
 	}
-	if len(h.s.pendingLosses) != 3 {
-		t.Fatalf("pendingLosses = %d, want 3", len(h.s.pendingLosses))
-	}
-	if h.s.isLossInRound {
-		t.Fatalf("loss registered before the next ACK event")
-	}
-	// The next ACK event drains the queue into the loss model.
-	h.fill()
-	h.event(10, 0)
 	if !h.s.isLossInRound {
-		t.Fatalf("pending losses not folded into the loss model")
+		t.Fatalf("timer losses not recorded in loss model")
 	}
 	if h.s.bytesLostInRound != 3*mss {
 		t.Fatalf("bytesLostInRound = %d, want %d", h.s.bytesLostInRound, 3*mss)
@@ -418,8 +415,21 @@ func TestTimerLossPath(t *testing.T) {
 	if h.s.lossCountInRound != 3 {
 		t.Fatalf("lossCountInRound = %d, want 3", h.s.lossCountInRound)
 	}
-	if len(h.s.pendingLosses) != 0 {
-		t.Fatalf("pendingLosses = %d after drain, want 0", len(h.s.pendingLosses))
+	if h.s.bytesInFlight != h.inflight {
+		t.Fatalf("bytesInFlight = %d, want %d", h.s.bytesInFlight, h.inflight)
+	}
+	if h.s.roundCount != roundBefore {
+		t.Fatalf("loss-only event advanced roundCount from %d to %d", roundBefore, h.s.roundCount)
+	}
+	if h.s.bwLatest != bwLatestBefore {
+		t.Fatalf("loss-only event altered bwLatest from %v to %v", bwLatestBefore, h.s.bwLatest)
+	}
+
+	// Legacy OnCongestionEvent (e.g. ECN CE 0-byte notification) must be a no-op.
+	h.s.OnCongestionEvent(h.pn, 0, h.inflight)
+	if h.s.sampler.TotalBytesLost() != 3*mss || h.s.lossCountInRound != 3 {
+		t.Fatalf("legacy OnCongestionEvent mutated loss accounting: total=%d count=%d",
+			h.s.sampler.TotalBytesLost(), h.s.lossCountInRound)
 	}
 }
 

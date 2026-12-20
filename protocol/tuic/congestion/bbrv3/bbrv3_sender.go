@@ -118,23 +118,11 @@ type rateSample struct {
 	valid          bool                 // whether lastPacketSendState was valid
 }
 
-// pendingLoss carries a packet declared lost by the loss-detection timer
-// (legacy OnCongestionEvent callback) until the next ACK event folds it
-// into the loss model (see OnCongestionEvent).
-type pendingLoss struct {
-	pn        congestion.PacketNumber
-	bytesLost congestion.ByteCount
-	state     sendTimeState
-}
-
 type bbr3Sender struct {
 	rttStats congestion.RTTStatsProvider
 	clock    Clock
 	pacer    *common.Pacer
 	sampler  *bandwidthSampler
-
-	// losses declared by the loss timer, drained on the next ACK event
-	pendingLosses []pendingLoss
 
 	state      bbr3State
 	pacingGain float64
@@ -319,20 +307,9 @@ func (b *bbr3Sender) OnPacketAcked(number congestion.PacketNumber, ackedBytes, p
 }
 
 func (b *bbr3Sender) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
-	// Loss-detection-timer path: the fork's sentPacketHandler invokes this
-	// legacy callback for packets declared lost by the loss timer (early
-	// retransmit / RACK tail loss), and those packets never reach
-	// OnCongestionEventEx (their lostPacketsInfo entries are reset by the
-	// next ReceivedAck before it fires Ex). Keep the sampler consistent now
-	// and defer the model update (§5.5.10) to the next ACK event. Any ACK
-	// drains the queue, so it stays bounded by one loss episode.
-	if st := b.sampler.OnPacketLost(number, lostBytes); st.isValid {
-		b.pendingLosses = append(b.pendingLosses, pendingLoss{
-			pn:        number,
-			bytesLost: lostBytes,
-			state:     st,
-		})
-	}
+	// All ACK-based and timer-based losses are delivered via
+	// OnCongestionEventEx (consistent with BBRv1 and Brutal). Ignoring the
+	// legacy callback also avoids miscounting ECN-CE 0-byte notifications.
 }
 
 func (b *bbr3Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
@@ -639,24 +616,6 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	totalAckedBefore := b.sampler.TotalBytesAcked()
 	b.maybeAppLimited(priorInFlight)
 
-	// Drain losses queued by the loss-detection-timer path (see
-	// OnCongestionEvent) before processing this event, so per-round loss
-	// accounting (§5.5.10) sees them in chronological order.
-	if len(b.pendingLosses) != 0 {
-		pending := b.pendingLosses
-		b.pendingLosses = nil
-		lostInfos := make([]congestion.LostPacketInfo, 0, len(pending))
-		states := make([]sendTimeState, 0, len(pending))
-		for _, p := range pending {
-			lostInfos = append(lostInfos, congestion.LostPacketInfo{
-				PacketNumber: p.pn,
-				BytesLost:    p.bytesLost,
-			})
-			states = append(states, p.state)
-		}
-		b.handleLostPackets(lostInfos, states)
-	}
-
 	// Refresh local inflight (same accounting as v1).
 	b.bytesInFlight = priorInFlight
 	for _, p := range ackedPackets {
@@ -671,9 +630,12 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	// bandwidth sample, min RTT sample and send-time states for this event.
 	sample := b.sampler.OnCongestionEvent(eventTime, ackedPackets, lostPackets, b.maxBw(), infBandwidth, b.roundCount)
 
+	// A loss-only event (e.g. timer-based loss with ackedPackets == nil) has no
+	// delivery-rate sample; leave rs.valid false so it updates loss accounting
+	// and control parameters without advancing rounds or zeroing bwLatest.
 	rs := &rateSample{rtt: infRTT}
 	rs.newlyAcked = b.sampler.TotalBytesAcked() - totalAckedBefore
-	if sample.lastPacketSendState.isValid {
+	if len(ackedPackets) != 0 && sample.lastPacketSendState.isValid {
 		rs.valid = true
 		rs.deliveryRate = sample.sampleMaxBandwidth
 		rs.rtt = sample.sampleRtt
