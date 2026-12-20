@@ -53,9 +53,24 @@ func NewServerConn(tun proto.GunService_TunServer, localAddr net.Addr) *ServerCo
 	}
 }
 
+func (c *ServerConn) readCtx() context.Context {
+	c.deadlineMu.Lock()
+	ctx := c.ctxRead
+	c.deadlineMu.Unlock()
+	return ctx
+}
+
+func (c *ServerConn) writeCtx() context.Context {
+	c.deadlineMu.Lock()
+	ctx := c.ctxWrite
+	c.deadlineMu.Unlock()
+	return ctx
+}
+
 func (c *ServerConn) Read(p []byte) (n int, err error) {
+	ctxRead := c.readCtx()
 	select {
-	case <-c.ctxRead.Done():
+	case <-ctxRead.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -87,29 +102,32 @@ func (c *ServerConn) Read(p []byte) (n int, err error) {
 		}
 	}(readDone)
 	select {
-	case <-c.ctxRead.Done():
+	case <-ctxRead.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
 	case recvResp := <-readDone:
 		err = recvResp.err
 		if err != nil {
-			if code := status.Code(err); code == codes.Unavailable || status.Code(err) == codes.OutOfRange {
+			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
 				err = io.EOF
 			}
 			return 0, err
 		}
 		n = copy(p, recvResp.hunk.Data)
-		c.buf = pool.GetBuffer(len(recvResp.hunk.Data) - n)
-		copy(c.buf, recvResp.hunk.Data[n:])
-		c.offset = 0
+		if rem := len(recvResp.hunk.Data) - n; rem > 0 {
+			c.buf = pool.GetBuffer(rem)
+			copy(c.buf, recvResp.hunk.Data[n:])
+			c.offset = 0
+		}
 		return n, nil
 	}
 }
 
 func (c *ServerConn) Write(p []byte) (n int, err error) {
+	ctxWrite := c.writeCtx()
 	select {
-	case <-c.ctxWrite.Done():
+	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -118,30 +136,46 @@ func (c *ServerConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
+	payload := pool.GetBuffer(len(p))
+	copy(payload, p)
 	// set 1 to avoid channel leak
 	sendDone := make(chan error, 1)
 	// pass channel to the function to avoid closure leak
-	go func(sendDone chan error) {
+	go func(sendDone chan error, payload []byte) {
+		defer pool.PutBuffer(payload)
 		// FIXME: not really abort the send so there is some problems when recover
 		c.muSend.Lock()
 		defer c.muSend.Unlock()
-		e := c.tun.Send(&proto.Hunk{Data: p})
+		e := c.tun.Send(&proto.Hunk{Data: payload})
 		sendDone <- e
-	}(sendDone)
+	}(sendDone, payload)
 	select {
-	case <-c.ctxWrite.Done():
+	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
 	case err = <-sendDone:
-		if code := status.Code(err); code == codes.Unavailable || status.Code(err) == codes.OutOfRange {
-			err = io.EOF
+		if err != nil {
+			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
+				err = io.EOF
+			}
+			return 0, err
 		}
-		return len(p), err
+		return len(p), nil
 	}
 }
 
 func (c *ServerConn) Close() error {
+	c.deadlineMu.Lock()
+	if c.readDeadline != nil {
+		c.readDeadline.Stop()
+		c.readDeadline = nil
+	}
+	if c.writeDeadline != nil {
+		c.writeDeadline.Stop()
+		c.writeDeadline = nil
+	}
+	c.deadlineMu.Unlock()
 	select {
 	case <-c.ctx.Done():
 	default:
@@ -161,127 +195,59 @@ func (c *ServerConn) LocalAddr() net.Addr {
 	return c.localAddr
 }
 func (c *ServerConn) RemoteAddr() net.Addr {
-	p, _ := peer.FromContext(c.tun.Context())
+	p, ok := peer.FromContext(c.tun.Context())
+	if !ok || p == nil {
+		return nil
+	}
 	return p.Addr
+}
+
+func (c *ServerConn) setDeadlineLocked(slot **time.Timer, ctx *context.Context, cancel *func(), t time.Time) {
+	if *slot != nil {
+		(*slot).Stop()
+		*slot = nil
+	}
+	if !t.IsZero() && !t.After(time.Now()) {
+		(*cancel)()
+		return
+	}
+	if (*ctx).Err() != nil {
+		*ctx, *cancel = context.WithCancel(context.Background())
+	}
+	if t.IsZero() {
+		return
+	}
+	cancelDeadline := *cancel
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(t), func() {
+		c.deadlineMu.Lock()
+		defer c.deadlineMu.Unlock()
+		if *slot == timer {
+			cancelDeadline()
+		}
+	})
+	*slot = timer
 }
 
 func (c *ServerConn) SetDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	if now := time.Now(); t.After(now) {
-		// refresh the deadline if the deadline has been exceeded
-		select {
-		case <-c.ctxRead.Done():
-			c.ctxRead, c.cancelRead = context.WithCancel(context.Background())
-		default:
-		}
-		select {
-		case <-c.ctxWrite.Done():
-			c.ctxWrite, c.cancelWrite = context.WithCancel(context.Background())
-		default:
-		}
-		// reset the deadline timer to make the c.readClosed and c.writeClosed with the new pointer (if it is)
-		if c.readDeadline != nil {
-			c.readDeadline.Stop()
-		}
-		c.readDeadline = time.AfterFunc(t.Sub(now), func() {
-			c.deadlineMu.Lock()
-			defer c.deadlineMu.Unlock()
-			select {
-			case <-c.ctxRead.Done():
-			default:
-				c.cancelRead()
-			}
-		})
-		if c.writeDeadline != nil {
-			c.writeDeadline.Stop()
-		}
-		c.writeDeadline = time.AfterFunc(t.Sub(now), func() {
-			c.deadlineMu.Lock()
-			defer c.deadlineMu.Unlock()
-			select {
-			case <-c.ctxWrite.Done():
-			default:
-				c.cancelWrite()
-			}
-		})
-	} else {
-		select {
-		case <-c.ctxRead.Done():
-		default:
-			c.cancelRead()
-		}
-		select {
-		case <-c.ctxWrite.Done():
-		default:
-			c.cancelWrite()
-		}
-	}
+	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
+	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
 	return nil
 }
 
 func (c *ServerConn) SetReadDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	if now := time.Now(); t.After(now) {
-		// refresh the deadline if the deadline has been exceeded
-		select {
-		case <-c.ctxRead.Done():
-			c.ctxRead, c.cancelRead = context.WithCancel(context.Background())
-		default:
-		}
-		// reset the deadline timer to make the c.readClosed and c.writeClosed with the new pointer (if it is)
-		if c.readDeadline != nil {
-			c.readDeadline.Stop()
-		}
-		c.readDeadline = time.AfterFunc(t.Sub(now), func() {
-			c.deadlineMu.Lock()
-			defer c.deadlineMu.Unlock()
-			select {
-			case <-c.ctxRead.Done():
-			default:
-				c.cancelRead()
-			}
-		})
-	} else {
-		select {
-		case <-c.ctxRead.Done():
-		default:
-			c.cancelRead()
-		}
-	}
+	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
 	return nil
 }
 
 func (c *ServerConn) SetWriteDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	if now := time.Now(); t.After(now) {
-		// refresh the deadline if the deadline has been exceeded
-		select {
-		case <-c.ctxWrite.Done():
-			c.ctxWrite, c.cancelWrite = context.WithCancel(context.Background())
-		default:
-		}
-		if c.writeDeadline != nil {
-			c.writeDeadline.Stop()
-		}
-		c.writeDeadline = time.AfterFunc(t.Sub(now), func() {
-			c.deadlineMu.Lock()
-			defer c.deadlineMu.Unlock()
-			select {
-			case <-c.ctxWrite.Done():
-			default:
-				c.cancelWrite()
-			}
-		})
-	} else {
-		select {
-		case <-c.ctxWrite.Done():
-		default:
-			c.cancelWrite()
-		}
-	}
+	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
 	return nil
 }
 

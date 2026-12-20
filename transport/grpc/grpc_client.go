@@ -36,8 +36,14 @@ var (
 
 func CleanGlobalClientConnectionCache() {
 	globalCCAccess.Lock()
-	defer globalCCAccess.Unlock()
+	old := globalCCMap
 	globalCCMap = make(map[string]*clientConnMeta)
+	globalCCAccess.Unlock()
+	for _, meta := range old {
+		if meta != nil && meta.cc != nil {
+			_ = meta.cc.Close()
+		}
+	}
 }
 
 type ccCanceller func()
@@ -85,9 +91,24 @@ type RecvResp struct {
 	err  error
 }
 
+func (c *ClientConn) readCtx() context.Context {
+	c.deadlineMu.Lock()
+	ctx := c.ctxRead
+	c.deadlineMu.Unlock()
+	return ctx
+}
+
+func (c *ClientConn) writeCtx() context.Context {
+	c.deadlineMu.Lock()
+	ctx := c.ctxWrite
+	c.deadlineMu.Unlock()
+	return ctx
+}
+
 func (c *ClientConn) Read(p []byte) (n int, err error) {
+	ctxRead := c.readCtx()
 	select {
-	case <-c.ctxRead.Done():
+	case <-ctxRead.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -119,29 +140,32 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 		}
 	}(readDone)
 	select {
-	case <-c.ctxRead.Done():
+	case <-ctxRead.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
 	case recvResp := <-readDone:
 		err = recvResp.err
 		if err != nil {
-			if code := status.Code(err); code == codes.Unavailable || status.Code(err) == codes.OutOfRange {
+			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
 				err = io.EOF
 			}
 			return 0, err
 		}
 		n = copy(p, recvResp.hunk.Data)
-		c.buf = pool.GetBuffer(len(recvResp.hunk.Data) - n)
-		copy(c.buf, recvResp.hunk.Data[n:])
-		c.offset = 0
+		if rem := len(recvResp.hunk.Data) - n; rem > 0 {
+			c.buf = pool.GetBuffer(rem)
+			copy(c.buf, recvResp.hunk.Data[n:])
+			c.offset = 0
+		}
 		return n, nil
 	}
 }
 
 func (c *ClientConn) Write(p []byte) (n int, err error) {
+	ctxWrite := c.writeCtx()
 	select {
-	case <-c.ctxWrite.Done():
+	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -150,26 +174,34 @@ func (c *ClientConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
+	// Copy p into a pooled buffer owned by the sender goroutine so returning
+	// early on a write deadline never lets the caller mutate p while Send reads it.
+	payload := pool.GetBuffer(len(p))
+	copy(payload, p)
 	// set 1 to avoid channel leak
 	sendDone := make(chan error, 1)
 	// pass channel to the function to avoid closure leak
-	go func(sendDone chan error) {
+	go func(sendDone chan error, payload []byte) {
+		defer pool.PutBuffer(payload)
 		// FIXME: not really abort the send so there is some problems when recover
 		c.muSend.Lock()
 		defer c.muSend.Unlock()
-		e := c.tun.Send(&proto.Hunk{Data: p})
+		e := c.tun.Send(&proto.Hunk{Data: payload})
 		sendDone <- e
-	}(sendDone)
+	}(sendDone, payload)
 	select {
-	case <-c.ctxWrite.Done():
+	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
 	case err = <-sendDone:
-		if code := status.Code(err); code == codes.Unavailable || status.Code(err) == codes.OutOfRange {
-			err = io.EOF
+		if err != nil {
+			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
+				err = io.EOF
+			}
+			return 0, err
 		}
-		return len(p), err
+		return len(p), nil
 	}
 }
 
