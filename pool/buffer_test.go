@@ -1183,9 +1183,10 @@ func TestL1SurvivesRepeatedGC(t *testing.T) {
 		t.Fatalf("ActualBytes = %d, want %d", budget.ActualBytes, count*class)
 	}
 
-	// Retrieve all count buffers: every single one must be a RingHit with 0 Alloc.
+	// Retrieve all count buffers: every single one must be an L1Hit with 0 Alloc.
 	beforeAlloc := cs.Alloc
-	beforeRingHit := cs.RingHit
+	beforeL1Hit := cs.L1Hit
+	beforeL2Hit := cs.L2Hit
 	got := make([][]byte, count)
 	for k := range count {
 		got[k] = GetBuffer(class)
@@ -1195,8 +1196,24 @@ func TestL1SurvivesRepeatedGC(t *testing.T) {
 	if cs.Alloc != beforeAlloc {
 		t.Fatalf("Alloc increased by %d after GC, want 0", cs.Alloc-beforeAlloc)
 	}
-	if cs.RingHit != beforeRingHit+count {
-		t.Fatalf("RingHit delta = %d, want %d", cs.RingHit-beforeRingHit, count)
+	if cs.L1Hit != beforeL1Hit+count || cs.L2Hit != beforeL2Hit {
+		t.Fatalf("L1Hit delta=%d L2Hit delta=%d, want %d / 0",
+			cs.L1Hit-beforeL1Hit, cs.L2Hit-beforeL2Hit, count)
+	}
+	if cs.RingHit != cs.L1Hit+cs.L2Hit {
+		t.Fatalf("RingHit=%d != L1Hit(%d)+L2Hit(%d)", cs.RingHit, cs.L1Hit, cs.L2Hit)
+	}
+
+	// Verify L2 ring hit increments L2Hit (and RingHit) without bumping L1Hit.
+	putRing(i, make([]byte, class))
+	beforeL1Hit = cs.L1Hit
+	beforeL2Hit = cs.L2Hit
+	_ = GetBuffer(class)
+	stats, _ = AllClassStats()
+	cs = stats[i]
+	if cs.L2Hit != beforeL2Hit+1 || cs.L1Hit != beforeL1Hit {
+		t.Fatalf("after L2 refill: L1Hit delta=%d L2Hit delta=%d, want 0 / 1",
+			cs.L1Hit-beforeL1Hit, cs.L2Hit-beforeL2Hit)
 	}
 
 	// Put them back and verify the TTL sweeper demotes idle L1 buffers and

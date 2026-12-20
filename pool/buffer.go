@@ -223,12 +223,12 @@ func (p *classPool) lockL1Shard() (uint8, *l1Shard) {
 type statShard struct {
 	gets      atomic.Uint64
 	puts      atomic.Uint64
-	ringHit   atomic.Uint64
+	l1Hit     atomic.Uint64
+	l2Hit     atomic.Uint64
 	poolHit   atomic.Uint64
 	alloc     atomic.Uint64
 	demoted   atomic.Uint64
-	abandoned atomic.Uint64
-	_         [8]byte // 7*8 + 8 = 64 bytes
+	abandoned atomic.Uint64 // 8*8 = 64 bytes (1 cache line)
 }
 
 // classPool combines fixed GC-surviving sharded L1 caches in front of a
@@ -481,7 +481,7 @@ func GetBuffer(size int) []byte {
 			releaseCredit(&sh.credit, int64(class), p.shQ)
 			sh.mu.Unlock()
 			stat.gets.Add(1)
-			stat.ringHit.Add(1)
+			stat.l1Hit.Add(1)
 			return unsafe.Slice(ptr, class)[:size]
 		}
 		sh.mu.Unlock()
@@ -504,14 +504,14 @@ func GetBuffer(size int) []byte {
 					p.putBatchPaid(i, stash[push:nStash])
 				}
 			}
-			stat.ringHit.Add(1)
+			stat.l2Hit.Add(1)
 			return unsafe.Slice(ret, class)[:size]
 		}
 
 		// Slow path 2: work-steal one buffer from another non-empty L1 shard
 		// (reuses buffers stranded by P migration without cold allocation).
 		if ptr := p.stealL1(idx); ptr != nil {
-			stat.ringHit.Add(1)
+			stat.l1Hit.Add(1)
 			return unsafe.Slice(ptr, class)[:size]
 		}
 
@@ -1060,7 +1060,9 @@ type ClassStats struct {
 	Size        int    // exact buffer capacity in bytes (e.g. 2048, 6144, 73728)
 	Gets        uint64 // GetBuffer calls for this class
 	Puts        uint64 // PutBuffer calls that pooled a buffer in this class
-	RingHit     uint64 // served by L1 shard or L2 ring
+	L1Hit       uint64 // served by an L1 shard (local hit or cross-shard steal)
+	L2Hit       uint64 // served by batch-refilling from the L2 ring
+	RingHit     uint64 // L1Hit + L2Hit (kept for backward compatibility)
 	PoolHit     uint64 // served by the sync.Pool fallback
 	Alloc       uint64 // all tiers missed: served by a fresh make
 	Demoted     uint64 // entries demoted to sync.Pool (sweep, shrink or expired-head reuse)
@@ -1179,12 +1181,14 @@ func (p *classPool) classStats() ClassStats {
 	for s := range p.shards {
 		cs.Gets += p.shards[s].gets.Load()
 		cs.Puts += p.shards[s].puts.Load()
-		cs.RingHit += p.shards[s].ringHit.Load()
+		cs.L1Hit += p.shards[s].l1Hit.Load()
+		cs.L2Hit += p.shards[s].l2Hit.Load()
 		cs.PoolHit += p.shards[s].poolHit.Load()
 		cs.Alloc += p.shards[s].alloc.Load()
 		cs.Demoted += p.shards[s].demoted.Load()
 		cs.Abandoned += p.shards[s].abandoned.Load()
 	}
+	cs.RingHit = cs.L1Hit + cs.L2Hit
 	return cs
 }
 
