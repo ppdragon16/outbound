@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"net"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -29,13 +30,18 @@ func newAssemblerClient(tripper Tripper, config *config) *assemblerClient {
 }
 
 func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sessionID := make([]byte, 16)
 	_, err := io.ReadFull(rand.Reader, sessionID)
 	if err != nil {
 		return nil, err
 	}
 
-	sessionContext, finish := context.WithCancel(ctx)
+	// Decouple session lifetime from the caller's dial timeout context so the
+	// returned net.Conn stays alive after DialContext's timeout/cancel completes.
+	sessionContext, finish := context.WithCancel(context.WithoutCancel(ctx))
 
 	session := &assemblerClientSession{
 		sessionID:  sessionID,
@@ -46,6 +52,8 @@ func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
 		writerChan: make(chan []byte),
 		readerChan: make(chan []byte, 16),
 		assembler:  c,
+		localAddr:  &net.TCPAddr{},
+		remoteAddr: &net.TCPAddr{},
 	}
 
 	go session.keepRunning()
@@ -64,6 +72,25 @@ type assemblerClientSession struct {
 	readerChan chan []byte
 	ctx        context.Context
 	finish     func()
+
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+var _ net.Conn = (*assemblerClientSession)(nil)
+
+func (s *assemblerClientSession) LocalAddr() net.Addr {
+	if s.localAddr != nil {
+		return s.localAddr
+	}
+	return &net.TCPAddr{}
+}
+
+func (s *assemblerClientSession) RemoteAddr() net.Addr {
+	if s.remoteAddr != nil {
+		return s.remoteAddr
+	}
+	return &net.TCPAddr{}
 }
 
 func (s *assemblerClientSession) SetDeadline(t time.Time) error {
@@ -89,6 +116,7 @@ func (s *assemblerClientSession) runOnce() {
 	sendBuffer := bytes.NewBuffer(nil)
 	if s.currentWriteWait != 0 {
 		waitTimer := time.NewTimer(time.Millisecond * time.Duration(s.currentWriteWait))
+		defer waitTimer.Stop()
 		waitForFirstWrite := true
 	copyFromWriterLoop:
 		for {
@@ -102,13 +130,18 @@ func (s *assemblerClientSession) runOnce() {
 				}
 				if waitForFirstWrite {
 					waitForFirstWrite = false
+					if !waitTimer.Stop() {
+						select {
+						case <-waitTimer.C:
+						default:
+						}
+					}
 					waitTimer.Reset(time.Millisecond * time.Duration(s.assembler.config.WaitSubsequentWriteMs))
 				}
 			case <-waitTimer.C:
 				break copyFromWriterLoop
 			}
 		}
-		waitTimer.Stop()
 	}
 
 	firstRound := true
@@ -134,13 +167,21 @@ func (s *assemblerClientSession) runOnce() {
 					s.finish()
 					return
 				}
-				time.Sleep(time.Millisecond * time.Duration(s.assembler.config.FailedRetryIntervalMs))
+				retryTimer := time.NewTimer(time.Millisecond * time.Duration(s.assembler.config.FailedRetryIntervalMs))
+				select {
+				case <-s.ctx.Done():
+					retryTimer.Stop()
+					return
+				case <-retryTimer.C:
+				}
 				continue
 			}
 			if len(resp.Data) != 0 {
-				s.readerChan <- resp.Data
-			}
-			if len(resp.Data) != 0 {
+				select {
+				case s.readerChan <- resp.Data:
+				case <-s.ctx.Done():
+					return
+				}
 				pollConnection = false
 			}
 			break

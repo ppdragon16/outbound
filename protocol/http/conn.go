@@ -41,6 +41,7 @@ type Conn struct {
 	muShake             sync.Mutex
 	muFinishShakeFuncs  sync.Mutex
 	finishShakeFuncs    []func(conn net.Conn)
+	closed              bool
 
 	isH2 bool
 }
@@ -48,6 +49,9 @@ type Conn struct {
 func (c *Conn) SetDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	select {
 	case <-c.ctxShakeFinished.Done():
 		if c.conn == nil {
@@ -62,7 +66,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 			if c.isH2 {
 				return
 			}
-			conn.SetDeadline(t)
+			_ = conn.SetDeadline(t)
 		})
 		return nil
 	}
@@ -71,6 +75,9 @@ func (c *Conn) SetDeadline(t time.Time) error {
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	select {
 	case <-c.ctxShakeFinished.Done():
 		if c.conn == nil {
@@ -85,7 +92,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 			if c.isH2 {
 				return
 			}
-			conn.SetReadDeadline(t)
+			_ = conn.SetReadDeadline(t)
 		})
 		return nil
 	}
@@ -94,6 +101,9 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	select {
 	case <-c.ctxShakeFinished.Done():
 		if c.conn == nil {
@@ -108,7 +118,7 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 			if c.isH2 {
 				return
 			}
-			conn.SetWriteDeadline(t)
+			_ = conn.SetWriteDeadline(t)
 		})
 		return nil
 	}
@@ -126,25 +136,49 @@ func NewConn(nextDialer netproxy.Dialer, proxy *HttpProxy, addr string, network 
 	}
 }
 
+// publishConn atomically publishes the established connection, replays and
+// clears queued pre-handshake deadline setters, and releases waiting readers.
+// If Close ran concurrently while the handshake was in flight, publishConn
+// closes conn immediately and returns net.ErrClosed.
+func (c *Conn) publishConn(conn net.Conn, isH2 bool) error {
+	c.muFinishShakeFuncs.Lock()
+	defer c.muFinishShakeFuncs.Unlock()
+	if c.closed {
+		c.finishShakeFuncs = nil
+		c.cancelShakeFinished()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return net.ErrClosed
+	}
+	c.conn = conn
+	c.isH2 = isH2
+	for _, f := range c.finishShakeFuncs {
+		f(conn)
+	}
+	c.finishShakeFuncs = nil
+	c.cancelShakeFinished()
+	return nil
+}
+
 func (c *Conn) Write(b []byte) (n int, err error) {
 	c.muShake.Lock()
 	defer c.muShake.Unlock()
-	defer func() {
-		if err == nil {
-			c.muFinishShakeFuncs.Lock()
-			defer c.muFinishShakeFuncs.Unlock()
-			// SetDeadline after c.conn filled.
-			for _, f := range c.finishShakeFuncs {
-				f(c.conn)
-			}
-		}
-	}()
+
+	c.muFinishShakeFuncs.Lock()
+	closed := c.closed
+	existingConn := c.conn
+	c.muFinishShakeFuncs.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+
 	select {
 	case <-c.ctxShakeFinished.Done():
-		if c.conn == nil {
+		if existingConn == nil {
 			return 0, io.EOF
 		}
-		return c.conn.Write(b)
+		return existingConn.Write(b)
 	default:
 		// Handshake
 		defer c.cancelShakeFinished()
@@ -216,8 +250,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			if err := rawConn.SetDeadline(time.Now().Add(httpConnectHandshakeTimeout)); err != nil {
 				return 0, err
 			}
+			deadlineCleared := false
 			defer func() {
-				_ = rawConn.SetDeadline(time.Time{})
+				if !deadlineCleared {
+					_ = rawConn.SetDeadline(time.Time{})
+				}
 			}()
 			err = req.WriteProxy(rawConn)
 			if err != nil {
@@ -225,7 +262,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			}
 
 			if isHttpReq {
-				// Allow read here to void race.
+				// Clear the handshake deadline before publishConn replays any
+				// caller-installed pre-handshake deadlines.
+				_ = rawConn.SetDeadline(time.Time{})
+				deadlineCleared = true
+				if err := c.publishConn(rawConn, false); err != nil {
+					return 0, err
+				}
 				return len(b), nil
 			} else {
 				// We should read tcp connection here, and we will be guaranteed higher priority by chShakeFinished.
@@ -250,8 +293,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 					err = fmt.Errorf("connect server using proxy error, StatusCode [%d]", resp.StatusCode)
 					return 0, err
 				}
-				c.conn = netproxy.NewBufferedConn(rawConn, br)
-				return rawConn.Write(b)
+				_ = rawConn.SetDeadline(time.Time{})
+				deadlineCleared = true
+				buffered := netproxy.NewBufferedConn(rawConn, br)
+				if err := c.publishConn(buffered, false); err != nil {
+					return 0, err
+				}
+				return buffered.Write(b)
 			}
 		}
 
@@ -279,10 +327,14 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 			<-done
 			if pErr != nil {
+				_ = pw.CloseWithError(pErr)
+				_ = resp.Body.Close()
 				return nil, 0, pErr
 			}
 
 			if resp.StatusCode != http.StatusOK {
+				_ = pw.Close()
+				_ = resp.Body.Close()
 				return nil, 0, fmt.Errorf("proxy responded with non 200 code: %v", resp.Status)
 			}
 			return newHTTP2Conn(rawConn, pw, resp.Body), len(b), nil
@@ -324,8 +376,12 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, err
 			}
-			c.conn = conn
-			return connectHttp1(conn)
+			n, err := connectHttp1(conn)
+			if err != nil {
+				_ = conn.Close()
+				return 0, err
+			}
+			return n, nil
 		}
 
 		rawConn, h2Conn, err := connPool.GetConn(c.nextDialer, c.proxy.Addr, c.magicNetwork)
@@ -337,32 +393,55 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, err
 			}
-			c.conn = proxyConn
-			c.isH2 = true
-			return n, nil
-		} else {
-			ctx, cancel := netproxy.NewDialTimeoutContext()
-			defer cancel()
-			conn, err := c.nextDialer.DialContext(ctx, c.magicNetwork, c.proxy.Addr)
-			if err != nil {
+			if err := c.publishConn(proxyConn, true); err != nil {
 				return 0, err
 			}
-			c.conn = conn
-			return connectHttp1(conn)
+			return n, nil
+		} else {
+			// Reuse the already-negotiated HTTP/1.1 TLS connection from GetConn
+			// rather than leaking rawConn and dialing a second connection.
+			n, err := connectHttp1(rawConn)
+			if err != nil {
+				_ = rawConn.Close()
+				return 0, err
+			}
+			return n, nil
 		}
 	}
 }
 
 func (c *Conn) Read(b []byte) (n int, err error) {
 	<-c.ctxShakeFinished.Done()
-	if c.conn == nil {
+	c.muFinishShakeFuncs.Lock()
+	conn := c.conn
+	closed := c.closed
+	c.muFinishShakeFuncs.Unlock()
+	if conn == nil {
+		if closed {
+			return 0, net.ErrClosed
+		}
 		return 0, io.EOF
 	}
-	return c.conn.Read(b)
+	return conn.Read(b)
 }
 
 func (c *Conn) Close() error {
-	// Do not close underlay conn because it has been managed by background go routine.
+	c.muFinishShakeFuncs.Lock()
+	if c.closed {
+		c.muFinishShakeFuncs.Unlock()
+		return nil
+	}
+	c.closed = true
+	conn := c.conn
+	c.finishShakeFuncs = nil
+	c.muFinishShakeFuncs.Unlock()
+	c.cancelShakeFinished()
+	if conn != nil {
+		// For HTTP/1.1 this closes the dedicated proxy TCP/TLS conn; for HTTP/2
+		// this calls (*http2Conn).Close(), which closes only the stream's pipe
+		// and response body without tearing down the pooled H2 transport conn.
+		return conn.Close()
+	}
 	return nil
 }
 
@@ -370,21 +449,37 @@ func (c *Conn) Close() error {
 // plain HTTP/1 CONNECT path supports a transport FIN; an h2 stream has no
 // half-close without RST semantics, so it stays a no-op there.
 func (c *Conn) CloseWrite() error {
-	if c.isH2 || c.conn == nil {
+	c.muFinishShakeFuncs.Lock()
+	conn := c.conn
+	isH2 := c.isH2
+	c.muFinishShakeFuncs.Unlock()
+	if isH2 || conn == nil {
 		return nil
 	}
-	if cw, ok := c.conn.(netproxy.CloseWriter); ok {
+	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
 	return nil
 }
 
 func (c *Conn) LocalAddr() net.Addr {
-	return c.conn.LocalAddr()
+	c.muFinishShakeFuncs.Lock()
+	conn := c.conn
+	c.muFinishShakeFuncs.Unlock()
+	if conn == nil {
+		return &net.TCPAddr{}
+	}
+	return conn.LocalAddr()
 }
 
 func (c *Conn) RemoteAddr() net.Addr {
-	return c.conn.RemoteAddr()
+	c.muFinishShakeFuncs.Lock()
+	conn := c.conn
+	c.muFinishShakeFuncs.Unlock()
+	if conn == nil {
+		return &net.TCPAddr{}
+	}
+	return conn.RemoteAddr()
 }
 
 func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) *http2Conn {
@@ -497,11 +592,13 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 	nextProto := ""
 	if tlsConn, ok := rawConn.(*utls.Conn); ok {
 		if err := tlsConn.Handshake(); err != nil {
+			_ = rawConn.Close()
 			return nil, nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
 	} else if tlsConn, ok := rawConn.(*xtls.Conn); ok {
 		if err := tlsConn.Handshake(); err != nil {
+			_ = rawConn.Close()
 			return nil, nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
@@ -516,6 +613,7 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 		}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
+			_ = rawConn.Close()
 			return nil, nil, err
 		}
 		conns.mu.Lock()
@@ -534,18 +632,36 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 		p.registerAddrToMagicNetworkMapping(addr, magicNetwork)
 		return rawConn, h2clientConn, nil
 	default:
+		_ = rawConn.Close()
 		return nil, nil, fmt.Errorf("negotiated unsupported application layer protocol: %v", nextProto)
 	}
 }
 
 func (p *h2ConnsPool) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
-	d, ok := p.addr2Dialer.Load(addr)
+	dVal, ok := p.addr2Dialer.Load(addr)
 	if !ok {
 		return nil, fmt.Errorf("no valid dialer for h2ConnsPool.GetClientConn")
 	}
-	somark, _ := p.addr2Dialer.Load(addr)
-	_, h2Conn, err := p.GetConn(d.(netproxy.Dialer), addr, somark.(string))
-	return h2Conn, err
+	d, ok := dVal.(netproxy.Dialer)
+	if !ok {
+		return nil, fmt.Errorf("invalid dialer type for h2ConnsPool.GetClientConn: %T", dVal)
+	}
+	netVal, ok := p.addr2Somark.Load(addr)
+	magicNetwork, _ := netVal.(string)
+	if !ok || magicNetwork == "" {
+		magicNetwork = "tcp"
+	}
+	rawConn, h2Conn, err := p.GetConn(d, addr, magicNetwork)
+	if err != nil {
+		return nil, err
+	}
+	if h2Conn == nil {
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		return nil, fmt.Errorf("h2ConnsPool.GetClientConn: peer did not negotiate h2")
+	}
+	return h2Conn, nil
 }
 
 func (p *h2ConnsPool) MarkDead(h2c *http2.ClientConn) {

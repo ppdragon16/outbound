@@ -2,11 +2,11 @@ package meek
 
 import (
 	"context"
-	"io"
+	"net"
 )
 
 type Session interface {
-	io.ReadWriteCloser
+	net.Conn
 }
 
 type Request struct {

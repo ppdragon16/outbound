@@ -113,14 +113,15 @@ func (m *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		}
 
 		assembler := newAssemblerClient(m.tripper, clientConfig)
-		// NewSession polls the relay; honour the caller's deadline instead of
-		// pinning it to Background, which no timeout could interrupt.
 		session, err := assembler.NewSession(ctx)
 		if err != nil {
 			return nil, err
 		}
+		if s, ok := session.(*assemblerClientSession); ok && addr != "" {
+			s.remoteAddr = netproxy.NewAddr("tcp", addr)
+		}
 
-		return session.(net.Conn), nil
+		return session, nil
 	case "udp":
 		return nil, fmt.Errorf("%w: meek+udp", netproxy.UnsupportedTunnelTypeError)
 	default:
@@ -130,4 +131,16 @@ func (m *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 
 func (m *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
 	return nil, fmt.Errorf("%w: meek does not support UDP", netproxy.UnsupportedTunnelTypeError)
+}
+
+func (m *Dialer) Disconnect() error {
+	if m.tripper != nil {
+		if tr, ok := m.tripper.roundTripper.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	if m.ParentDialer != nil {
+		return m.ParentDialer.Disconnect()
+	}
+	return nil
 }

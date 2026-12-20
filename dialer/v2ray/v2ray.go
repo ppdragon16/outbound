@@ -124,7 +124,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if sni == "" {
 			sni = s.SNI
 		}
-		nextDialer, err = shadowtls.NewDialer(nextDialer, net.JoinHostPort(s.Add, string(s.Port)), shadowtls.Config{
+		d, err = shadowtls.NewDialer(d, net.JoinHostPort(s.Add, string(s.Port)), shadowtls.Config{
 			Password:      s.StlsPass,
 			Version:       version,
 			Sni:           sni,
