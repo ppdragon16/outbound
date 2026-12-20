@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/daeuniverse/outbound/common"
@@ -33,8 +34,8 @@ type Dialer struct {
 	dialFn common.DialFunc
 	// sharedTransport is the single QUIC transport shared across all clientImpls.
 	// Created lazily on first use; all subsequent calls reuse it.
-	sharedTransport *quic.Transport
-	transportMu     sync.Mutex // protects sharedTransport
+	sharedTransport atomic.Pointer[quic.Transport]
+	transportMu     sync.Mutex // serializes creation and teardown of sharedTransport
 	nextDialer      netproxy.Dialer
 }
 
@@ -84,18 +85,20 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	d.dialFn = func(ctx context.Context, dialer netproxy.Dialer) (transport *quic.Transport, addrs []net.Addr, err error) {
 		d.transportMu.Lock()
 		defer d.transportMu.Unlock()
-		if d.sharedTransport == nil {
+		st := d.sharedTransport.Load()
+		if st == nil {
 			pc, err := dialer.ListenPacket(ctx, d.proxyAddress)
 			if err != nil {
 				return nil, nil, err
 			}
-			d.sharedTransport = &quic.Transport{Conn: pc}
+			st = &quic.Transport{Conn: pc}
+			d.sharedTransport.Store(st)
 		}
 		addrs, err = d.addrs.Get()
 		if err != nil {
 			return nil, nil, err
 		}
-		return d.sharedTransport, addrs, nil
+		return st, addrs, nil
 	}
 	win := quicwin.ForRxBytesPerSecWithRTT(header.QuicRxBytesPerSec, header.QuicRxRTT)
 	d.clientRing = newClientRing(func(capabilityCallback func(n int64)) *clientImpl {
@@ -196,9 +199,11 @@ func (d *Dialer) Disconnect() error {
 	d.clientRing.Close()
 	// Close the shared QUIC transport and its underlying UDP socket.
 	d.transportMu.Lock()
-	if d.sharedTransport != nil {
-		d.sharedTransport.Close()
-		d.sharedTransport = nil
+	if st := d.sharedTransport.Swap(nil); st != nil {
+		st.Close()
+		if st.Conn != nil {
+			_ = st.Conn.Close()
+		}
 	}
 	d.transportMu.Unlock()
 	return d.nextDialer.Disconnect()

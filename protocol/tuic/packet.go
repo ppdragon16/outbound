@@ -135,6 +135,13 @@ func (q *quicStreamPacketConn) Close() error {
 }
 
 func (q *quicStreamPacketConn) close() (err error) {
+	q.muTimer.Lock()
+	if q.deadlineTimer != nil {
+		q.deadlineTimer.Stop()
+		q.deadlineTimer = nil
+	}
+	q.muTimer.Unlock()
+
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closeDeferFn != nil {
@@ -194,6 +201,12 @@ func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 	if q.deadlineTimer != nil {
 		q.deadlineTimer.Stop()
 		q.deadlineTimer = nil
+	}
+	// A zero time clears the deadline (net.PacketConn contract); arming a
+	// timer with time.Until(time.Time{}) would fire immediately and close the
+	// active UDP session.
+	if t.IsZero() {
+		return nil
 	}
 	dur := time.Until(t)
 	var timer *time.Timer
@@ -354,6 +367,11 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 	// trip per datagram removed. Guarded by writeMu.
 	q.writeMu.Lock()
 	defer q.writeMu.Unlock()
+	// Recheck closed under writeMu so a Close() that already drained
+	// writeScratch cannot be raced by a post-Close growScratch allocation.
+	if q.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	pktId := uint16(fastrand.Uint32())
 	switch q.udpRelayMode {
 	case common.QUIC:

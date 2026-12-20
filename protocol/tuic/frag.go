@@ -18,12 +18,13 @@ import (
 func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
 	var addrType byte
 	var addrRaw []byte
-	if addr.Addr().Is4() {
+	ip := addr.Addr().Unmap()
+	if ip.Is4() {
 		addrType = AtypIPv4
-		addrRaw = addr.Addr().AsSlice()
+		addrRaw = ip.AsSlice()
 	} else {
 		addrType = AtypIPv6
-		addrRaw = addr.Addr().AsSlice()
+		addrRaw = ip.AsSlice()
 	}
 	// header: 2 + 2+2+1+1+2 = 10, plus addr: 1 + len(addrRaw) + 2
 	headerSize := 10 + 1 + len(addrRaw) + 2
@@ -62,12 +63,13 @@ func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, 
 func writePacketBufInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
 	var addrType byte
 	var addrRaw []byte
-	if addr.Addr().Is4() {
+	ip := addr.Addr().Unmap()
+	if ip.Is4() {
 		addrType = AtypIPv4
-		addrRaw = addr.Addr().AsSlice()
+		addrRaw = ip.AsSlice()
 	} else {
 		addrType = AtypIPv6
-		addrRaw = addr.Addr().AsSlice()
+		addrRaw = ip.AsSlice()
 	}
 	off := 0
 	buf[off] = Ver5
@@ -129,12 +131,16 @@ func buildPacketBufAddrNone(connId, pktId uint16, fragTotal, fragId uint8, data 
 // fragWriteNative sends a large UDP packet via multiple QUIC datagrams.
 // Each fragment is built directly into a pool buffer — no *Packet allocations.
 func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.AddrPort, fullPayload []byte, fragSize int) error {
-	if fragSize == 0 {
-		fragSize = 1
+	if fragSize <= 0 {
+		return &quic.DatagramTooLargeError{MaxDataLen: 0}
+	}
+	numFrags := (len(fullPayload) + fragSize - 1) / fragSize
+	if numFrags > 255 {
+		return &quic.DatagramTooLargeError{MaxDataLen: int64(fragSize)}
 	}
 	off := 0
 	fragID := uint8(0)
-	fragCount := uint8((len(fullPayload) + fragSize - 1) / fragSize)
+	fragCount := uint8(numFrags)
 	for off < len(fullPayload) {
 		payloadSize := min(len(fullPayload)-off, fragSize)
 		chunk := fullPayload[off : off+payloadSize]
