@@ -264,7 +264,9 @@ func ParseSip003(plugin string) Sip003 {
 	default:
 		sip003.Name = fields[0]
 	}
-	sip003.Opts = ParseSip003Opts(fields[1])
+	if len(fields) > 1 {
+		sip003.Opts = ParseSip003Opts(fields[1])
+	}
 	return sip003
 }
 

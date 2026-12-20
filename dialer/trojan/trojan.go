@@ -113,6 +113,9 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	}
 	if strings.HasPrefix(s.Encryption, "ss;") {
 		fields := strings.SplitN(s.Encryption, ";", 3)
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("invalid trojan ss encryption format: %q", s.Encryption)
+		}
 		if parentDialer, err = protocol.NewDialer("shadowsocks", parentDialer, protocol.Header{
 			ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 			Cipher:       fields[1],
