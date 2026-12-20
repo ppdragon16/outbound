@@ -281,3 +281,35 @@ func TestClientCloseReleasesCustomPacketConnUnderlay(t *testing.T) {
 		t.Fatal("client.Close did not close the custom PacketConn underlay")
 	}
 }
+
+func TestPacketConnExpiredReadDeadlineNotBypassedByFastPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	target := netip.MustParseAddrPort("1.1.1.1:53")
+	pc := &packetConn{
+		ctx:    ctx,
+		cancel: cancel,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg, 2),
+	}
+	pc.readCh <- datagramMsg{
+		payload: []byte("queued"),
+		addr:    net.UDPAddrFromAddrPort(target),
+	}
+
+	// Past deadline must return os.ErrDeadlineExceeded even when readCh has data.
+	_ = pc.SetReadDeadline(time.Now().Add(-time.Millisecond))
+	buf := make([]byte, 64)
+	if _, _, err := pc.ReadFromAddrPort(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFromAddrPort with expired deadline err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Clearing the deadline must deliver the still-queued datagram via the fast path.
+	_ = pc.SetReadDeadline(time.Time{})
+	n, addr, err := pc.ReadFromAddrPort(buf)
+	if err != nil || string(buf[:n]) != "queued" || addr != target {
+		t.Fatalf("ReadFromAddrPort after clearing deadline = (%q, %v, %v), want (\"queued\", %v, nil)",
+			string(buf[:n]), addr, err, target)
+	}
+}

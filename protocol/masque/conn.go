@@ -226,27 +226,34 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 	if pc.ctx.Err() != nil {
 		return 0, nil, errMasqueClosed
 	}
+	var rem time.Duration
+	d := pc.readDeadline.Load()
+	if d != 0 {
+		rem = time.Duration(d - time.Now().UnixNano())
+		if rem <= 0 {
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+	}
 	// Fast path: deliver an already-queued datagram without arming/stopping rtimer.
 	select {
-	case d, ok := <-pc.readCh:
+	case pkt, ok := <-pc.readCh:
 		if !ok {
 			return 0, nil, errMasqueClosed
 		}
-		n := copy(p, d.payload)
-		if d.release != nil {
-			d.release(d.data)
+		n := copy(p, pkt.payload)
+		if pkt.release != nil {
+			pkt.release(pkt.data)
 		}
-		return n, d.addr, nil
+		return n, pkt.addr, nil
 	default:
 	}
 	var timeout <-chan time.Time
-	if d := pc.readDeadline.Load(); d != 0 {
-		deadline := time.Unix(0, d)
+	if d != 0 {
 		if pc.rtimer == nil {
-			pc.rtimer = time.NewTimer(time.Until(deadline))
+			pc.rtimer = time.NewTimer(rem)
 		} else {
 			stopAndDrain(pc.rtimer)
-			pc.rtimer.Reset(time.Until(deadline))
+			pc.rtimer.Reset(rem)
 		}
 		timeout = pc.rtimer.C
 		defer stopAndDrain(pc.rtimer)
