@@ -5,22 +5,27 @@ import (
 )
 
 func Invoke[R any](ctx context.Context, fn func() (R, error), cb func()) (res R, err error) {
-	resChan := make(chan struct{})
+	type result struct {
+		res R
+		err error
+	}
+	resChan := make(chan result, 1)
 
 	go func() {
-		res, err = fn()
-		resChan <- struct{}{}
+		r, e := fn()
+		resChan <- result{res: r, err: e}
 	}()
 
 	select {
 	case <-ctx.Done():
 		err = ctx.Err()
-	case <-resChan:
+	case out := <-resChan:
+		res, err = out.res, out.err
 	}
 
 	if err != nil && cb != nil {
 		cb()
 	}
 
-	return
+	return res, err
 }
