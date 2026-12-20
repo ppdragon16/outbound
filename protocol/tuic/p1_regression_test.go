@@ -152,3 +152,37 @@ func TestPacketConnWriteScratchCloseRaceNoLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestSetDeadlineExpiryDoesNotDeadlockClose(t *testing.T) {
+	q := &quicStreamPacketConn{
+		quicConn:              &stubQuicConn{},
+		incomingPackets:       NewPackets(4),
+		udpRelayMode:          common.NATIVE,
+		maxUdpRelayPacketSize: 1200,
+	}
+	if err := q.SetDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+
+	// Wait until the deadline timer has entered Close (closed is set before
+	// close() takes muTimer). A regression that calls Close while holding
+	// muTimer leaves this Close blocked forever.
+	deadline := time.Now().Add(2 * time.Second)
+	for !q.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !q.closed.Load() {
+		t.Fatal("deadline timer did not close the packet conn")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_ = q.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked after deadline expiry (timer callback lock-order deadlock)")
+	}
+}

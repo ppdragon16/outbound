@@ -212,14 +212,17 @@ func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 	var timer *time.Timer
 	timer = time.AfterFunc(dur, func() {
 		q.muTimer.Lock()
-		defer q.muTimer.Unlock()
 		if q.deadlineTimer != timer {
 			// Superseded by a newer deadline armed after this callback
 			// fired; the fresh timer owns the teardown now.
+			q.muTimer.Unlock()
 			return
 		}
-		q.Close()
 		q.deadlineTimer = nil
+		// Release muTimer before Close: close() takes muTimer again to stop
+		// the deadline timer, so calling Close while holding it deadlocks.
+		q.muTimer.Unlock()
+		q.Close()
 	})
 	q.deadlineTimer = timer
 	return nil
