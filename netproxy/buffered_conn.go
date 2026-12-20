@@ -2,22 +2,62 @@ package netproxy
 
 import (
 	"bufio"
+	"io"
 	"net"
 )
 
 // BufferedConn serves Read from a bufio.Reader that already consumed part of
 // the stream -- a protocol handshake -- so the bytes that reader pulled past
-// the handshake are not lost when the session switches to the connection. A
-// handshake read fills the reader's whole window, so a peer that speaks first
-// (or plain TCP coalescing) can put payload into it: returning the raw conn
-// would drop those bytes and desynchronize the session.
+// the handshake are not lost when the session switches to the connection. Once
+// the buffered bytes are drained, the bufio.Reader is released (set to nil) so
+// its 4-32 KiB buffer is not pinned for the lifetime of the connection and
+// subsequent Reads/WriteTo go straight to the underlying Conn.
 type BufferedConn struct {
 	net.Conn
 	r *bufio.Reader
 }
 
 func (c *BufferedConn) Read(p []byte) (int, error) {
-	return c.r.Read(p)
+	if c.r != nil {
+		if c.r.Buffered() == 0 {
+			c.r = nil
+			return c.Conn.Read(p)
+		}
+		n, err := c.r.Read(p)
+		if c.r.Buffered() == 0 {
+			c.r = nil
+		}
+		return n, err
+	}
+	return c.Conn.Read(p)
+}
+
+// WriteTo drains any remaining buffered bytes from c.r, releases c.r, and then
+// delegates to c.Conn so io.Copy can use splice(2) / ReaderFrom / WriterTo.
+func (c *BufferedConn) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	if c.r != nil {
+		if buffered := c.r.Buffered(); buffered > 0 {
+			data, err := c.r.Peek(buffered)
+			if len(data) > 0 {
+				wn, werr := w.Write(data)
+				_, _ = c.r.Discard(wn)
+				total += int64(wn)
+				if werr != nil {
+					return total, werr
+				}
+				if wn != len(data) {
+					return total, io.ErrShortWrite
+				}
+			}
+			if err != nil {
+				return total, err
+			}
+		}
+		c.r = nil
+	}
+	n, err := io.Copy(w, c.Conn)
+	return total + n, err
 }
 
 // NewBufferedConn returns conn reading through r.

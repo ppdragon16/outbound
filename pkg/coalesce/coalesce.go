@@ -39,10 +39,12 @@ import (
 type Conn struct {
 	net.Conn
 
-	mu  sync.Mutex
-	buf []byte
+	mu        sync.Mutex
+	buf       []byte
+	lastBurst int
 
-	wdNano atomic.Int64 // write deadline as unix nanoseconds; 0 = none
+	pending atomic.Int32
+	wdNano  atomic.Int64 // write deadline as unix nanoseconds; 0 = none
 }
 
 func New(c net.Conn) *Conn {
@@ -61,11 +63,17 @@ func New(c net.Conn) *Conn {
 // requires.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
-	if len(c.buf)+len(p) > cap(c.buf) {
-		c.swapBuf(len(c.buf) + len(p))
+	need := len(c.buf) + len(p)
+	if need > cap(c.buf) {
+		allocSize := need
+		if len(c.buf) == 0 && c.lastBurst > allocSize {
+			allocSize = c.lastBurst
+		}
+		c.swapBuf(allocSize)
 	}
 	c.buf = append(c.buf, p...)
 	n := len(c.buf)
+	c.pending.Store(int32(n))
 	c.mu.Unlock()
 	if n > bufHardLimit {
 		// Self-defense: if a caller ever forgets to flush, drop the
@@ -93,19 +101,24 @@ func (c *Conn) release() {
 		pool.PutBuffer(c.buf[:cap(c.buf)])
 		c.buf = nil
 	}
+	c.pending.Store(0)
 }
 
 // Flush writes accumulated records with a single socket write.
 func (c *Conn) Flush() error {
+	if c.pending.Load() == 0 {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.buf) == 0 {
 		return nil
 	}
-	if wd := c.wdNano.Load(); wd != 0 && !time.Unix(0, wd).After(time.Now()) {
+	if wd := c.wdNano.Load(); wd != 0 && time.Now().UnixNano() >= wd {
 		c.release()
 		return os.ErrDeadlineExceeded
 	}
+	c.lastBurst = min(len(c.buf), 65536)
 	_, err := c.Conn.Write(c.buf)
 	c.release()
 	return err
@@ -150,11 +163,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 }
 
 // Pending returns the number of buffered bytes (diagnostics/tests).
+// Lock-free so Read() avoids acquiring c.mu on the common unbuffered path.
 func (c *Conn) Pending() int {
-	c.mu.Lock()
-	n := len(c.buf)
-	c.mu.Unlock()
-	return n
+	return int(c.pending.Load())
 }
 
 // Close tears the connection down. The raw conn is closed FIRST, without

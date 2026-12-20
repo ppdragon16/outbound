@@ -119,8 +119,10 @@ func TestFrameReaderShrinksWhenIdle(t *testing.T) {
 	pool.PutBuffer(r.buf)
 	r.buf = pool.GetBuffer(maxAdaptiveReadBufferSize)
 
-	for r.buf != nil && len(r.buf) > minAdaptiveReadBufferSize {
-		before := len(r.buf)
+	// With 4-read shrink hysteresis, 4 halvings (32K -> 16K -> 8K -> 4K -> 2K)
+	// require 4 * adaptiveShrinkHysteresis consecutive quiet reads.
+	const maxReads = 4*adaptiveShrinkHysteresis + 2
+	for iter := 0; iter < maxReads && r.buf != nil && len(r.buf) > minAdaptiveReadBufferSize; iter++ {
 		p := make([]byte, 8)
 		n, err := r.Read(p)
 		if err != nil && err != io.EOF {
@@ -128,10 +130,6 @@ func TestFrameReaderShrinksWhenIdle(t *testing.T) {
 		}
 		if n > 0 && !bytes.Equal(p[:n], payload[:n]) {
 			t.Fatalf("corrupted payload after shrink: %x", p[:n])
-		}
-		if len(r.buf) >= before && r.start == 0 && r.end == 0 && n == 0 {
-			// EOF with no leftovers: the only shrink left is below min.
-			break
 		}
 	}
 	if len(r.buf) != minAdaptiveReadBufferSize {

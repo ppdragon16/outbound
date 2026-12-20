@@ -13,6 +13,9 @@ const (
 	minAdaptiveReadBufferSize = 2 << 10
 	// maxAdaptiveReadBufferSize caps the adaptive growth (see AdaptiveReader).
 	maxAdaptiveReadBufferSize = 32 << 10
+	// adaptiveShrinkHysteresis requires 4 consecutive under-half fills before
+	// halving the buffer, preventing 16K<->32K TLS record thrashing.
+	adaptiveShrinkHysteresis = 4
 )
 
 // AdaptiveReader is a buffered reader for hot single-reader loops (protocol
@@ -41,6 +44,7 @@ type AdaptiveReader struct {
 	// fill (zero-width when empty).
 	start, end   int
 	lastFillFull bool
+	shrinkStreak int
 	pendingErr   error
 }
 
@@ -103,22 +107,42 @@ func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
 		newSize := min(len(r.buf)*2, maxAdaptiveReadBufferSize)
 		pool.PutBuffer(r.buf)
 		r.buf = pool.GetBuffer(newSize)
+		r.shrinkStreak = 0
 	}
 	r.start, r.end = 0, 0
 	n, err = r.conn.Read(r.buf)
 	r.lastFillFull = n == len(r.buf)
-	if !r.lastFillFull && len(r.buf) > minAdaptiveReadBufferSize && n < len(r.buf)>>1 {
-		// Quiet session: shrink one step (the same evidence the relay loop
-		// uses). Copy the freshly read bytes into the smaller buffer before
-		// recycling the old one.
-		newSize := len(r.buf) >> 1
-		shrunk := pool.GetBuffer(newSize)
-		copy(shrunk, r.buf[:n])
-		pool.PutBuffer(r.buf)
-		r.buf = shrunk
-	}
+
+	// Copy into caller's slice BEFORE any shrink so we only copy the unconsumed
+	// tail (often 0 bytes) into the smaller buffer.
 	copied := copy(p, r.buf[:n])
-	if copied < n {
+	rem := n - copied
+
+	if !r.lastFillFull && len(r.buf) > minAdaptiveReadBufferSize && n < len(r.buf)>>1 {
+		r.shrinkStreak++
+		if r.shrinkStreak >= adaptiveShrinkHysteresis {
+			r.shrinkStreak = 0
+			newSize := len(r.buf) >> 1
+			shrunk := pool.GetBuffer(newSize)
+			if rem > 0 {
+				copy(shrunk, r.buf[copied:n])
+			}
+			pool.PutBuffer(r.buf)
+			r.buf = shrunk
+			if rem > 0 {
+				r.start, r.end = 0, rem
+				if err != nil {
+					r.pendingErr = err
+					return copied, nil
+				}
+			}
+			return copied, err
+		}
+	} else {
+		r.shrinkStreak = 0
+	}
+
+	if rem > 0 {
 		// Stash the bytes the caller had no room for; hold back any paired
 		// error (such as io.EOF) until the stashed tail is drained so callers
 		// do not stop early and drop the remaining bytes.
