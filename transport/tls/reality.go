@@ -288,7 +288,10 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 		return nil, fmt.Errorf(`invalid "spiderX": %v`, x.spiderX)
 	}
 	x.spiderY = make([]int64, 10)
-	tmpU, _ := url.Parse(x.spiderX)
+	tmpU, err := url.Parse(x.spiderX)
+	if err != nil {
+		return nil, fmt.Errorf(`invalid "spiderX": %w`, err)
+	}
 	q := tmpU.Query()
 	parse := func(param string, index int) {
 		if q.Get(param) != "" {
@@ -308,7 +311,7 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	parse("t", 4) // times
 	parse("i", 6) // interval
 	parse("r", 8) // return
-	u.RawQuery = q.Encode()
+	tmpU.RawQuery = q.Encode()
 	x.spiderX = tmpU.String()
 	return x, nil
 }
@@ -476,7 +479,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 							break
 						}
 						req.Header.Set("Referer", req.URL.String())
-						if body, err = io.ReadAll(resp.Body); err != nil {
+						body, err = io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if err != nil {
 							break
 						}
 						req.URL.Path = spiderHarvest(paths, prefix, body)
@@ -579,7 +584,7 @@ func getPathLocked(paths map[string]bool) string {
 }
 
 func randBetween(left int64, right int64) int64 {
-	if left == right {
+	if left >= right {
 		return left
 	}
 	bigInt, _ := rand.Int(rand.Reader, big.NewInt(right-left))

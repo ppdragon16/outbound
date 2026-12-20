@@ -24,6 +24,9 @@ func parseRange(str string) (min, max int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	if min < 0 || max < min {
+		return 0, 0, fmt.Errorf("invalid range: %s", str)
+	}
 	return min, max, nil
 }
 
@@ -58,11 +61,16 @@ func (f *FragmentConn) Write(b []byte) (n int, err error) {
 		return f.Conn.Write(b)
 	}
 	data := b[5:recordLen]
-	buf := pool.GetBuffer(1024)
+	maxFrag := max(int(f.maxLength), int(f.minLength), 1)
+	buf := pool.GetBuffer(5 + min(len(data), maxFrag))
 	defer pool.PutBuffer(buf)
 	var hello []byte
 	for from := 0; ; {
-		to := common.Min(len(data), from+int(randBetween(f.minLength, f.maxLength)))
+		step := int(randBetween(f.minLength, f.maxLength))
+		if step < 1 {
+			step = 1
+		}
+		to := common.Min(len(data), from+step)
 		copy(buf[:3], b)
 		copy(buf[5:], data[from:to])
 		l := to - from

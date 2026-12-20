@@ -125,7 +125,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
 		var tlsConn interface {
 			net.Conn
-			Handshake() error
+			HandshakeContext(context.Context) error
 		}
 
 		switch s.tlsImplentation {
@@ -140,7 +140,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			return nil, fmt.Errorf("unknown tls implementation: %v", s.tlsImplentation)
 		}
 
-		if err := tlsConn.Handshake(); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			tlsConn.Close()
 			rc.Close()
 			return nil, err
