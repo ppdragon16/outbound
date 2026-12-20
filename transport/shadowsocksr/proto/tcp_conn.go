@@ -85,7 +85,7 @@ readAgain:
 
 	n = copy(b, postDecryptedData)
 	if n < len(postDecryptedData) {
-		c.readLater = bytes.NewReader(postDecryptedData[n:])
+		c.readLater = bytes.NewReader(append([]byte(nil), postDecryptedData[n:]...))
 	}
 	return n, nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
@@ -33,11 +34,12 @@ type tlsAuthData struct {
 type tls12TicketAuth struct {
 	ServerInfo
 	data            *tlsAuthData
-	handshakeStatus int
+	handshakeStatus atomic.Int32
 	sendSaver       bytes.Buffer
 	recvBuffer      bytes.Buffer
 	fastAuth        bool
-	buffer          bytes.Buffer
+	encodeBuf       bytes.Buffer
+	decodeBuf       bytes.Buffer
 }
 
 // newTLS12TicketAuth create a tlv1.2_ticket_auth object
@@ -101,15 +103,16 @@ func packData(buffer *bytes.Buffer, suffixData []byte) {
 }
 
 func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
-	t.buffer.Reset()
-	switch t.handshakeStatus {
+	t.encodeBuf.Reset()
+	status := t.handshakeStatus.Load()
+	switch status {
 	case 8:
 		if len(data) < 1024 {
 			d := []byte{0x17, 0x3, 0x3, 0, 0}
 			binary.BigEndian.PutUint16(d[3:5], uint16(len(data)&0xFFFF))
-			t.buffer.Write(d)
-			t.buffer.Write(data)
-			return t.buffer.Bytes(), nil
+			t.encodeBuf.Write(d)
+			t.encodeBuf.Write(data)
+			return t.encodeBuf.Bytes(), nil
 		} else {
 			start := 0
 			var l int
@@ -118,14 +121,14 @@ func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 				if l > len(data)-start {
 					l = len(data) - start
 				}
-				packData(&t.buffer, data[start:start+l])
+				packData(&t.encodeBuf, data[start:start+l])
 				start += l
 			}
 			if len(data)-start > 0 {
 				l = len(data) - start
-				packData(&t.buffer, data[start:start+l])
+				packData(&t.encodeBuf, data[start:start+l])
 			}
-			return t.buffer.Bytes(), nil
+			return t.encodeBuf.Bytes(), nil
 		}
 	case 1:
 		if len(data) > 0 {
@@ -139,14 +142,14 @@ func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 					if l > len(data)-start {
 						l = len(data) - start
 					}
-					packData(&t.buffer, data[start:start+l])
+					packData(&t.encodeBuf, data[start:start+l])
 					start += l
 				}
 				if len(data)-start > 0 {
 					l = len(data) - start
-					packData(&t.buffer, data[start:start+l])
+					packData(&t.encodeBuf, data[start:start+l])
 				}
-				_, _ = io.Copy(&t.sendSaver, &t.buffer)
+				_, _ = io.Copy(&t.sendSaver, &t.encodeBuf)
 			}
 			return []byte{}, nil
 		}
@@ -156,10 +159,10 @@ func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 		rand.Read(hmacData[11:33])
 		h := t.hmacSHA1(hmacData[:33])
 		copy(hmacData[33:], h)
-		t.buffer.Write(hmacData)
-		_, _ = io.Copy(&t.buffer, &t.sendSaver)
-		t.handshakeStatus = 8
-		return t.buffer.Bytes(), nil
+		t.encodeBuf.Write(hmacData)
+		_, _ = io.Copy(&t.encodeBuf, &t.sendSaver)
+		t.handshakeStatus.Store(8)
+		return t.encodeBuf.Bytes(), nil
 	case 0:
 		tlsData0 := []byte("\x00\x1c\xc0\x2b\xc0\x2f\xcc\xa9\xcc\xa8\xcc\x14\xcc\x13\xc0\x0a\xc0\x14\xc0\x09\xc0\x13\x00\x9c\x00\x35\x00\x2f\x00\x0a\x01\x00")
 		tlsData1 := []byte("\xff\x01\x00\x01\x00")
@@ -223,40 +226,34 @@ func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 		pdata -= 2
 		encodedData[pdata-1] = 0x16 // tls handshake
 		packData(&t.sendSaver, data)
-		t.handshakeStatus = 1
+		t.handshakeStatus.Store(1)
 		return encodedData, nil
 	default:
-		return nil, fmt.Errorf("unexpected handshake status: %d", t.handshakeStatus)
+		return nil, fmt.Errorf("unexpected handshake status: %d", status)
 	}
 }
 
 func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack bool, err error) {
-	if t.handshakeStatus == -1 {
+	status := t.handshakeStatus.Load()
+	if status == -1 {
 		return data, false, nil
 	}
-	t.buffer.Reset()
-	if t.handshakeStatus == 8 {
+	t.decodeBuf.Reset()
+	if status == 8 {
 		t.recvBuffer.Write(data)
-		for t.recvBuffer.Len() > 5 {
-			var h [5]byte
-			_, _ = t.recvBuffer.Read(h[:])
-			if !bytes.Equal(h[0:3], []byte{0x17, 0x3, 0x3}) {
-				return nil, false, fmt.Errorf("%w: incorrect magic number: %v, 0x170303 is expected", proto.ErrTLS12TicketAuthIncorrectMagicNumber, h[0:3])
+		for t.recvBuffer.Len() >= 5 {
+			raw := t.recvBuffer.Bytes()
+			if raw[0] != 0x17 || raw[1] != 0x03 || raw[2] != 0x03 {
+				return nil, false, fmt.Errorf("%w: incorrect magic number: %v, 0x170303 is expected", proto.ErrTLS12TicketAuthIncorrectMagicNumber, raw[0:3])
 			}
-			size := int(binary.BigEndian.Uint16(h[3:5]))
-			if t.recvBuffer.Len() < size {
-				// read it next time
-				unread := t.recvBuffer.Bytes()
-				t.recvBuffer.Reset()
-				t.recvBuffer.Write(h[:])
-				t.recvBuffer.Write(unread)
+			size := int(binary.BigEndian.Uint16(raw[3:5]))
+			if t.recvBuffer.Len() < 5+size {
 				break
 			}
-			d := make([]byte, size)
-			_, _ = t.recvBuffer.Read(d)
-			t.buffer.Write(d)
+			t.decodeBuf.Write(raw[5 : 5+size])
+			t.recvBuffer.Next(5 + size)
 		}
-		return t.buffer.Bytes(), false, nil
+		return t.decodeBuf.Bytes(), false, nil
 	}
 
 	if len(data) < 11+32+1+32 {

@@ -103,7 +103,7 @@ readAgain:
 	// len(decodedData) may > input len(b[:n])
 	n = copy(b, decodedData)
 	if n < len(decodedData) {
-		c.readLater = bytes.NewReader(decodedData[n:])
+		c.readLater = bytes.NewReader(append([]byte(nil), decodedData[n:]...))
 	}
 	return n, nil
 }

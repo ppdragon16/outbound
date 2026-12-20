@@ -40,6 +40,7 @@ type recvInfo struct {
 type authAES128 struct {
 	*ServerInfo
 	recvInfo
+	encodeBuf     bytes.Buffer
 	data          *AuthData
 	hasSentHeader bool
 	packID        uint32
@@ -214,7 +215,7 @@ func (a *authAES128) DecodePkt(in []byte) (out []byte, err error) {
 }
 
 func (a *authAES128) Encode(plainData []byte) (outData []byte, err error) {
-	a.buffer.Reset()
+	a.encodeBuf.Reset()
 	dataLength := len(plainData)
 	offset := 0
 	if dataLength > 0 && !a.hasSentHeader {
@@ -223,20 +224,20 @@ func (a *authAES128) Encode(plainData []byte) (outData []byte, err error) {
 			authLength = 1200
 		}
 		a.hasSentHeader = true
-		a.buffer.Write(a.packAuthData(plainData[:authLength]))
+		a.encodeBuf.Write(a.packAuthData(plainData[:authLength]))
 		dataLength -= authLength
 		offset += authLength
 	}
 	const blockSize = 4096
 	for dataLength > blockSize {
-		a.buffer.Write(a.packData(plainData[offset : offset+blockSize]))
+		a.encodeBuf.Write(a.packData(plainData[offset : offset+blockSize]))
 		dataLength -= blockSize
 		offset += blockSize
 	}
 	if dataLength > 0 {
-		a.buffer.Write(a.packData(plainData[offset:]))
+		a.encodeBuf.Write(a.packData(plainData[offset:]))
 	}
-	return a.buffer.Bytes(), nil
+	return a.encodeBuf.Bytes(), nil
 }
 
 func (a *authAES128) Decode(plainData []byte) ([]byte, int, error) {

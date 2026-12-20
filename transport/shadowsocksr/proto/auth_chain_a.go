@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/ciphers"
@@ -29,6 +30,8 @@ type authChainA struct {
 	randomClient crypto.Shift128plusContext
 	randomServer crypto.Shift128plusContext
 	recvInfo
+	encodeBuf      bytes.Buffer
+	tcpMss         atomic.Int32
 	cipher         *ciphers.StreamCipher
 	hasSentHeader  bool
 	lastClientHash []byte
@@ -82,6 +85,11 @@ func (a *authChainA) initUser() {
 
 func (a *authChainA) InitWithServerInfo(s *ServerInfo) {
 	a.ServerInfo = s
+	if s.TcpMss > 0 {
+		a.tcpMss.Store(int32(s.TcpMss))
+	} else {
+		a.tcpMss.Store(1460)
+	}
 	if a.salt == "auth_chain_b" {
 		a.authChainBInitDataSize()
 	}
@@ -291,13 +299,16 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(in) < 8+randDataLength {
+		return nil, ErrAuthChainDataLengthError
+	}
 	data := in[:len(in)-8-randDataLength]
 	rc4Cipher.XORKeyStream(data, data)
 	return data, nil
 }
 
 func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
-	a.buffer.Reset()
+	a.encodeBuf.Reset()
 	dataLength := len(plainData)
 	offset := 0
 	if dataLength > 0 && !a.hasSentHeader {
@@ -305,17 +316,24 @@ func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
 		if headSize > dataLength {
 			headSize = dataLength
 		}
-		a.buffer.Write(a.packAuthData(plainData[:headSize]))
+		a.encodeBuf.Write(a.packAuthData(plainData[:headSize]))
 		offset += headSize
 		dataLength -= headSize
 		a.hasSentHeader = true
 	}
-	var unitSize = a.TcpMss - a.Overhead
+	mss := int(a.tcpMss.Load())
+	if mss <= a.Overhead {
+		mss = 1460
+	}
+	unitSize := mss - a.Overhead
+	if unitSize < 1 {
+		unitSize = 1
+	}
 	for dataLength > unitSize {
 		dataLen, randLength := a.packedDataLen(plainData[offset : offset+unitSize])
 		b := make([]byte, dataLen)
 		a.packData(b, plainData[offset:offset+unitSize], randLength)
-		a.buffer.Write(b)
+		a.encodeBuf.Write(b)
 		dataLength -= unitSize
 		offset += unitSize
 	}
@@ -323,9 +341,9 @@ func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
 		dataLen, randLength := a.packedDataLen(plainData[offset:])
 		b := make([]byte, dataLen)
 		a.packData(b, plainData[offset:], randLength)
-		a.buffer.Write(b)
+		a.encodeBuf.Write(b)
 	}
-	return a.buffer.Bytes(), nil
+	return a.encodeBuf.Bytes(), nil
 }
 
 func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error) {
@@ -356,11 +374,21 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 		} else {
 			dataPos = 2
 		}
+		if dataPos+dataLen > length-2 {
+			return nil, 0, ErrAuthChainDataLengthError
+		}
 		b := make([]byte, dataLen)
 		a.cipher.Decrypt(b, plainData[dataPos:dataPos+dataLen])
 		a.buffer.Write(b)
 		if a.recvID == 1 {
-			a.TcpMss = int(binary.LittleEndian.Uint16(a.buffer.Next(2)))
+			if a.buffer.Len() < 2 {
+				return nil, 0, ErrAuthChainDataLengthError
+			}
+			mss := int(binary.LittleEndian.Uint16(a.buffer.Next(2)))
+			if mss < 500 {
+				mss = 500
+			}
+			a.tcpMss.Store(int32(mss))
 		}
 		a.lastServerHash = hash
 		a.recvID++

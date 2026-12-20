@@ -19,7 +19,8 @@ type authSHA1v4 struct {
 	*ServerInfo
 	data          *AuthData
 	hasSentHeader bool
-	buffer        bytes.Buffer
+	encodeBuf     bytes.Buffer
+	decodeBuf     bytes.Buffer
 }
 
 func NewAuthSHA1v4() IProtocol {
@@ -158,7 +159,7 @@ func (a *authSHA1v4) DecodePkt(in []byte) (out []byte, err error) {
 }
 
 func (a *authSHA1v4) Encode(plainData []byte) (outData []byte, err error) {
-	a.buffer.Reset()
+	a.encodeBuf.Reset()
 	dataLength := len(plainData)
 	offset := 0
 	if !a.hasSentHeader && dataLength > 0 {
@@ -166,26 +167,26 @@ func (a *authSHA1v4) Encode(plainData []byte) (outData []byte, err error) {
 		if headSize > dataLength {
 			headSize = dataLength
 		}
-		a.buffer.Write(a.packAuthData(plainData[:headSize]))
+		a.encodeBuf.Write(a.packAuthData(plainData[:headSize]))
 		offset += headSize
 		dataLength -= headSize
 		a.hasSentHeader = true
 	}
 	const blockSize = 4096
 	for dataLength > blockSize {
-		a.buffer.Write(a.packData(plainData[offset : offset+blockSize]))
+		a.encodeBuf.Write(a.packData(plainData[offset : offset+blockSize]))
 		offset += blockSize
 		dataLength -= blockSize
 	}
 	if dataLength > 0 {
-		a.buffer.Write(a.packData(plainData[offset:]))
+		a.encodeBuf.Write(a.packData(plainData[offset:]))
 	}
 
-	return a.buffer.Bytes(), nil
+	return a.encodeBuf.Bytes(), nil
 }
 
 func (a *authSHA1v4) Decode(plainData []byte) (outData []byte, n int, err error) {
-	a.buffer.Reset()
+	a.decodeBuf.Reset()
 	dataLength := len(plainData)
 	plainLength := dataLength
 	for dataLength > 4 {
@@ -213,7 +214,10 @@ func (a *authSHA1v4) Decode(plainData []byte) (outData []byte, n int, err error)
 				pos = int(binary.BigEndian.Uint16(plainData[5:5+2])) + 4
 			}
 			outLength := length - pos - 4
-			a.buffer.Write(plainData[pos : pos+outLength])
+			if outLength < 0 {
+				return nil, 0, ErrAuthSHA1v4DataLengthError
+			}
+			a.decodeBuf.Write(plainData[pos : pos+outLength])
 			dataLength -= length
 			plainData = plainData[length:]
 		} else {
@@ -223,7 +227,7 @@ func (a *authSHA1v4) Decode(plainData []byte) (outData []byte, n int, err error)
 			return nil, 0, ErrAuthSHA1v4IncorrectChecksum
 		}
 	}
-	return a.buffer.Bytes(), plainLength - dataLength, nil
+	return a.decodeBuf.Bytes(), plainLength - dataLength, nil
 }
 
 func (a *authSHA1v4) GetOverhead() int {
