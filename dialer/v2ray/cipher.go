@@ -22,5 +22,5 @@ func getAutoCipher() string {
 	if hasAESGCMHardwareSupport {
 		return "aes-128-gcm"
 	}
-	return "chacha20-ietf-poly1305"
+	return "chacha20-poly1305"
 }
