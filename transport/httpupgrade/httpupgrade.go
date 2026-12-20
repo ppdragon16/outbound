@@ -42,10 +42,10 @@ func (t *Dialer) UseFingerprintName(name string) *Dialer {
 
 func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 	u, err := url.Parse(s)
-	query := u.Query()
 	if err != nil {
 		return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
 	}
+	query := u.Query()
 
 	path := query.Get("path")
 	if !strings.HasPrefix(path, "/") {
@@ -100,11 +100,17 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			// giant writes no browser produces, and production filters
 			// blackholed exactly those large-response flows.
 			// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-			conn = utls.Client(conn, t.tlsConfig)
+			tlsConn := utls.Client(conn, t.tlsConfig)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = tlsConn.Close()
+				return nil, fmt.Errorf("httpupgrade: %w", err)
+			}
+			conn = tlsConn
 		}
 
-		req, err := http.NewRequest("GET", t.path, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", t.path, nil)
 		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
 		req.Header.Set("Connection", "upgrade")
@@ -123,6 +129,7 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 
 		err = req.Write(conn)
 		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
 
@@ -135,6 +142,7 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		br := bufio.NewReaderSize(conn, 32<<10)
 		resp, err := http.ReadResponse(br, req)
 		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
 
@@ -143,6 +151,8 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			strings.ToLower(resp.Header.Get("Connection")) == "upgrade" {
 			return netproxy.NewBufferedConn(conn, br), nil
 		}
+		_ = resp.Body.Close()
+		_ = conn.Close()
 		return nil, errors.New("httpupgrade: unrecognized reply")
 
 	case "udp":
