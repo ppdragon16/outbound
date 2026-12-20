@@ -30,7 +30,8 @@ func generateSessionID(password string) TLSSessionIDGeneratorFunc {
 		_, _ = h.Write(clientHello[:sessionIDStart])
 		_, _ = h.Write(sessionID[:tlsSessionIDSize])
 		_, _ = h.Write(clientHello[sessionIDStart+tlsSessionIDSize:])
-		copy(sessionID[tlsSessionIDSize-hmacSize:], h.Sum(nil)[:hmacSize])
+		var sum [sha1.Size]byte
+		copy(sessionID[tlsSessionIDSize-hmacSize:], h.Sum(sum[:0])[:hmacSize])
 		return nil
 	}
 }
@@ -80,7 +81,8 @@ func (c *streamWrapper) Read(p []byte) (int, error) {
 		c.authorized = false
 		if len(frame) > tlsHMACHeaderSize && c.readHMAC != nil {
 			_, _ = c.readHMAC.Write(frame[tlsHMACHeaderSize:])
-			if !hmac.Equal(c.readHMAC.Sum(nil)[:hmacSize], frame[tlsHeaderSize:tlsHMACHeaderSize]) {
+			var sum [sha1.Size]byte
+			if !hmac.Equal(c.readHMAC.Sum(sum[:0])[:hmacSize], frame[tlsHeaderSize:tlsHMACHeaderSize]) {
 				return 0, errors.New("shadow-tls v3: HMAC mismatch, possible data corruption")
 			}
 			xorSlice(frame[tlsHMACHeaderSize:], c.readHMACKey)
@@ -108,7 +110,9 @@ type verifiedConn struct {
 	hmacIgnore hash.Hash
 	pending    []byte
 	readBuffer []byte
+	readTarget int
 	readOffset int
+	writeHdr   [tlsHMACHeaderSize]byte
 }
 
 func newVerifiedConn(conn net.Conn, hmacAdd, hmacVerify, hmacIgnore hash.Hash) *verifiedConn {
@@ -158,29 +162,39 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 }
 
 func (c *verifiedConn) readRecord() ([]byte, error) {
-	// Keep an incomplete record so a read deadline only interrupts the current Read.
-	if c.readBuffer == nil {
-		c.readBuffer = make([]byte, tlsHeaderSize)
+	// Reuse c.readBuffer across records so we don't allocate ~32 KiB per TLS
+	// record. Keep an incomplete record so a read deadline only interrupts the
+	// current Read.
+	if cap(c.readBuffer) < tlsHeaderSize {
+		c.readBuffer = make([]byte, tlsHeaderSize, 4096)
 	}
 	if c.readOffset < tlsHeaderSize {
+		c.readBuffer = c.readBuffer[:tlsHeaderSize]
 		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:tlsHeaderSize])
 		c.readOffset += n
 		if err != nil {
 			return nil, err
 		}
 		length := int(binary.BigEndian.Uint16(c.readBuffer[3:]))
-		c.readBuffer = append(c.readBuffer, make([]byte, length)...)
+		c.readTarget = tlsHeaderSize + length
+		if cap(c.readBuffer) < c.readTarget {
+			next := make([]byte, c.readTarget)
+			copy(next, c.readBuffer[:tlsHeaderSize])
+			c.readBuffer = next
+		} else {
+			c.readBuffer = c.readBuffer[:c.readTarget]
+		}
 	}
-	if c.readOffset < len(c.readBuffer) {
-		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:])
+	if c.readOffset < c.readTarget {
+		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:c.readTarget])
 		c.readOffset += n
 		if err != nil {
 			return nil, err
 		}
 	}
-	frame := c.readBuffer
-	c.readBuffer = nil
+	frame := c.readBuffer[:c.readTarget]
 	c.readOffset = 0
+	c.readTarget = 0
 	return frame, nil
 }
 
@@ -214,13 +228,14 @@ func (c *verifiedConn) Write(p []byte) (int, error) {
 }
 
 func (c *verifiedConn) writeRecord(p []byte) error {
-	var header [tlsHMACHeaderSize]byte
+	header := &c.writeHdr
 	header[0] = applicationData
 	header[1] = 3
 	header[2] = 3
 	binary.BigEndian.PutUint16(header[3:tlsHeaderSize], uint16(hmacSize+len(p)))
 	_, _ = c.hmacAdd.Write(p)
-	hmacHash := c.hmacAdd.Sum(nil)[:hmacSize]
+	var sum [sha1.Size]byte
+	hmacHash := c.hmacAdd.Sum(sum[:0])[:hmacSize]
 	_, _ = c.hmacAdd.Write(hmacHash)
 	copy(header[tlsHeaderSize:], hmacHash)
 	return writeBuffers(c.Conn, header[:], p)
@@ -233,7 +248,8 @@ func verifyApplicationData(frame []byte, h hash.Hash, update bool) bool {
 		return false
 	}
 	_, _ = h.Write(frame[tlsHMACHeaderSize:])
-	hmacHash := h.Sum(nil)[:hmacSize]
+	var sum [sha1.Size]byte
+	hmacHash := h.Sum(sum[:0])[:hmacSize]
 	if update {
 		_, _ = h.Write(hmacHash)
 	}
@@ -258,7 +274,8 @@ func verifyClientHello(frame []byte, users []User) (*User, error) {
 		_, _ = h.Write(frame[tlsHeaderSize:hmacIndex])
 		_, _ = h.Write([]byte{0, 0, 0, 0})
 		_, _ = h.Write(frame[hmacIndex+hmacSize:])
-		if hmac.Equal(frame[hmacIndex:hmacIndex+hmacSize], h.Sum(nil)[:hmacSize]) {
+		var sum [sha1.Size]byte
+		if hmac.Equal(frame[hmacIndex:hmacIndex+hmacSize], h.Sum(sum[:0])[:hmacSize]) {
 			return user, nil
 		}
 	}
@@ -274,7 +291,8 @@ func copyByFrameUntilHMACMatches(conn, handshakeConn net.Conn, hmacVerify hash.H
 		if len(frame) > tlsHMACHeaderSize && frame[0] == applicationData {
 			hmacReset()
 			_, _ = hmacVerify.Write(frame[tlsHMACHeaderSize:])
-			hmacHash := hmacVerify.Sum(nil)[:hmacSize]
+			var sum [sha1.Size]byte
+			hmacHash := hmacVerify.Sum(sum[:0])[:hmacSize]
 			if hmac.Equal(hmacHash, frame[tlsHeaderSize:tlsHMACHeaderSize]) {
 				hmacReset()
 				_, _ = hmacVerify.Write(frame[tlsHMACHeaderSize:])
@@ -304,7 +322,8 @@ func copyByFrameWithModification(conn, handshakeConn net.Conn, password string, 
 		xorSlice(frame[tlsHeaderSize:], writeKey)
 		_, _ = hmacWrite.Write(frame[tlsHeaderSize:])
 		binary.BigEndian.PutUint16(frame[3:5], uint16(len(frame)-tlsHeaderSize+hmacSize))
-		hmacHash := hmacWrite.Sum(nil)[:hmacSize]
+		var sum [sha1.Size]byte
+		hmacHash := hmacWrite.Sum(sum[:0])[:hmacSize]
 		if err = writeBuffers(handshakeConn, frame[:tlsHeaderSize], hmacHash, frame[tlsHeaderSize:]); err != nil {
 			return fmt.Errorf("shadow-tls: write modified server record: %w", err)
 		}
@@ -319,6 +338,23 @@ func kdf(password string, serverRandom []byte) []byte {
 }
 
 func xorSlice(data, key []byte) {
+	if len(key) == sha256.Size {
+		k0 := binary.LittleEndian.Uint64(key[0:])
+		k1 := binary.LittleEndian.Uint64(key[8:])
+		k2 := binary.LittleEndian.Uint64(key[16:])
+		k3 := binary.LittleEndian.Uint64(key[24:])
+		i := 0
+		for ; i+32 <= len(data); i += 32 {
+			binary.LittleEndian.PutUint64(data[i:], binary.LittleEndian.Uint64(data[i:])^k0)
+			binary.LittleEndian.PutUint64(data[i+8:], binary.LittleEndian.Uint64(data[i+8:])^k1)
+			binary.LittleEndian.PutUint64(data[i+16:], binary.LittleEndian.Uint64(data[i+16:])^k2)
+			binary.LittleEndian.PutUint64(data[i+24:], binary.LittleEndian.Uint64(data[i+24:])^k3)
+		}
+		for ; i < len(data); i++ {
+			data[i] ^= key[i&31]
+		}
+		return
+	}
 	for i := range data {
 		data[i] ^= key[i%len(key)]
 	}

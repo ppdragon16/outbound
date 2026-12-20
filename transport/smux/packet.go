@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
 
@@ -72,10 +73,12 @@ func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 		return 0, err
 	}
 	headerLen := socks5.PutAddrPortLen(c.wrBuf[:], ap, uint16(len(b)))
-	if _, err = c.Conn.Write(c.wrBuf[:headerLen]); err != nil {
-		return 0, err
-	}
-	if _, err = c.Conn.Write(b); err != nil {
+	pkt := pool.GetBuffer(headerLen + len(b))
+	copy(pkt, c.wrBuf[:headerLen])
+	copy(pkt[headerLen:], b)
+	_, err = c.Conn.Write(pkt)
+	pool.PutBuffer(pkt)
+	if err != nil {
 		return 0, err
 	}
 	return len(b), nil

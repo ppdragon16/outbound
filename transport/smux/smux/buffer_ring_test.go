@@ -20,8 +20,8 @@ func TestBufferRingRecycleCap(t *testing.T) {
 	if cap(buf) != class {
 		t.Fatalf("GetBuffer(%d) cap = %d, want %d", payload, cap(buf), class)
 	}
-	head := &buf
-	r.push(*head, head)
+	head := buf
+	r.push(head, head)
 
 	// Partial consumption must not recycle and must reslice the working copy.
 	n, recycled := r.consumeFront(make([]byte, 1000))
@@ -37,17 +37,17 @@ func TestBufferRingRecycleCap(t *testing.T) {
 	if n != payload-1000 || recycled == nil {
 		t.Fatalf("exhausting consume: n = %d, recycled = %v; want n = %d, recycled = head", n, recycled, payload-1000)
 	}
-	if recycled != head {
-		t.Fatalf("recycled = %p, want the original head %p", recycled, head)
+	if &recycled[0] != &head[0] {
+		t.Fatalf("recycled backing array mismatch: got %p, want %p", &recycled[0], &head[0])
 	}
-	if cap(*recycled) != class {
-		t.Fatalf("recycled cap = %d, want %d (power-of-2 class)", cap(*recycled), class)
+	if cap(recycled) != class {
+		t.Fatalf("recycled cap = %d, want %d (power-of-2 class)", cap(recycled), class)
 	}
 
 	// The recycled head passes pool.PutBuffer's cap gate: a follow-up
 	// GetBuffer of the same class must come back with the full class
 	// capacity, proving the buffer was accepted back into the pool.
-	pool.PutBuffer(*recycled)
+	pool.PutBuffer(recycled)
 	b := pool.GetBuffer(payload)
 	if cap(b) != class {
 		t.Fatalf("GetBuffer after PutBuffer cap = %d, want %d", cap(b), class)

@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	chunkSize = 1 << 14 // 2 ** 14 == 16 * 1024
+	// 5 (TLS record header) + chunkSize == 16384 (exact 16 KiB pool class, avoiding 20K/32K rounding).
+	chunkSize = (1 << 14) - 5
 )
 
 // TLSObfs is shadowsocks tls simple-obfs implementation
@@ -27,6 +28,7 @@ type TLSObfs struct {
 	firstResponse bool
 	rMu           sync.Mutex
 	wMu           sync.Mutex
+	hdrBuf        [107]byte // 105-byte first-response prefix + 2-byte length (embedded to avoid heap escape)
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -39,25 +41,21 @@ func (to *TLSObfs) CloseWrite() error {
 }
 
 func (to *TLSObfs) read(b []byte, discardN int) (int, error) {
-	var discardBuf [128]byte
-	_, err := io.ReadFull(to.Conn, discardBuf[:discardN])
-	if err != nil {
+	// Combine discardN prefix + 2-byte length into a single ReadFull (5B steady-state, 107B first response).
+	hdrLen := discardN + 2
+	if _, err := io.ReadFull(to.Conn, to.hdrBuf[:hdrLen]); err != nil {
 		return 0, err
 	}
+	length := int(binary.BigEndian.Uint16(to.hdrBuf[discardN:hdrLen]))
 	for {
-		var sizeBuf [2]byte
-		if _, err = io.ReadFull(to.Conn, sizeBuf[:]); err != nil {
-			return 0, err
-		}
-
-		length := int(binary.BigEndian.Uint16(sizeBuf[:]))
 		if length == 0 {
 			// A zero-length record makes no progress; returning (0, nil)
 			// here would spin relay loops until the peer sends real data.
-			// Skip it and read the next record header instead.
-			if _, err = io.ReadFull(to.Conn, discardBuf[:3]); err != nil {
+			// Skip it and read the next 5-byte record header instead.
+			if _, err := io.ReadFull(to.Conn, to.hdrBuf[:5]); err != nil {
 				return 0, err
 			}
+			length = int(binary.BigEndian.Uint16(to.hdrBuf[3:5]))
 			continue
 		}
 		if length > len(b) {

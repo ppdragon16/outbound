@@ -89,7 +89,7 @@ func TestStreamReadDataDoesNotLeakQueuedBufferAfterClose(t *testing.T) {
 		t.Fatalf("readData after terminate: %v", err)
 	}
 	st.readMu.Lock()
-	leaked := st.head != nil || st.queued != 0
+	leaked := st.ringCount != 0 || st.queued != 0
 	st.readMu.Unlock()
 	if leaked {
 		t.Fatal("readData appended a pooled buffer to a closed stream and leaked it")

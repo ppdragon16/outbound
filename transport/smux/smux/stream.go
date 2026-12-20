@@ -89,12 +89,12 @@ type stream struct {
 
 type bufferRing struct {
 	bufs [][]byte
-	// heads mirrors bufs with the original *[]byte acquired from the pool.
+	// heads mirrors bufs with the original []byte acquired from the pool.
 	// consumeFront reslices the bufs copy as data is consumed, shrinking its
 	// cap; the head is never resliced, so its cap stays the original
-	// power-of-2 size class — the gate pool.PutBuffer requires to recycle
-	// the buffer. Recycle paths must Put the head, never the bufs copy.
-	heads []*[]byte
+	// size class — the gate pool.PutBuffer requires to recycle the buffer.
+	// Storing [][]byte by value avoids heap-escaping &buf on every frame.
+	heads [][]byte
 	head  int
 	tail  int
 	size  int
@@ -112,7 +112,7 @@ func newBufferRing(capacity int) bufferRing {
 	}
 	return bufferRing{
 		bufs:  make([][]byte, cap),
-		heads: make([]*[]byte, cap),
+		heads: make([][]byte, cap),
 		mask:  cap - 1,
 	}
 }
@@ -127,7 +127,7 @@ func (r *bufferRing) grow() {
 		newCap = 1
 	}
 	newBufs := make([][]byte, newCap)
-	newHeads := make([]*[]byte, newCap)
+	newHeads := make([][]byte, newCap)
 	for i := 0; i < r.size; i++ {
 		idx := (r.head + i) & r.mask
 		newBufs[i] = r.bufs[idx]
@@ -140,7 +140,7 @@ func (r *bufferRing) grow() {
 	r.mask = newCap - 1
 }
 
-func (r *bufferRing) push(buf []byte, head *[]byte) {
+func (r *bufferRing) push(buf []byte, head []byte) {
 	if r.size == len(r.bufs) {
 		r.grow()
 	}
@@ -150,7 +150,7 @@ func (r *bufferRing) push(buf []byte, head *[]byte) {
 	r.size++
 }
 
-func (r *bufferRing) pop() (buf []byte, head *[]byte, ok bool) {
+func (r *bufferRing) pop() (buf []byte, head []byte, ok bool) {
 	if r.size == 0 {
 		return nil, nil, false
 	}
@@ -168,7 +168,7 @@ func (r *bufferRing) pop() (buf []byte, head *[]byte, ok bool) {
 
 // consumeFront copies data from the front buffer to b, recycles the buffer if fully consumed,
 // and returns the number of bytes copied. Returns 0 if the ring is empty.
-func (r *bufferRing) consumeFront(b []byte) (n int, recycled *[]byte) {
+func (r *bufferRing) consumeFront(b []byte) (n int, recycled []byte) {
 	if r.size == 0 {
 		return 0, nil
 	}
@@ -245,14 +245,14 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	}
 
 	// A critical section to copy data from buffers to b
-	var recycled *[]byte
+	var recycled []byte
 	s.bufferLock.Lock()
 	n, recycled = s.bufferRing.consumeFront(b)
 	empty := s.bufferRing.len() == 0
 	s.bufferLock.Unlock()
 
 	if recycled != nil {
-		pool.PutBuffer(*recycled)
+		pool.PutBuffer(recycled)
 	}
 
 	// return tokens to session to allow more data to be received
@@ -281,7 +281,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	}
 
 	var notifyConsumed uint32
-	var recycled *[]byte
+	var recycled []byte
 	s.bufferLock.Lock()
 	n, recycled = s.bufferRing.consumeFront(b)
 
@@ -305,7 +305,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	s.bufferLock.Unlock()
 
 	if recycled != nil {
-		pool.PutBuffer(*recycled)
+		pool.PutBuffer(recycled)
 	}
 
 	if n > 0 {
@@ -348,7 +348,7 @@ func (s *stream) WriteTo(w io.Writer) (n int64, err error) {
 func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 	for {
 		var buf []byte
-		var head *[]byte
+		var head []byte
 
 		// get the next buffer to write
 		s.bufferLock.Lock()
@@ -363,7 +363,7 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 			nw, ew := w.Write(buf)
 			// NOTE: WriteTo is a reader, so we need to return tokens here
 			s.sess.returnTokens(len(buf))
-			pool.PutBuffer(*head)
+			pool.PutBuffer(head)
 			if nw > 0 {
 				n += int64(nw)
 			}
@@ -388,7 +388,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 	for {
 		var notifyConsumed uint32
 		var buf []byte
-		var head *[]byte
+		var head []byte
 
 		// get the next buffer to write
 		s.bufferLock.Lock()
@@ -417,7 +417,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			nw, ew := w.Write(buf)
 			// NOTE: WriteTo is a reader, so we need to return tokens here
 			s.sess.returnTokens(len(buf))
-			pool.PutBuffer(*head)
+			pool.PutBuffer(head)
 			if nw > 0 {
 				n += int64(nw)
 			}
@@ -820,10 +820,10 @@ func (s *stream) RemoteAddr() net.Addr {
 }
 
 // pushBytes append buf to buffers
-func (s *stream) pushBytes(pbuf *[]byte) {
+func (s *stream) pushBytes(buf []byte) {
 	s.bufferLock.Lock()
 	defer s.bufferLock.Unlock()
-	s.bufferRing.push(*pbuf, pbuf)
+	s.bufferRing.push(buf, buf)
 }
 
 // recycleTokens transform remaining bytes to tokens(will truncate buffer)
@@ -833,7 +833,7 @@ func (s *stream) recycleTokens() (n int) {
 	for s.bufferRing.len() > 0 {
 		buf, head, _ := s.bufferRing.pop()
 		n += len(buf)
-		pool.PutBuffer(*head)
+		pool.PutBuffer(head)
 	}
 	return
 }

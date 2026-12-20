@@ -53,10 +53,13 @@ type ClientConn struct {
 	closer    context.CancelFunc
 	muReading sync.Mutex // muReading protects reading
 	muWriting sync.Mutex // muWriting protects writing
-	muRecv    sync.Mutex // muReading protects recv
-	muSend    sync.Mutex // muWriting protects send
+	muRecv    sync.Mutex // muRecv protects recv
+	muSend    sync.Mutex // muSend protects send
 	buf       []byte
 	offset    int
+
+	recvOnce sync.Once
+	recvCh   chan RecvResp
 
 	deadlineMu    sync.Mutex
 	readDeadline  *time.Timer
@@ -98,11 +101,34 @@ func (c *ClientConn) readCtx() context.Context {
 	return ctx
 }
 
-func (c *ClientConn) writeCtx() context.Context {
+func (c *ClientConn) writeCtx() (context.Context, bool) {
 	c.deadlineMu.Lock()
 	ctx := c.ctxWrite
+	armed := c.writeDeadline != nil || ctx.Err() != nil
 	c.deadlineMu.Unlock()
-	return ctx
+	return ctx, armed
+}
+
+func (c *ClientConn) ensureRecvLoop() {
+	c.recvOnce.Do(func() {
+		c.recvCh = make(chan RecvResp)
+		go func() {
+			defer close(c.recvCh)
+			for {
+				c.muRecv.Lock()
+				recv, e := c.tun.Recv()
+				c.muRecv.Unlock()
+				select {
+				case c.recvCh <- RecvResp{hunk: recv, err: e}:
+				case <-c.ctx.Done():
+					return
+				}
+				if e != nil {
+					return
+				}
+			}
+		}()
+	})
 }
 
 func (c *ClientConn) Read(p []byte) (n int, err error) {
@@ -126,25 +152,16 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 		}
 		return n, nil
 	}
-	// set 1 to avoid channel leak
-	readDone := make(chan RecvResp, 1)
-	// pass channel to the function to avoid closure leak
-	go func(readDone chan RecvResp) {
-		// FIXME: not really abort the send so there is some problems when recover
-		c.muRecv.Lock()
-		defer c.muRecv.Unlock()
-		recv, e := c.tun.Recv()
-		readDone <- RecvResp{
-			hunk: recv,
-			err:  e,
-		}
-	}(readDone)
+	c.ensureRecvLoop()
 	select {
 	case <-ctxRead.Done():
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
-	case recvResp := <-readDone:
+	case recvResp, ok := <-c.recvCh:
+		if !ok {
+			return 0, io.EOF
+		}
 		err = recvResp.err
 		if err != nil {
 			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
@@ -163,7 +180,7 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *ClientConn) Write(p []byte) (n int, err error) {
-	ctxWrite := c.writeCtx()
+	ctxWrite, hasWriteDeadline := c.writeCtx()
 	select {
 	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
@@ -174,6 +191,21 @@ func (c *ClientConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
+	if !hasWriteDeadline {
+		// Fast path: no write deadline armed, send inline without spawning a
+		// goroutine or copying into a pooled buffer. Close() cancels the stream
+		// context directly, unblocking Send.
+		c.muSend.Lock()
+		err = c.tun.Send(&proto.Hunk{Data: p})
+		c.muSend.Unlock()
+		if err != nil {
+			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
+				err = io.EOF
+			}
+			return 0, err
+		}
+		return len(p), nil
+	}
 	// Copy p into a pooled buffer owned by the sender goroutine so returning
 	// early on a write deadline never lets the caller mutate p while Send reads it.
 	payload := pool.GetBuffer(len(p))
@@ -381,18 +413,24 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 }
 
 func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, error) {
-	// allowInsecure?
+	// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
+	globalCCAccess.Lock()
+	if globalCCMap == nil {
+		globalCCMap = make(map[string]*clientConnMeta)
+	}
+	if cached, found := globalCCMap[address]; found && cached.cc.GetState() != connectivity.Shutdown {
+		globalCCAccess.Unlock()
+		// Cache hits return a no-op canceller: the shared ClientConn must
+		// outlive any single borrower.
+		return cached, func() {}, nil
+	}
+	globalCCAccess.Unlock()
+
 	roots, err := cert.GetSystemCertPool()
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("failed to get system certificate pool: %w", err)
 	}
 	certOption := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: serverName, RootCAs: roots, InsecureSkipVerify: allowInsecure}))
-
-	globalCCAccess.Lock()
-	if globalCCMap == nil {
-		globalCCMap = make(map[string]*clientConnMeta)
-	}
-	globalCCAccess.Unlock()
 
 	// Fresh-dial canceller: close the conn only while this dial still owns
 	// the cache entry (or never published it, e.g. DialContext failed). A
@@ -408,15 +446,6 @@ func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName s
 		}
 	}
 
-	// TODO Should support chain proxy to the same destination
-	globalCCAccess.Lock()
-	if cached, found := globalCCMap[address]; found && cached.cc.GetState() != connectivity.Shutdown {
-		globalCCAccess.Unlock()
-		// Cache hits return a no-op canceller: the shared ClientConn must
-		// outlive any single borrower.
-		return cached, func() {}, nil
-	}
-	globalCCAccess.Unlock()
 	meta = &clientConnMeta{
 		cc: nil,
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
@@ -18,6 +19,8 @@ import (
 	"github.com/gorilla/websocket"
 	utls "github.com/refraction-networking/utls"
 )
+
+var wsWriteBufferPool = &sync.Pool{}
 
 func init() {
 	dialer.FromLinkRegister("ws", NewWs)
@@ -203,6 +206,7 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 				return rawDial(ctx, addr)
 			},
 			TLSClientConfig: s.tlsClientConfig,
+			WriteBufferPool: wsWriteBufferPool,
 		}
 		// Take the wss TLS layer over with utls when a known fingerprint is
 		// configured: NetDialTLSContext replaces gorilla's stdlib-TLS dial
@@ -221,33 +225,47 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 						serverName = host
 					}
 				}
-				uConn := utls.UClient(c, &utls.Config{
+				tlsCfg := &utls.Config{
 					ServerName:         serverName,
 					NextProtos:         s.alpn,
 					InsecureSkipVerify: s.tlsClientConfig.InsecureSkipVerify,
 					RootCAs:            s.tlsClientConfig.RootCAs,
-				}, s.utlsID)
-				// Browser fingerprints carry their own ALPN extension (h2 +
-				// http/1.1) which OVERRIDES Config.NextProtos. Without this
-				// rewrite the server negotiates h2 and gorilla's HTTP/1.1
-				// upgrade reads h2 SETTINGS frames as "malformed HTTP
-				// response". Force the ALPN extension to our list and
-				// re-serialize the ClientHello.
-				if err := uConn.BuildHandshakeState(); err != nil {
-					c.Close()
-					return nil, err
 				}
-				for _, ext := range uConn.Extensions {
-					if alpn, ok := ext.(*utls.ALPNExtension); ok {
-						alpn.AlpnProtocols = s.alpn
+				// Browser fingerprints carry their own ALPN extension (h2 +
+				// http/1.1) which OVERRIDES Config.NextProtos. Rewrite the
+				// spec's ALPN extension BEFORE building handshake state so
+				// BuildHandshakeState only runs once (and always close uConn
+				// on error so pooled ClientHello buffers are never leaked).
+				var uConn *utls.UConn
+				if spec, specErr := utls.UTLSIdToSpec(s.utlsID); specErr == nil {
+					for _, ext := range spec.Extensions {
+						if alpn, ok := ext.(*utls.ALPNExtension); ok {
+							alpn.AlpnProtocols = s.alpn
+						}
+					}
+					uConn = utls.UClient(c, tlsCfg, utls.HelloCustom)
+					if err := uConn.ApplyPreset(&spec); err != nil {
+						uConn.Close()
+						return nil, err
+					}
+				} else {
+					uConn = utls.UClient(c, tlsCfg, s.utlsID)
+					if err := uConn.BuildHandshakeState(); err != nil {
+						uConn.Close()
+						return nil, err
+					}
+					for _, ext := range uConn.Extensions {
+						if alpn, ok := ext.(*utls.ALPNExtension); ok {
+							alpn.AlpnProtocols = s.alpn
+						}
+					}
+					if err := uConn.MarshalClientHello(); err != nil {
+						uConn.Close()
+						return nil, err
 					}
 				}
-				if err := uConn.BuildHandshakeState(); err != nil {
-					c.Close()
-					return nil, err
-				}
 				if err := uConn.HandshakeContext(ctx); err != nil {
-					c.Close()
+					uConn.Close()
 					return nil, err
 				}
 				return uConn, nil

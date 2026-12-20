@@ -3,7 +3,6 @@ package mux
 import (
 	"encoding/binary"
 	"io"
-	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,9 +12,18 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
+const (
+	// maxMuxWriteChunkSize ensures 8 (frame header) + chunk == 32768 (exact 32 KiB pool class).
+	maxMuxWriteChunkSize = 32768 - 8
+	// writeDeadlineRefreshInterval throttles per-frame SetWriteDeadline syscalls/timers.
+	writeDeadlineRefreshInterval = 2 * time.Second
+	writeDeadlineDuration        = 8 * time.Second
+)
+
 type session struct {
-	conn    net.Conn
-	writeMu sync.Mutex
+	conn                  net.Conn
+	writeMu               sync.Mutex
+	lastWriteDeadlineNano int64 // guarded by writeMu
 
 	streams   map[uint16]*stream
 	streamsMu sync.RWMutex
@@ -83,31 +91,21 @@ func (s *session) run() {
 	defer br.Release()
 
 	var (
-		metaLen [2]byte
-		id      [2]byte
-		status  [2]byte
+		hdr     [6]byte // metaLen(2) + id(2) + status(2)
 		dataLen [2]byte
 	)
 
 	for {
-		if _, err := io.ReadFull(br, metaLen[:]); err != nil {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return
 		}
-		mLen := binary.BigEndian.Uint16(metaLen[:])
+		mLen := binary.BigEndian.Uint16(hdr[0:2])
 		if mLen > 512 {
 			return
 		}
-
-		if _, err := io.ReadFull(br, id[:]); err != nil {
-			return
-		}
-		sid := binary.BigEndian.Uint16(id[:])
-
-		if _, err := io.ReadFull(br, status[:]); err != nil {
-			return
-		}
-		opcode := status[0]
-		opts := status[1]
+		sid := binary.BigEndian.Uint16(hdr[2:4])
+		opcode := hdr[4]
+		opts := hdr[5]
 
 		if mLen > 4 {
 			if _, err := io.CopyN(io.Discard, br, int64(mLen-4)); err != nil {
@@ -198,6 +196,7 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	binary.BigEndian.PutUint16(b[:2], uint16(len(b)-2))
 
 	s.writeMu.Lock()
+	s.refreshWriteDeadlineLocked()
 	_, err := s.conn.Write(b)
 	s.writeMu.Unlock()
 	pool.PutBuffer(b)
@@ -267,13 +266,25 @@ func (s *session) ActiveStreams() int {
 	return n
 }
 
+// refreshWriteDeadlineLocked keeps an active 6-8s write deadline on s.conn,
+// refreshing at most once per writeDeadlineRefreshInterval instead of calling
+// SetWriteDeadline twice per frame. Caller must hold s.writeMu.
+func (s *session) refreshWriteDeadlineLocked() {
+	now := time.Now()
+	nowNano := now.UnixNano()
+	if nowNano-s.lastWriteDeadlineNano >= int64(writeDeadlineRefreshInterval) {
+		_ = s.conn.SetWriteDeadline(now.Add(writeDeadlineDuration))
+		s.lastWriteDeadlineNano = nowNano
+	}
+}
+
 func (s *session) writeData(id uint16, data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
 	written := 0
 	for len(data) > 0 {
-		chunkLen := min(len(data), math.MaxUint16)
+		chunkLen := min(len(data), maxMuxWriteChunkSize)
 		frame := pool.GetBuffer(8 + chunkLen)
 		binary.BigEndian.PutUint16(frame[0:2], 4)
 		binary.BigEndian.PutUint16(frame[2:4], id)
@@ -283,10 +294,8 @@ func (s *session) writeData(id uint16, data []byte) (int, error) {
 		copy(frame[8:], data[:chunkLen])
 
 		s.writeMu.Lock()
-		// Set a write deadline to avoid blocking indefinitely on a dead connection.
-		_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		s.refreshWriteDeadlineLocked()
 		_, err := iout.WriteFull(s.conn, frame)
-		_ = s.conn.SetWriteDeadline(time.Time{})
 		s.writeMu.Unlock()
 		pool.PutBuffer(frame)
 		if err != nil {
@@ -307,12 +316,8 @@ func (s *session) writeEnd(id uint16) error {
 	frame[5] = OptionNone
 
 	s.writeMu.Lock()
-	// Set a write deadline to avoid blocking indefinitely on a dead
-	// connection (e.g., when AbortConns triggers stream.Close which
-	// calls writeEnd on a session whose remote peer has disappeared).
-	s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	s.refreshWriteDeadlineLocked()
 	_, err := s.conn.Write(frame[:])
-	s.conn.SetWriteDeadline(time.Time{})
 	s.writeMu.Unlock()
 	if err == nil {
 		s.writeFailed.Store(false)

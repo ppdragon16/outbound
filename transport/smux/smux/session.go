@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -440,12 +441,10 @@ func (s *Session) recvLoop() {
 	var hdr rawHeader
 	var updHdr updHeader
 
-	// Read frames straight from the transport. The framing is self-delimiting
-	// (8-byte header, then a known payload length), so a read-ahead buffer
-	// only inserts one more copy: payloads are large enough to bypass any
-	// buffer anyway, and a record-oriented transport (TLS) already buffers
-	// beneath us. transport/mux keeps iout.AdaptiveReader because it reads
-	// several tiny fields per message, where the syscall amortization pays.
+	// Wrap s.conn in AdaptiveReader so small 8-byte headers + small payloads
+	// are coalesced from a single Read while large payloads bypass the buffer.
+	reader := iout.NewAdaptiveReader(s.conn)
+	defer reader.Release()
 
 	for {
 		// Wait until we have tokens or session is closed.
@@ -462,7 +461,7 @@ func (s *Session) recvLoop() {
 
 		// As long as we have tokens, try to read frames.
 		// read header first
-		_, err := io.ReadFull(s.conn, hdr[:])
+		_, err := io.ReadFull(reader, hdr[:])
 		if err != nil {
 			s.notifyReadError(err)
 			return
@@ -534,7 +533,7 @@ func (s *Session) recvLoop() {
 			// is consumed, and only the head still carries cap == 2^n, which
 			// pool.PutBuffer requires to recycle the buffer.
 			buf := pool.GetBuffer(int(hdr.Length()))
-			written, err := io.ReadFull(s.conn, buf)
+			written, err := io.ReadFull(reader, buf)
 			if err != nil {
 				s.notifyReadError(err)
 
@@ -546,7 +545,7 @@ func (s *Session) recvLoop() {
 			// push data to the corresponding stream
 			s.streamLock.Lock()
 			if stream, ok := s.streams[sid]; ok {
-				stream.pushBytes(&buf)
+				stream.pushBytes(buf)
 				// deduct tokens from the bucket
 				atomic.AddInt32(&s.bucket, -int32(written))
 				stream.wakeupReader()
@@ -566,7 +565,7 @@ func (s *Session) recvLoop() {
 				return
 			}
 
-			_, err := io.ReadFull(s.conn, updHdr[:])
+			_, err := io.ReadFull(reader, updHdr[:])
 			if err != nil {
 				s.notifyReadError(err)
 				return
@@ -691,6 +690,8 @@ func (s *Session) sendLoop() {
 	// and their results delivered all within one iteration, so nothing
 	// retains the slice past its reuse point.
 	batch := make([]writeRequest, 0, maxWriteBatchFrames)
+	var carry writeRequest
+	var hasCarry bool
 
 EVENT_LOOP:
 	for {
@@ -707,20 +708,29 @@ EVENT_LOOP:
 
 				// Collect whatever is already queued: frames are self-delimiting
 				// and TCP preserves order, so consecutive frames merge into ONE
-				// underlying write. Bounds only cap syscall amortization; frames
-				// still queued go out on the next iteration of this drain loop.
+				// underlying write. Cap merged sum at <= 65536 bytes so the
+				// batch buffer stays inside the 64 KiB pool class.
 				batch = batch[:0]
 				total := 0
-				for {
+				if hasCarry {
+					batch = append(batch, carry)
+					total += headerSize + len(carry.frame.data)
+					carry = writeRequest{}
+					hasCarry = false
+				}
+				for len(batch) < maxWriteBatchFrames && total < maxWriteBatchBytes {
 					request, ok := s.sq.Pop()
 					if !ok {
 						break
 					}
-					batch = append(batch, request)
-					total += headerSize + len(request.frame.data)
-					if len(batch) >= maxWriteBatchFrames || total >= maxWriteBatchBytes {
+					frameLen := headerSize + len(request.frame.data)
+					if len(batch) > 0 && total+frameLen > 65536 {
+						carry = request
+						hasCarry = true
 						break
 					}
+					batch = append(batch, request)
+					total += frameLen
 				}
 				if len(batch) == 0 {
 					// notify shaperLoop to accept new requests

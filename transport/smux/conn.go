@@ -60,6 +60,21 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	return c.Conn.Read(b)
 }
 
+// WriteTo forwards to the underlying smux stream's WriteTo (zero-copy splice
+// out of the stream's bufferRing) after consuming the one-time response byte.
+func (c *Conn) WriteTo(w io.Writer) (int64, error) {
+	if !c.onceRead {
+		if err := ReadResponse(c.Conn); err != nil {
+			return 0, err
+		}
+		c.onceRead = true
+	}
+	if wt, ok := c.Conn.(io.WriterTo); ok {
+		return wt.WriteTo(w)
+	}
+	return io.Copy(w, c.Conn)
+}
+
 type StreamRequest struct {
 	Destination string
 	UDP         bool

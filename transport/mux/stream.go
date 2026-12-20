@@ -13,27 +13,32 @@ import (
 
 // maxStreamBuffer is the maximum number of bytes a stream's queue can hold
 // before readData blocks, providing TCP backpressure.
-const maxStreamBuffer = 256 * 1024
+const (
+	maxStreamBuffer  = 256 * 1024
+	maxReadChunkSize = 32 * 1024
+	initRingCap      = 8
+)
 
-// bufNode is a node in the stream's data queue.
-// Each node holds a slice referencing a pooled buffer.
-type bufNode struct {
-	buf  []byte // pool.GetBuffer(4096), len = valid bytes in this chunk
-	off  int    // bytes already consumed by Read
-	next *bufNode
+// bufChunk is a value entry in the stream's circular ring buffer, avoiding
+// per-chunk &bufNode{} heap allocations.
+type bufChunk struct {
+	buf []byte // pooled buffer, len = valid bytes in this chunk
+	off int    // bytes already consumed by Read
 }
 
 type stream struct {
 	session *session
 	id      uint16
 
-	readMu   sync.Mutex
-	head     *bufNode // first node (Read consumes from here)
-	tail     *bufNode // last node (readData appends here)
-	queued   int      // total unread bytes across all nodes
-	readEOF  bool
-	readErr  error
-	readCond *sync.Cond
+	readMu     sync.Mutex
+	ring       []bufChunk
+	ringHead   int
+	ringCount  int
+	queued     int // total unread bytes across all chunks
+	readEOF    bool
+	readErr    error
+	readCond   *sync.Cond
+	dataLenBuf [2]byte // only touched by session.run
 
 	closed  atomic.Bool
 	finSent atomic.Bool
@@ -72,21 +77,33 @@ func newStream(s *session, id uint16) *stream {
 	return st
 }
 
-// readData reads a single data frame from reader: first the 2-byte
-// length, then the payload in 4KB chunks into the queue. Each chunk
-// is a pool buffer appended to the internal linked list.
-// Blocks if queued >= maxStreamBuffer until Read() drains data
-// or the stream is closed.
-//
-// On fatal I/O error the error is returned to the caller (session.run).
-// On stream-close the remaining bytes are drained from reader and nil
-// is returned (data discarded, session stays alive).
+// pushChunk appends a pooled buffer to the ring. Caller must hold readMu.
+func (st *stream) pushChunk(buf []byte) {
+	if len(st.ring) == 0 {
+		st.ring = make([]bufChunk, initRingCap)
+	} else if st.ringCount == len(st.ring) {
+		next := make([]bufChunk, len(st.ring)*2)
+		mask := len(st.ring) - 1
+		for i := range st.ringCount {
+			next[i] = st.ring[(st.ringHead+i)&mask]
+		}
+		st.ring = next
+		st.ringHead = 0
+	}
+	tail := (st.ringHead + st.ringCount) & (len(st.ring) - 1)
+	st.ring[tail] = bufChunk{buf: buf}
+	st.ringCount++
+	st.queued += len(buf)
+}
+
+// readData reads a single data frame from reader: first the 2-byte length,
+// then the payload in up to 32 KiB chunks into the value ring buffer.
+// Blocks if queued >= maxStreamBuffer until Read() drains data or the stream closes.
 func (st *stream) readData(reader io.Reader) error {
-	var dataLen [2]byte
-	if _, err := io.ReadFull(reader, dataLen[:]); err != nil {
+	if _, err := io.ReadFull(reader, st.dataLenBuf[:]); err != nil {
 		return err
 	}
-	remain := int(binary.BigEndian.Uint16(dataLen[:]))
+	remain := int(binary.BigEndian.Uint16(st.dataLenBuf[:]))
 	for remain > 0 {
 		st.readMu.Lock()
 		for st.queued >= maxStreamBuffer && st.readErr == nil {
@@ -101,7 +118,7 @@ func (st *stream) readData(reader io.Reader) error {
 		}
 		st.readMu.Unlock()
 
-		chunk := min(remain, 4096)
+		chunk := min(remain, maxReadChunkSize)
 		buf := pool.GetBuffer(chunk)
 		if _, err := io.ReadFull(reader, buf); err != nil {
 			pool.PutBuffer(buf)
@@ -120,14 +137,7 @@ func (st *stream) readData(reader io.Reader) error {
 			}
 			return nil
 		}
-		node := &bufNode{buf: buf}
-		if st.tail == nil {
-			st.head = node
-		} else {
-			st.tail.next = node
-		}
-		st.tail = node
-		st.queued += chunk
+		st.pushChunk(buf)
 		remain -= chunk
 		st.readCond.Signal()
 		st.readMu.Unlock()
@@ -135,15 +145,20 @@ func (st *stream) readData(reader io.Reader) error {
 	return nil
 }
 
-// drainQueue returns all queued pool buffers and resets the queue.
+// drainQueue returns all queued pool buffers and resets the ring.
 // Must be called with readMu held.
 func (st *stream) drainQueue() {
-	for st.head != nil {
-		next := st.head.next
-		pool.PutBuffer(st.head.buf)
-		st.head = next
+	if len(st.ring) > 0 {
+		mask := len(st.ring) - 1
+		for st.ringCount > 0 {
+			c := st.ring[st.ringHead]
+			st.ring[st.ringHead] = bufChunk{}
+			st.ringHead = (st.ringHead + 1) & mask
+			st.ringCount--
+			pool.PutBuffer(c.buf)
+		}
 	}
-	st.tail = nil
+	st.ringHead = 0
 	st.queued = 0
 }
 
@@ -180,44 +195,52 @@ func (st *stream) Read(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 
-	st.readMu.Lock()
-	defer st.readMu.Unlock()
+	var recycledStack [8][]byte
+	recycled := recycledStack[:0]
 
-	for st.head == nil && !st.readEOF && st.readErr == nil {
+	st.readMu.Lock()
+	for st.ringCount == 0 && !st.readEOF && st.readErr == nil {
 		if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() >= dl {
+			st.readMu.Unlock()
 			return 0, &errTimeout{}
 		}
-
 		st.readCond.Wait()
 	}
 
 	if st.readErr != nil {
 		st.drainQueue()
-		return 0, st.readErr
+		err = st.readErr
+		st.readMu.Unlock()
+		return 0, err
 	}
-	if st.readEOF && st.head == nil {
+	if st.readEOF && st.ringCount == 0 {
+		st.readMu.Unlock()
 		return 0, io.EOF
 	}
 
-	for st.head != nil && n < len(b) {
-		node := st.head
+	mask := len(st.ring) - 1
+	for st.ringCount > 0 && n < len(b) {
+		node := &st.ring[st.ringHead]
 		m := copy(b[n:], node.buf[node.off:])
 		n += m
 		node.off += m
 		st.queued -= m
 
 		if node.off == len(node.buf) {
-			pool.PutBuffer(node.buf)
-			st.head = node.next
-			if st.head == nil {
-				st.tail = nil
-			}
+			recycled = append(recycled, node.buf)
+			*node = bufChunk{}
+			st.ringHead = (st.ringHead + 1) & mask
+			st.ringCount--
 		}
 	}
 
 	// Wake up readData — it may be blocked waiting for queue space.
 	st.readCond.Signal()
+	st.readMu.Unlock()
 
+	for _, buf := range recycled {
+		pool.PutBuffer(buf)
+	}
 	return n, nil
 }
 
