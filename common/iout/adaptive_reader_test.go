@@ -2,6 +2,7 @@ package iout
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
@@ -137,4 +138,44 @@ func TestFrameReaderShrinksWhenIdle(t *testing.T) {
 		t.Fatalf("idle buffer = %d, want %d", len(r.buf), minAdaptiveReadBufferSize)
 	}
 	r.Release()
+}
+
+type singleChunkEOFReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *singleChunkEOFReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func TestAdaptiveReaderPreservesTailBytesOnEOF(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefghij"), 10) // 100 bytes
+	src := &singleChunkEOFReader{data: payload, err: io.EOF}
+	ar := NewAdaptiveReader(src)
+	defer ar.Release()
+
+	var got []byte
+	buf := make([]byte, 30)
+	for {
+		n, err := ar.Read(buf)
+		if n > 0 {
+			got = append(got, buf[:n]...)
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("read %d bytes (%q), want %d bytes (%q)", len(got), got, len(payload), payload)
+	}
 }

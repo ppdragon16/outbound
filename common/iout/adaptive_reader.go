@@ -41,6 +41,7 @@ type AdaptiveReader struct {
 	// fill (zero-width when empty).
 	start, end   int
 	lastFillFull bool
+	pendingErr   error
 }
 
 // NewAdaptiveReader wraps r. Release must be called exactly once when the
@@ -57,8 +58,10 @@ func NewAdaptiveReader(r io.Reader) *AdaptiveReader {
 // Release returns the pooled buffer. Call exactly once when the reader is
 // done - i.e. when the owning loop exits. Reads after Release are invalid.
 func (r *AdaptiveReader) Release() {
-	pool.PutBuffer(r.buf)
-	r.buf = nil
+	if r.buf != nil {
+		pool.PutBuffer(r.buf)
+		r.buf = nil
+	}
 }
 
 func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
@@ -68,8 +71,18 @@ func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
 		r.start += n
 		if r.start == r.end {
 			r.start, r.end = 0, 0
+			if r.pendingErr != nil {
+				err = r.pendingErr
+				r.pendingErr = nil
+				return n, err
+			}
 		}
 		return n, nil
+	}
+	if r.pendingErr != nil {
+		err = r.pendingErr
+		r.pendingErr = nil
+		return 0, err
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -106,9 +119,14 @@ func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
 	}
 	copied := copy(p, r.buf[:n])
 	if copied < n {
-		// Stash the bytes the caller had no room for; hand them out on the
-		// next Read.
+		// Stash the bytes the caller had no room for; hold back any paired
+		// error (such as io.EOF) until the stashed tail is drained so callers
+		// do not stop early and drop the remaining bytes.
 		r.start, r.end = copied, n
+		if err != nil {
+			r.pendingErr = err
+			return copied, nil
+		}
 	}
 	return copied, err
 }
