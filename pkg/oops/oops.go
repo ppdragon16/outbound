@@ -21,10 +21,11 @@ import (
 // OopsError is a minimal structured error carrying a domain, key-value
 // attributes and an optional wrapped error.
 type OopsError struct {
-	domain  string
-	message string
-	attrs   []string // pre-formatted "k=v" pairs and tags
-	wrapped error
+	domain            string
+	message           string
+	attrs             []string // pre-formatted "k=v" pairs and tags
+	wrapped           error
+	messageHasWrapped bool
 }
 
 func (e *OopsError) Error() string {
@@ -39,8 +40,12 @@ func (e *OopsError) Error() string {
 	if len(e.attrs) > 0 {
 		msg += " (" + strings.Join(e.attrs, ", ") + ")"
 	}
-	if e.wrapped != nil {
-		msg += ": " + e.wrapped.Error()
+	if e.wrapped != nil && !e.messageHasWrapped {
+		if msg != "" {
+			msg += ": " + e.wrapped.Error()
+		} else {
+			msg = e.wrapped.Error()
+		}
 	}
 	return msg
 }
@@ -94,7 +99,14 @@ func Tags(tags ...string) OopsErrorBuilder {
 
 func (b OopsErrorBuilder) Errorf(format string, args ...any) error {
 	fe := fmt.Errorf(format, args...)
-	return &OopsError{domain: b.domain, message: fe.Error(), attrs: b.attrs, wrapped: errors.Unwrap(fe)}
+	wrapped := errors.Unwrap(fe)
+	return &OopsError{
+		domain:            b.domain,
+		message:           fe.Error(),
+		attrs:             b.attrs,
+		wrapped:           wrapped,
+		messageHasWrapped: wrapped != nil,
+	}
 }
 
 func (b OopsErrorBuilder) Wrap(err error) error {
@@ -125,15 +137,17 @@ func (b OopsErrorBuilder) In(domain string) OopsErrorBuilder {
 }
 
 func (b OopsErrorBuilder) Tags(tags ...string) OopsErrorBuilder {
-	b.attrs = append(b.attrs, tags...)
+	b.attrs = append(b.attrs[:len(b.attrs):len(b.attrs)], tags...)
 	return b
 }
 
 // With supplies key-value attributes declared as pairs.
 func (b OopsErrorBuilder) With(kv ...any) OopsErrorBuilder {
+	attrs := b.attrs[:len(b.attrs):len(b.attrs)]
 	for i := 0; i+1 < len(kv); i += 2 {
-		b.attrs = append(b.attrs, fmt.Sprintf("%v=%v", kv[i], kv[i+1]))
+		attrs = append(attrs, fmt.Sprintf("%v=%v", kv[i], kv[i+1]))
 	}
+	b.attrs = attrs
 	return b
 }
 
