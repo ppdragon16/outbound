@@ -40,14 +40,16 @@ func NewFromLink(link string) (dialers []Dialer, property *Property, err error) 
 			return nil, nil, fmt.Errorf("create %v: %w", link, err)
 		}
 		dialers = append(dialers, s)
-		if property != nil {
+		if property == nil {
+			property = currentProperty
+		} else {
 			property.Name = fmt.Sprintf("%s->%s", property.Name, currentProperty.Name)
 			property.Protocol = fmt.Sprintf("%s->%s", property.Protocol, currentProperty.Protocol)
 			property.Address = fmt.Sprintf("%s->%s", property.Address, currentProperty.Address)
+			property.Link = fmt.Sprintf("%s->%s", property.Link, currentProperty.Link)
 		}
-		property = currentProperty
 	}
-	if overwrittenName != "" {
+	if property != nil && overwrittenName != "" {
 		property.Name = overwrittenName
 	}
 	return
