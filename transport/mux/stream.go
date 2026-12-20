@@ -94,7 +94,9 @@ func (st *stream) readData(reader io.Reader) error {
 		}
 		if st.readErr != nil {
 			st.readMu.Unlock()
-			_, _ = io.CopyN(io.Discard, reader, int64(remain))
+			if _, err := io.CopyN(io.Discard, reader, int64(remain)); err != nil {
+				return err
+			}
 			return nil
 		}
 		st.readMu.Unlock()
@@ -106,9 +108,19 @@ func (st *stream) readData(reader io.Reader) error {
 			return err
 		}
 
-		node := &bufNode{buf: buf}
-
 		st.readMu.Lock()
+		if st.readErr != nil {
+			st.readMu.Unlock()
+			pool.PutBuffer(buf)
+			remain -= chunk
+			if remain > 0 {
+				if _, err := io.CopyN(io.Discard, reader, int64(remain)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		node := &bufNode{buf: buf}
 		if st.tail == nil {
 			st.head = node
 		} else {
@@ -172,7 +184,7 @@ func (st *stream) Read(b []byte) (n int, err error) {
 	defer st.readMu.Unlock()
 
 	for st.head == nil && !st.readEOF && st.readErr == nil {
-		if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+		if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() >= dl {
 			return 0, &errTimeout{}
 		}
 
@@ -276,14 +288,17 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 	st.readTimerMu.Lock()
 	defer st.readTimerMu.Unlock()
 
-	st.readDeadline.Store(deadlineNano(t))
-
 	if st.readTimer != nil {
 		st.readTimer.Stop()
 	}
 
+	dl := deadlineNano(t)
+	st.readMu.Lock()
+	st.readDeadline.Store(dl)
+
 	if t.IsZero() {
 		st.readTimer = nil
+		st.readMu.Unlock()
 		return nil
 	}
 
@@ -291,8 +306,10 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 	if dur <= 0 {
 		st.readTimer = nil
 		st.readCond.Broadcast()
+		st.readMu.Unlock()
 		return nil
 	}
+	st.readMu.Unlock()
 
 	if st.readTimer == nil {
 		st.readTimer = time.AfterFunc(dur, st.readTimerCallback)
@@ -304,11 +321,12 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 }
 
 func (st *stream) readTimerCallback() {
+	st.readMu.Lock()
 	dl := st.readDeadline.Load()
-	if dl == 0 || time.Now().UnixNano() < dl {
-		return
+	if dl != 0 && time.Now().UnixNano() >= dl {
+		st.readCond.Broadcast()
 	}
-	st.readCond.Broadcast()
+	st.readMu.Unlock()
 }
 
 func (st *stream) SetWriteDeadline(t time.Time) error {

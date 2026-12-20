@@ -3,6 +3,7 @@ package mux
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -267,25 +268,35 @@ func (s *session) ActiveStreams() int {
 }
 
 func (s *session) writeData(id uint16, data []byte) (int, error) {
-	frame := pool.GetBuffer(8 + len(data))
-	binary.BigEndian.PutUint16(frame[0:2], 4)
-	binary.BigEndian.PutUint16(frame[2:4], id)
-	frame[4] = SessionStatusKeep
-	frame[5] = OptionData
-	binary.BigEndian.PutUint16(frame[6:8], uint16(len(data)))
-	copy(frame[8:], data)
-
-	s.writeMu.Lock()
-	// Set a write deadline to avoid blocking indefinitely on a dead connection.
-	s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
-	_, err := s.conn.Write(frame)
-	s.conn.SetWriteDeadline(time.Time{})
-	s.writeMu.Unlock()
-	pool.PutBuffer(frame)
-	if err == nil {
-		s.writeFailed.Store(false)
+	if len(data) == 0 {
+		return 0, nil
 	}
-	return len(data), err
+	written := 0
+	for len(data) > 0 {
+		chunkLen := min(len(data), math.MaxUint16)
+		frame := pool.GetBuffer(8 + chunkLen)
+		binary.BigEndian.PutUint16(frame[0:2], 4)
+		binary.BigEndian.PutUint16(frame[2:4], id)
+		frame[4] = SessionStatusKeep
+		frame[5] = OptionData
+		binary.BigEndian.PutUint16(frame[6:8], uint16(chunkLen))
+		copy(frame[8:], data[:chunkLen])
+
+		s.writeMu.Lock()
+		// Set a write deadline to avoid blocking indefinitely on a dead connection.
+		_ = s.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		_, err := iout.WriteFull(s.conn, frame)
+		_ = s.conn.SetWriteDeadline(time.Time{})
+		s.writeMu.Unlock()
+		pool.PutBuffer(frame)
+		if err != nil {
+			return written, err
+		}
+		s.writeFailed.Store(false)
+		written += chunkLen
+		data = data[chunkLen:]
+	}
+	return written, nil
 }
 
 func (s *session) writeEnd(id uint16) error {
