@@ -67,8 +67,8 @@ github.com/onsi/ginkgo/v2 v2.36.0/go.mod h1:kkLpw3y0uKVZHejGixkC77HvXTQt25F6RaUI
 github.com/onsi/gomega v1.45.0 h1:xpeWdsohlUzRxFUutPre5uxBMq/Nf/P4WjkD652KCsc=
 github.com/onsi/gomega v1.45.0/go.mod h1:vBqSWf+GIMFRzr/kB1YAXm/6xEIPEBSUaxo2FuZUFRo=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/ppdragon16/quic-go v0.0.0-next.utls.26 h1:wDZyIGsETbEC9tyAyUU43tNDciqh2e2TUaqX7C2EjVY=
-github.com/ppdragon16/quic-go v0.0.0-next.utls.26/go.mod h1:ebctlq9QauwciXG3X9QGKeDpk5QP3ztlIXvw3Ht/8w0=
+github.com/ppdragon16/quic-go v0.0.0-next.utls.27 h1:wVKL6EfQ3ZSt2nZFFI7PqeZdblLUM4fij6piqWpij8Y=
+github.com/ppdragon16/quic-go v0.0.0-next.utls.27/go.mod h1:ebctlq9QauwciXG3X9QGKeDpk5QP3ztlIXvw3Ht/8w0=
 github.com/ppdragon16/utls v1.8.2-pooled.18 h1:JkXGb+OmRYq9KHzLcjbQOwlR8TVUsKg6xasJXVhoSXw=
 github.com/ppdragon16/utls v1.8.2-pooled.18/go.mod h1:PP49LpUm/Iya1w0Ww5reQwm6eb/GHO0k7kjMMQRtpQM=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
