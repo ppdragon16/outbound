@@ -55,7 +55,7 @@ func (c *tcpConn) readFastOpenResponse() error {
 			return
 		}
 		if !ok {
-			c.respErr = oops.Wrapf(err, "dial error: %s", msg)
+			c.respErr = oops.Errorf("dial error: %s", msg)
 		}
 	})
 	return c.respErr

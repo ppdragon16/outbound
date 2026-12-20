@@ -31,7 +31,7 @@ const (
 	jitterWindowEnv = "HYSTERIA_BRUTAL_JITTER_WIN" // duration, default 1s
 	maxRateEnv      = "HYSTERIA_BRUTAL_MAX_RATE"   // bytes/s, 0 = derived cap
 
-	defaultJitterPct    = 10
+	defaultJitterPct    = 10.0
 	defaultJitterWindow = time.Second
 )
 
@@ -95,11 +95,11 @@ func newBrutalSender(bps uint64, debug bool, jitterPct float64, jitterWindow tim
 func envJitterPct() float64 {
 	v := os.Getenv(jitterPctEnv)
 	if v == "" {
-		return defaultJitterPct / 100
+		return float64(defaultJitterPct) / 100
 	}
 	pct, err := strconv.ParseFloat(v, 64)
 	if err != nil || pct < 0 {
-		return defaultJitterPct / 100
+		return float64(defaultJitterPct) / 100
 	}
 	if pct > 90 {
 		pct = 90

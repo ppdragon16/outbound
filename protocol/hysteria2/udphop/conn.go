@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/daeuniverse/outbound/pkg/logger"
 	"github.com/daeuniverse/outbound/pkg/oops"
 	"github.com/daeuniverse/outbound/pool"
+	P "github.com/daeuniverse/outbound/protocol"
 	"github.com/sirupsen/logrus"
 )
 
@@ -43,6 +45,7 @@ type udpHopPacketConn struct {
 	connMutex   sync.RWMutex
 	prevConn    net.Conn
 	currentConn net.Conn
+	closed      bool
 
 	readBufferSize  int
 	writeBufferSize int
@@ -51,7 +54,9 @@ type udpHopPacketConn struct {
 	// allocation per received packet (~680 allocs/s measured in production,
 	// 34% of the process's total alloc_space), while a buffered channel send
 	// memmoves the struct into the ring buffer with zero heap traffic.
-	recvQueue chan udpPacket
+	recvQueue    chan udpPacket
+	recvWG       sync.WaitGroup
+	readDeadline P.Deadline
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -84,14 +89,16 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval time.Duration, dialFunc d
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	hConn := &udpHopPacketConn{
-		HopInterval: hopInterval,
-		addr:        addr,
-		dialFunc:    dialFunc,
-		currentConn: curConn,
-		recvQueue:   make(chan udpPacket, packetQueueSize),
-		ctx:         ctx,
-		cancel:      cancel,
+		HopInterval:  hopInterval,
+		addr:         addr,
+		dialFunc:     dialFunc,
+		currentConn:  curConn,
+		recvQueue:    make(chan udpPacket, packetQueueSize),
+		readDeadline: P.MakeDeadline(),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
+	hConn.recvWG.Add(1)
 	go hConn.recvLoop(curConn)
 	if hopInterval > 0 {
 		go hConn.hopLoop()
@@ -100,6 +107,7 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval time.Duration, dialFunc d
 }
 
 func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
+	defer u.recvWG.Done()
 	// The underlying socket is connected, so the remote is fixed for this
 	// recvLoop's lifetime — resolve both addr forms once instead of per packet.
 	remoteAddr := conn.RemoteAddr()
@@ -114,16 +122,18 @@ func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
 			pool.PutBuffer(buf)
 			netErr, ok := errors.AsType[net.Error](err)
 			if ok && netErr.Timeout() {
-				// Only pass through timeout errors here, not permanent errors
-				// like connection closed. Connection close is normal as we close
-				// the old connection to exit this loop every time we hop.
-				// A blocking send could park here forever on a full queue —
-				// Close() unblocks conn.Read but not this send — so give the
-				// notification a ctx.Done exit: at shutdown dropping it is fine.
+				// Transient timeout on the underlying conn: forward to the
+				// reader (if still alive) and keep receiving rather than
+				// permanently killing recvLoop for this socket.
+				if u.ctx.Err() != nil {
+					return
+				}
 				select {
 				case u.recvQueue <- udpPacket{nil, 0, nil, netip.AddrPort{}, netErr}:
 				case <-u.ctx.Done():
+					return
 				}
+				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
 				// Routine hop-close of a retired socket — the per-hop
@@ -137,6 +147,10 @@ func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
 					WithField("err", err.Error()).
 					Warn("[udphop] recvLoop exited on unexpected error")
 			}
+			return
+		}
+		if u.ctx.Err() != nil {
+			pool.PutBuffer(buf)
 			return
 		}
 		select {
@@ -219,6 +233,7 @@ func (u *udpHopPacketConn) hop() {
 	if u.writeBufferSize > 0 {
 		_ = trySetWriteBuffer(u.currentConn, u.writeBufferSize)
 	}
+	u.recvWG.Add(1)
 	go u.recvLoop(newConn)
 }
 
@@ -226,6 +241,8 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 	select {
 	case <-u.ctx.Done():
 		return 0, nil, net.ErrClosed
+	case <-u.readDeadline.Wait():
+		return 0, nil, os.ErrDeadlineExceeded
 	case p := <-u.recvQueue:
 		if p.Err != nil {
 			return 0, nil, p.Err
@@ -250,6 +267,8 @@ func (u *udpHopPacketConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPor
 	select {
 	case <-u.ctx.Done():
 		return 0, netip.AddrPort{}, net.ErrClosed
+	case <-u.readDeadline.Wait():
+		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 	case p := <-u.recvQueue:
 		if p.Err != nil {
 			return 0, netip.AddrPort{}, p.Err
@@ -286,17 +305,23 @@ func (u *udpHopPacketConn) WriteToAddrPort(b []byte, _ netip.AddrPort) (n int, e
 
 func (u *udpHopPacketConn) Close() error {
 	u.cancel()
+	u.readDeadline.Set(time.Time{})
 	u.connMutex.Lock()
-	defer u.connMutex.Unlock()
-	// Close prevConn and currentConn
-	// Close closeChan to unblock ReadFrom & hopLoop
-	// Set closed flag to true to prevent double close
-	err := u.currentConn.Close()
-	if u.prevConn != nil {
-		err = oops.Join(err, u.prevConn.Close())
+	var err error
+	if !u.closed {
+		u.closed = true
+		// Close prevConn and currentConn so all recvLoop goroutines unblock.
+		err = u.currentConn.Close()
+		if u.prevConn != nil {
+			err = oops.Join(err, u.prevConn.Close())
+		}
 	}
-	// ReadFrom holds the other end of recvQueue; drain the pooled buffers a
-	// closing reader will never consume.
+	u.connMutex.Unlock()
+
+	// Wait for every recvLoop to exit before draining recvQueue so no
+	// in-flight goroutine can enqueue a pooled buffer after the drain.
+	u.recvWG.Wait()
+
 	for {
 		select {
 		case p := <-u.recvQueue:
@@ -316,21 +341,15 @@ func (u *udpHopPacketConn) LocalAddr() net.Addr {
 }
 
 func (u *udpHopPacketConn) SetDeadline(t time.Time) error {
-	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
-	if u.prevConn != nil {
-		_ = u.prevConn.SetDeadline(t)
-	}
-	return u.currentConn.SetDeadline(t)
+	_ = u.SetReadDeadline(t)
+	return u.SetWriteDeadline(t)
 }
 
 func (u *udpHopPacketConn) SetReadDeadline(t time.Time) error {
-	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
-	if u.prevConn != nil {
-		_ = u.prevConn.SetReadDeadline(t)
-	}
-	return u.currentConn.SetReadDeadline(t)
+	// Apply read deadlines at the queue boundary rather than on the underlying
+	// socket so a deadline expiry unblocks ReadFrom without disturbing recvLoop.
+	u.readDeadline.Set(t)
+	return nil
 }
 
 func (u *udpHopPacketConn) SetWriteDeadline(t time.Time) error {

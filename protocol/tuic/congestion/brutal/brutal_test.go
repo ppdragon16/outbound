@@ -150,16 +150,16 @@ func TestRateLimitAboveTheConfiguredRateIsInert(t *testing.T) {
 // nonsensical values.
 func TestEnvDefaults(t *testing.T) {
 	t.Setenv(jitterPctEnv, "")
-	if got := envJitterPct(); got != defaultJitterPct/100 {
-		t.Fatalf("default jitter = %v", got)
+	if got := envJitterPct(); got != 0.1 {
+		t.Fatalf("default jitter = %v, want 0.1", got)
 	}
 	t.Setenv(jitterPctEnv, "0")
 	if got := envJitterPct(); got != 0 {
 		t.Fatalf("jitter for \"0\" = %v, want disabled", got)
 	}
 	t.Setenv(jitterPctEnv, "not-a-number")
-	if got := envJitterPct(); got != defaultJitterPct/100 {
-		t.Fatalf("jitter for a malformed value = %v, want the default", got)
+	if got := envJitterPct(); got != 0.1 {
+		t.Fatalf("jitter for a malformed value = %v, want 0.1", got)
 	}
 	t.Setenv(jitterPctEnv, "150")
 	if got := envJitterPct(); got != 0.9 {

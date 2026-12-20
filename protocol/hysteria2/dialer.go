@@ -41,13 +41,17 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	if err != nil {
 		return nil, err
 	}
-	config := &client.Config{
-		TLSConfig: utls.Config{
+	var tlsCfg utls.Config
+	if header.TlsConfig != nil {
+		tlsCfg = utls.Config{
 			ServerName:            header.TlsConfig.ServerName,
 			InsecureSkipVerify:    header.TlsConfig.InsecureSkipVerify,
 			VerifyPeerCertificate: header.TlsConfig.VerifyPeerCertificate,
 			RootCAs:               header.TlsConfig.RootCAs,
-		},
+		}
+	}
+	config := &client.Config{
+		TLSConfig:  tlsCfg,
 		Auth:       header.User,
 		FastOpen:   true,
 		NextDialer: nextDialer,
@@ -56,7 +60,9 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	// multi-version configs, so preferring v2 pins it (no v1 fallback).
 	config.QUICConfig.Versions = protocol.QuicVersionsHTTP3(header.Flags)
 
-	if header.SNI == "" {
+	if header.SNI != "" {
+		config.TLSConfig.ServerName = header.SNI
+	} else if config.TLSConfig.ServerName == "" {
 		config.TLSConfig.ServerName = host
 	}
 	if header.Password != "" {
@@ -126,11 +132,17 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 // silently dialled nothing.
 func parseServerAddrString(addrStr string) (host, port string, err error) {
 	if h, p, splitErr := net.SplitHostPort(addrStr); splitErr == nil {
-		portNum, convErr := strconv.ParseUint(p, 10, 16)
-		if convErr != nil || portNum == 0 {
+		if h == "" {
 			return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
 		}
-		if h == "" {
+		if isPortHoppingPort(p) {
+			if udphop.ParsePortUnion(p) == nil {
+				return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
+			}
+			return h, p, nil
+		}
+		portNum, convErr := strconv.ParseUint(p, 10, 16)
+		if convErr != nil || portNum == 0 {
 			return "", "", fmt.Errorf("invalid hysteria2 server address %q", addrStr)
 		}
 		return h, p, nil

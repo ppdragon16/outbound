@@ -200,11 +200,6 @@ func (u *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
-	select {
-	case <-u.ctx.Done():
-		return 0, io.ErrClosedPipe
-	default:
-	}
 	// Try no frag first. msg is a stack value: the whole serialize/fragment
 	// chain takes UDPMessage by value (read-only), so it never escapes.
 	msg := protocol.UDPMessage{
@@ -217,6 +212,12 @@ func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 	}
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
+	// Check ctx inside writeMu so a Close() racing this write (which cancels
+	// ctx before acquiring writeMu to free writeScratch) cannot leave a freshly
+	// allocated writeScratch orphaned in this conn.
+	if u.ctx.Err() != nil {
+		return 0, io.ErrClosedPipe
+	}
 	if len(u.writeScratch) < protocol.MaxUDPSize {
 		if u.writeScratch != nil {
 			pool.PutBuffer(u.writeScratch)
@@ -240,7 +241,10 @@ func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 		}
 		return len(b), nil
 	}
-	return len(b), oops.Wrapf(err, "failed to SendDatagram")
+	if err != nil {
+		return 0, oops.Wrapf(err, "failed to SendDatagram")
+	}
+	return len(b), nil
 }
 
 func (u *udpConn) WritePacket(buf []byte, msg protocol.UDPMessage) error {
@@ -327,7 +331,7 @@ type udpSessionManager struct {
 	conn quic.Connection
 
 	connMap sync.Map // map[uint32]*udpConn
-	nextID  uint32
+	nextID  atomic.Uint32
 
 	// retiring makes the stalled-connection retire fire once per connection:
 	// the first write that hits the datagram queue timeout closes it, and the
@@ -342,7 +346,6 @@ func newUDPSessionManager(conn quic.Connection) *udpSessionManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &udpSessionManager{
 		conn:   conn,
-		nextID: 1,
 		ctx:    ctx,
 		cancel: cancel,
 	}
@@ -412,8 +415,7 @@ func (m *udpSessionManager) feed(datagram []byte) {
 
 // NewUDP creates a new UDP session.
 func (m *udpSessionManager) NewUDP() (net.PacketConn, error) {
-	id := m.nextID
-	m.nextID++
+	id := m.nextID.Add(1)
 
 	ctx, cancel := context.WithCancel(m.ctx)
 	conn := &udpConn{

@@ -61,11 +61,19 @@ func NewClient(config *Config) (*Client, error) {
 	return c, nil
 }
 
+// TLSServerName returns the configured TLS SNI ServerName.
+func (c *Client) TLSServerName() string {
+	return c.config.TLSConfig.ServerName
+}
+
 // openStream wraps the stream with QStream, which handles Close() properly
 func (c *Client) OpenStream(ctx context.Context) (*utils.QStream, error) {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
+	if conn == nil {
+		return nil, net.ErrClosed
+	}
 	if conn == nil {
 		return nil, net.ErrClosed
 	}
@@ -85,6 +93,9 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
+	if conn == nil {
+		return nil, net.ErrClosed
+	}
 	if c.config.FastOpen {
 		// Don't wait for the response when fast open is enabled.
 		// Return the connection immediately, defer the response handling
@@ -108,7 +119,7 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 		return nil, err
 	}
 	if !ok {
-		return nil, oops.In("Hysteria2").Wrapf(err, "from remote: %v", msg)
+		return nil, oops.In("Hysteria2").Errorf("from remote: %v", msg)
 	}
 	return &tcpConn{
 		Orig:             stream,

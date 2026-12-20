@@ -400,3 +400,57 @@ func TestZeroHopIntervalDisablesThePeriodicHop(t *testing.T) {
 
 // The hop trigger is reached through the net.PacketConn the client holds.
 var _ interface{ HopNow() bool } = (*udpHopPacketConn)(nil)
+
+// TestReadDeadlineDoesNotKillRecvLoop verifies that expiring SetReadDeadline
+// returns a timeout error without exiting recvLoop, so clearing the deadline
+// allows subsequent packets on the same socket to be received.
+func TestReadDeadlineDoesNotKillRecvLoop(t *testing.T) {
+	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	serverAddr := server.LocalAddr().(*net.UDPAddr)
+
+	client, err := net.DialUDP("udp", nil, serverAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hopAddr, err := ResolveUDPHopAddr(serverAddr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hConn, err := NewUDPHopPacketConn(hopAddr, 0, func(net.Addr) (net.Conn, error) {
+		return client, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hConn.Close()
+
+	// Trigger a read deadline timeout.
+	if err := hConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, udpBufferSize)
+	_, _, err = hConn.ReadFrom(buf)
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("ReadFrom after deadline = %v, want timeout error", err)
+	}
+
+	// Clear deadline and verify recvLoop is still alive and delivering packets.
+	if err := hConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.WriteToUDP([]byte("after-timeout"), client.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := hConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom after clearing deadline failed (recvLoop exited?): %v", err)
+	}
+	if string(buf[:n]) != "after-timeout" {
+		t.Fatalf("payload = %q, want %q", buf[:n], "after-timeout")
+	}
+}
