@@ -691,91 +691,105 @@ EVENT_LOOP:
 		case <-s.die:
 			return
 		case <-s.chShaperPending:
-			// Collect whatever is already queued: frames are self-delimiting
-			// and TCP preserves order, so consecutive frames merge into ONE
-			// underlying write. Bounds only cap syscall amortization; frames
-			// still queued go out on the next round-trip, so merging adds no
-			// latency of its own.
-			batch = batch[:0]
-			total := 0
 			for {
-				request, ok := s.sq.Pop()
-				if !ok {
-					break
+				select {
+				case <-s.die:
+					return
+				default:
 				}
-				batch = append(batch, request)
-				total += headerSize + len(request.frame.data)
-				if len(batch) >= maxWriteBatchFrames || total >= maxWriteBatchBytes {
-					break
-				}
-			}
-			if len(batch) == 0 {
-				// notify shaperLoop to accept new requests
-				s.notifyShaperConsumed()
-				goto EVENT_LOOP
-			}
 
-			if len(batch) == 1 {
-				// Fast path: a lone frame goes out as a single frame buffer.
-				request := batch[0]
-				buf := getBufferWithRequestHeader(len(request.frame.data), request)
-				copy(buf[headerSize:], request.frame.data)
-				n, err = s.conn.Write(buf)
+				// Collect whatever is already queued: frames are self-delimiting
+				// and TCP preserves order, so consecutive frames merge into ONE
+				// underlying write. Bounds only cap syscall amortization; frames
+				// still queued go out on the next iteration of this drain loop.
+				batch = batch[:0]
+				total := 0
+				for {
+					request, ok := s.sq.Pop()
+					if !ok {
+						break
+					}
+					batch = append(batch, request)
+					total += headerSize + len(request.frame.data)
+					if len(batch) >= maxWriteBatchFrames || total >= maxWriteBatchBytes {
+						break
+					}
+				}
+				if len(batch) == 0 {
+					// notify shaperLoop to accept new requests
+					s.notifyShaperConsumed()
+					continue EVENT_LOOP
+				}
+				if s.sq.Len() < maxShaperSize {
+					// Re-enable shaperLoop as soon as queue space opens up so
+					// writers never deadlock when a burst hits maxShaperSize.
+					s.notifyShaperConsumed()
+				}
+
+				if len(batch) == 1 {
+					// Fast path: a lone frame goes out as a single frame buffer.
+					request := batch[0]
+					batch[0] = writeRequest{}
+					buf := getBufferWithRequestHeader(len(request.frame.data), request)
+					copy(buf[headerSize:], request.frame.data)
+					n, err = s.conn.Write(buf)
+					pool.PutBuffer(buf)
+					n -= headerSize
+					if n < 0 {
+						n = 0
+					}
+					if err != nil {
+						n = 0
+					}
+					request.result <- writeResult{n: n, err: err}
+					if err != nil {
+						s.notifyWriteError(err)
+						return
+					}
+					continue
+				}
+
+				// Merged path: assemble the whole batch contiguously and issue a
+				// single write. On success every frame is fully written; on error
+				// the frames that fit (by cumulative offset) are credited and the
+				// session is torn down by notifyWriteError, so unblocking the
+				// rest via their waiters' chSocketWriteError select is enough.
+				buf := pool.GetBuffer(total)
+				off := 0
+				for _, request := range batch {
+					frame := buf[off : off+headerSize+len(request.frame.data)]
+					frame[0] = request.frame.ver
+					frame[1] = request.frame.cmd
+					binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
+					binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
+					copy(frame[headerSize:], request.frame.data)
+					off += len(frame)
+				}
+				n, err = s.conn.Write(buf[:total])
 				pool.PutBuffer(buf)
-				n -= headerSize
-				if n < 0 {
-					n = 0
+
+				off = 0
+				for _, request := range batch {
+					payload := len(request.frame.data)
+					rn := payload
+					if err != nil {
+						// credit only what fits before the failure point
+						rn = n - off - headerSize
+						if rn > payload {
+							rn = payload
+						}
+						if rn < 0 {
+							rn = 0
+						}
+					}
+					off += headerSize + payload
+					request.result <- writeResult{n: rn, err: err}
 				}
-				if err != nil {
-					n = 0
-				}
-				request.result <- writeResult{n: n, err: err}
+				clear(batch)
 				if err != nil {
 					s.notifyWriteError(err)
 					return
 				}
-				continue
-			}
-
-			// Merged path: assemble the whole batch contiguously and issue a
-			// single write. On success every frame is fully written; on error
-			// the frames that fit (by cumulative offset) are credited and the
-			// session is torn down by notifyWriteError, so unblocking the
-			// rest via their waiters' chSocketWriteError select is enough.
-			buf := pool.GetBuffer(total)
-			off := 0
-			for _, request := range batch {
-				frame := buf[off : off+headerSize+len(request.frame.data)]
-				frame[0] = request.frame.ver
-				frame[1] = request.frame.cmd
-				binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
-				binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
-				copy(frame[headerSize:], request.frame.data)
-				off += len(frame)
-			}
-			n, err = s.conn.Write(buf[:total])
-			pool.PutBuffer(buf)
-
-			off = 0
-			for _, request := range batch {
-				payload := len(request.frame.data)
-				rn := payload
-				if err != nil {
-					// credit only what fits before the failure point
-					rn = n - off - headerSize
-					if rn > payload {
-						rn = payload
-					}
-					if rn < 0 {
-						rn = 0
-					}
-				}
-				off += headerSize + payload
-				request.result <- writeResult{n: rn, err: err}
-			}
-			if err != nil {
-				s.notifyWriteError(err)
-				return
 			}
 		}
 	}

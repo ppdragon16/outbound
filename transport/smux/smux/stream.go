@@ -248,6 +248,7 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	var recycled *[]byte
 	s.bufferLock.Lock()
 	n, recycled = s.bufferRing.consumeFront(b)
+	empty := s.bufferRing.len() == 0
 	s.bufferLock.Unlock()
 
 	if recycled != nil {
@@ -257,6 +258,9 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	// return tokens to session to allow more data to be received
 	if n > 0 {
 		s.sess.returnTokens(n)
+		if empty {
+			s.tryHalfCloseCleanup()
+		}
 		return n, nil
 	}
 
@@ -297,6 +301,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 		notifyConsumed = s.numRead
 		s.incr = 0 // reset incr counter
 	}
+	empty := s.bufferRing.len() == 0
 	s.bufferLock.Unlock()
 
 	if recycled != nil {
@@ -308,9 +313,12 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 
 		// send window update if necessary
 		if notifyConsumed > 0 {
-			return n, s.sendWindowUpdate(notifyConsumed)
+			err = s.sendWindowUpdate(notifyConsumed)
 		}
-		return n, nil
+		if empty {
+			s.tryHalfCloseCleanup()
+		}
+		return n, err
 	}
 
 	select {
@@ -347,6 +355,7 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 		if s.bufferRing.len() > 0 {
 			buf, head, _ = s.bufferRing.pop()
 		}
+		empty := s.bufferRing.len() == 0
 		s.bufferLock.Unlock()
 
 		// write the buffer to w
@@ -357,6 +366,9 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 			pool.PutBuffer(*head)
 			if nw > 0 {
 				n += int64(nw)
+			}
+			if empty {
+				s.tryHalfCloseCleanup()
 			}
 
 			if ew != nil {
@@ -394,6 +406,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			notifyConsumed = s.numRead
 			s.incr = 0
 		}
+		empty := s.bufferRing.len() == 0
 		s.bufferLock.Unlock()
 
 		// same as v1, write the buffer to w
@@ -407,14 +420,23 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			}
 
 			if ew != nil {
+				if empty {
+					s.tryHalfCloseCleanup()
+				}
 				return n, ew
 			}
 
 			// send window update
 			if notifyConsumed > 0 {
 				if err := s.sendWindowUpdate(notifyConsumed); err != nil {
+					if empty {
+						s.tryHalfCloseCleanup()
+					}
 					return n, err
 				}
+			}
+			if empty {
+				s.tryHalfCloseCleanup()
 			}
 		} else if ew := s.waitRead(); ew != nil {
 			return n, ew
@@ -470,10 +492,12 @@ func (s *stream) waitRead() error {
 	case <-s.chFinEvent:
 		// BUGFIX(xtaci): Fix for https://github.com/xtaci/smux/issues/82
 		s.bufferLock.Lock()
-		defer s.bufferLock.Unlock()
-		if s.bufferRing.len() > 0 {
+		hasUnread := s.bufferRing.len() > 0
+		s.bufferLock.Unlock()
+		if hasUnread {
 			return nil
 		}
+		s.tryHalfCloseCleanup()
 		return io.EOF
 	case <-s.sess.chSocketReadError:
 		return s.sess.socketReadError.Load().(error)
@@ -482,7 +506,14 @@ func (s *stream) waitRead() error {
 	case <-deadline:
 		return ErrTimeout
 	case <-s.die:
-		return io.ErrClosedPipe
+		// When half-close cleanup closed s.die after draining the buffer,
+		// prefer reporting the peer's clean EOF over ErrClosedPipe.
+		select {
+		case <-s.chFinEvent:
+			return io.EOF
+		default:
+			return io.ErrClosedPipe
+		}
 	}
 
 }
@@ -838,7 +869,8 @@ func (s *stream) fin() {
 	s.tryHalfCloseCleanup()
 }
 
-// tryHalfCloseCleanup removes stream after both sides have sent FIN.
+// tryHalfCloseCleanup removes stream after both sides have sent FIN and all
+// buffered incoming bytes have been read by the local consumer.
 func (s *stream) tryHalfCloseCleanup() {
 	select {
 	case <-s.chFinEvent:
@@ -849,6 +881,15 @@ func (s *stream) tryHalfCloseCleanup() {
 	select {
 	case <-s.chWriteClosed:
 	default:
+		return
+	}
+
+	// Do not tear down the stream or recycle bufferRing while unread bytes
+	// remain; the reader will trigger cleanup once the ring is drained.
+	s.bufferLock.Lock()
+	hasUnread := s.bufferRing.len() > 0
+	s.bufferLock.Unlock()
+	if hasUnread {
 		return
 	}
 

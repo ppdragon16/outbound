@@ -32,6 +32,7 @@ import (
 // Within each class, requests naturally arrive in FIFO order (seq is
 // monotonically increasing), so a full heap is unnecessary — two slices suffice.
 type streamQueue struct {
+	sid     uint32
 	ctrl    []writeRequest
 	ctrlOff int
 	data    []writeRequest
@@ -88,8 +89,8 @@ var streamQueuePool = sync.Pool{
 type shaperQueue struct {
 	count   int64 // atomic counter for fast Len() and IsEmpty()
 	streams map[uint32]*streamQueue
-	rr      []uint32 // round-robin order of sids; 0 = drained (tombstone)
-	rrPos   int      // next index to pop
+	rr      []*streamQueue // round-robin order of active queues; nil = drained (tombstone)
+	rrPos   int            // next index to pop
 	mu      sync.Mutex
 }
 
@@ -105,14 +106,16 @@ func (sq *shaperQueue) Push(req writeRequest) {
 	defer sq.mu.Unlock()
 
 	sid := req.frame.sid
-	if _, ok := sq.streams[sid]; !ok {
-		q := streamQueuePool.Get().(*streamQueue)
+	q, ok := sq.streams[sid]
+	if !ok {
+		q = streamQueuePool.Get().(*streamQueue)
 		q.reset()
+		q.sid = sid
 		sq.streams[sid] = q
-		sq.rr = append(sq.rr, sid)
+		sq.rr = append(sq.rr, q)
 	}
 
-	sq.streams[sid].push(req)
+	q.push(req)
 	atomic.AddInt64(&sq.count, 1)
 }
 
@@ -138,12 +141,8 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 
 	for i := 0; i < n; i++ {
 		idx := (sq.rrPos + i) % n
-		sid := sq.rr[idx]
-		if sid == 0 {
-			continue
-		}
-		q := sq.streams[sid]
-		if q == nil || q.empty() {
+		q := sq.rr[idx]
+		if q == nil {
 			continue
 		}
 
@@ -152,8 +151,8 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 		sq.rrPos = (idx + 1) % n
 
 		if q.empty() {
-			delete(sq.streams, sid)
-			sq.rr[idx] = 0 // tombstone
+			delete(sq.streams, q.sid)
+			sq.rr[idx] = nil // tombstone
 			q.reset()
 			streamQueuePool.Put(q)
 		}
@@ -166,12 +165,13 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 // compact drops tombstoned entries and resets the round-robin cursor.
 func (sq *shaperQueue) compact() {
 	j := 0
-	for _, sid := range sq.rr {
-		if sid != 0 {
-			sq.rr[j] = sid
+	for _, q := range sq.rr {
+		if q != nil {
+			sq.rr[j] = q
 			j++
 		}
 	}
+	clear(sq.rr[j:])
 	sq.rr = sq.rr[:j]
 	sq.rrPos = 0
 }

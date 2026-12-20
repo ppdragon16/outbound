@@ -67,3 +67,32 @@ func TestShaperQueueDrainMany(t *testing.T) {
 		t.Fatal("Pop() on empty returned ok")
 	}
 }
+
+// TestShaperQueueSidZero ensures sid == 0 (used by cmdNOP keepalives) is
+// scheduled and popped like any other stream rather than treated as a tombstone.
+func TestShaperQueueSidZero(t *testing.T) {
+	sq := NewShaperQueue()
+
+	// Exercise sid == 0 alongside regular streams and trigger compact().
+	for i := 0; i < 32; i++ {
+		sq.Push(writeRequest{
+			class:  CLSCTRL,
+			frame:  newFrame(1, cmdNOP, 0),
+			result: make(chan writeResult, 1),
+		})
+		sq.Push(mkWriteRequest(uint32(i + 1)))
+
+		req1, ok1 := sq.Pop()
+		req2, ok2 := sq.Pop()
+		if !ok1 || !ok2 {
+			t.Fatalf("iter %d: Pop failed (%v, %v)", i, ok1, ok2)
+		}
+		if req1.frame.sid != 0 && req2.frame.sid != 0 {
+			t.Fatalf("iter %d: sid 0 was never popped (got %d, %d)", i, req1.frame.sid, req2.frame.sid)
+		}
+	}
+
+	if !sq.IsEmpty() || sq.Len() != 0 {
+		t.Fatalf("queue not empty after draining sid 0: len=%d", sq.Len())
+	}
+}
