@@ -5,7 +5,6 @@ package pool
 import (
 	"math"
 	"math/bits"
-	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -327,10 +326,11 @@ var (
 	coarseSec  atomic.Int64
 
 	// poolBudgetTotal is the total bytes all class pools (L1 + L2) may retain
-	// together, derived from the memory the process may use (see computePoolBudget).
+	// together. Defaults to GOMEMLIMIT/4 (clamped to [minPoolBudget, maxPoolBudget])
+	// and can be overridden via SetPoolBudget (e.g. from dae's cmd/run.go).
 	// retainedBytes tracks the exact sum of live L1 + L2 buffer bytes plus
 	// cached per-shard/per-ring local credits.
-	poolBudgetTotal int64
+	poolBudgetTotal atomic.Int64
 	retainedBytes   atomic.Int64
 
 	// reclaimGate isolates creditsDirty and reclaiming on their own cache line
@@ -388,7 +388,8 @@ func init() {
 		l1ShardTokens[i] = uint8(i)
 	}
 	activeL1Shards = min(numL1Shards, max(2, runtime.GOMAXPROCS(0)))
-	poolBudgetTotal = computePoolBudget()
+	budget := defaultPoolBudget()
+	poolBudgetTotal.Store(budget)
 	for i := range numClasses {
 		size := classSizes[i]
 		magCap := magCapForSize(size)
@@ -397,7 +398,7 @@ func init() {
 		classPools[i].magCap = magCap
 		classPools[i].shQ = shQ
 		classPools[i].l2Q = l2Q
-		classPools[i].max = bucketMax(size)
+		classPools[i].max = bucketMaxForBudget(size, budget)
 		classPools[i].cap = min(initialRingSize, classPools[i].max)
 		classPools[i].mask = classPools[i].cap - 1
 		classPools[i].headPutSec.Store(math.MaxInt64)
@@ -424,86 +425,49 @@ func init() {
 	}()
 }
 
-// bucketMax returns the max number of buffers a size class may retain: the
-// shared byte budget divided by the class size, clamped to maxBucketCount and
-// rounded down to a power of two (the ring indexes with a mask).
+// bucketMax returns the max number of buffers a size class may retain for the
+// current global byte budget.
 func bucketMax(size int) int {
-	m := max(min(int(poolBudgetTotal/int64(size)), maxBucketCount), 1)
+	return bucketMaxForBudget(size, poolBudgetTotal.Load())
+}
+
+// bucketMaxForBudget returns the max number of buffers a size class may retain
+// under budget: budget/size, clamped to maxBucketCount and rounded down to a
+// power of two (the ring indexes with a mask).
+func bucketMaxForBudget(size int, budget int64) int {
+	m := max(min(int(budget/int64(size)), maxBucketCount), 1)
 	return 1 << (bits.Len(uint(m)) - 1)
 }
 
-// computePoolBudget derives the total retained-byte budget from the memory the
-// process may actually use, largest constraint first: an explicit
-// DAE_BUFFER_BUDGET_MB override, then the smallest of the cgroup limit,
-// GOMEMLIMIT, and the machine's RAM. A quarter of that is reserved for the
-// pool, clamped to [minPoolBudget, maxPoolBudget].
-func computePoolBudget() int64 {
-	if v := os.Getenv("DAE_BUFFER_BUDGET_MB"); v != "" {
-		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
-			return mb << 20
-		}
+// defaultPoolBudget returns the standalone default budget derived from
+// GOMEMLIMIT (if set) or maxPoolBudget. Applications with host/cgroup memory
+// visibility should call SetPoolBudget at startup.
+func defaultPoolBudget() int64 {
+	if v := debug.SetMemoryLimit(-1); v > 0 {
+		return min(max(v/poolBudgetDivisor, minPoolBudget), maxPoolBudget)
 	}
-	lim := int64(math.MaxInt64)
-	if v := debug.SetMemoryLimit(-1); v > 0 && v < lim {
-		lim = v
-	}
-	for _, path := range []string{
-		"/sys/fs/cgroup/memory.max",                   // cgroup v2
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
-	} {
-		if m := readMemoryLimit(path); m > 0 && m < lim {
-			lim = m
-		}
-	}
-	if m := memTotal(); m > 0 && m < lim {
-		lim = m
-	}
-	if lim == math.MaxInt64 {
-		lim = maxPoolBudget * poolBudgetDivisor
-	}
-	b := min(max(lim/poolBudgetDivisor, minPoolBudget), maxPoolBudget)
-	return b
+	return maxPoolBudget
 }
 
-// readMemoryLimit reads a cgroup memory limit file. "max" (v2) and the value
-// used for "unlimited" (v1) both mean no limit and return 0.
-func readMemoryLimit(path string) int64 {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
+// SetPoolBudget overrides the total retained-byte budget shared by all class
+// pools (L1 + L2) and updates each class's ring capacity bound accordingly.
+// Non-positive values are ignored. Safe to call concurrently or at startup.
+func SetPoolBudget(bytes int64) {
+	if bytes <= 0 {
+		return
 	}
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "max" {
-		return 0
-	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v <= 0 || v >= 1<<60 {
-		return 0
-	}
-	return v
-}
-
-// memTotal returns MemTotal from /proc/meminfo, or 0 when it is unavailable.
-func memTotal() int64 {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if !strings.HasPrefix(line, "MemTotal:") {
-			continue
+	poolBudgetTotal.Store(bytes)
+	for i := range classPools {
+		p := &classPools[i]
+		newMax := bucketMaxForBudget(p.size, bytes)
+		p.mu.Lock()
+		p.max = newMax
+		if p.ptrs == nil {
+			p.cap = min(initialRingSize, newMax)
+			p.mask = p.cap - 1
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return 0
-		}
-		kb, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil || kb <= 0 {
-			return 0
-		}
-		return kb << 10
+		p.mu.Unlock()
 	}
-	return 0
 }
 
 // GetBuffer gets a buffer from pool, size should in range: [1, 73728],
@@ -772,7 +736,7 @@ func acquireCreditNoReclaim(credit *int64, need, quantum int64) bool {
 	for {
 		short := need - *credit
 		cur := retainedBytes.Load()
-		avail := poolBudgetTotal - cur
+		avail := poolBudgetTotal.Load() - cur
 		if avail < short {
 			return false
 		}
@@ -1324,7 +1288,7 @@ func AllClassStats() ([]ClassStats, BudgetStats) {
 		actual += int64(cs.Occupancy) * int64(cs.Size)
 	}
 	budget := BudgetStats{
-		TotalBytes:    poolBudgetTotal,
+		TotalBytes:    poolBudgetTotal.Load(),
 		ReservedBytes: retainedBytes.Load(),
 		ActualBytes:   actual,
 	}

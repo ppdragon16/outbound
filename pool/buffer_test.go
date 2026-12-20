@@ -1308,12 +1308,13 @@ func TestCreditReclaimUnderTightBudget(t *testing.T) {
 	resetAllClasses()
 	defer resetAllClasses()
 
-	origBudget := poolBudgetTotal
+	origBudget := poolBudgetTotal.Load()
 	// 512 KiB tight budget: small classes will reserve local credits, leaving
 	// plenty of real bytes for 32 KiB buffers only if idle credits are reclaimed.
-	poolBudgetTotal = 512 << 10
+	const tightBudget = int64(512 << 10)
+	poolBudgetTotal.Store(tightBudget)
 	defer func() {
-		poolBudgetTotal = origBudget
+		poolBudgetTotal.Store(origBudget)
 		resetAllClasses()
 	}()
 
@@ -1327,7 +1328,7 @@ func TestCreditReclaimUnderTightBudget(t *testing.T) {
 
 	// Fill 32 KiB class to the maximum that physically fits in the remaining budget.
 	const bigClass = 32768
-	maxBig := int((poolBudgetTotal - smallBytes) / bigClass)
+	maxBig := int((tightBudget - smallBytes) / bigClass)
 	for range maxBig {
 		PutBuffer(make([]byte, bigClass))
 	}
@@ -1388,16 +1389,17 @@ func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
 	p := &classPools[i]
 	drainFallback(i)
 
-	origBudget := poolBudgetTotal
+	origBudget := poolBudgetTotal.Load()
 	// Fit exactly initialRingSize (32) buffers in the budget = 1 MiB.
-	poolBudgetTotal = int64(initialRingSize) * class
+	const satBudget = int64(initialRingSize) * class
+	poolBudgetTotal.Store(satBudget)
 	defer func() {
-		poolBudgetTotal = origBudget
+		poolBudgetTotal.Store(origBudget)
 		resetAllClasses()
 	}()
 
 	// Fill the L2 ring directly to exact capacity (p.n == p.cap == 32),
-	// consuming 100% of poolBudgetTotal.
+	// consuming 100% of satBudget.
 	for range initialRingSize {
 		if !putRing(i, make([]byte, class)) {
 			t.Fatal("putRing failed before budget was full")
@@ -1423,8 +1425,8 @@ func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
 	if got := totalDemoted(p); got != beforeDemoted {
 		t.Fatalf("non-expired full ring demoted %d entries, want 0", got-beforeDemoted)
 	}
-	if got := retainedBytes.Load(); got != poolBudgetTotal {
-		t.Fatalf("retainedBytes = %d, want %d", got, poolBudgetTotal)
+	if got := retainedBytes.Load(); got != satBudget {
+		t.Fatalf("retainedBytes = %d, want %d", got, satBudget)
 	}
 
 	// Concurrent full-budget PutBuffer burst under -race must stay consistent.
@@ -1439,8 +1441,8 @@ func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got := retainedBytes.Load(); got > poolBudgetTotal {
-		t.Fatalf("retainedBytes (%d) exceeded poolBudgetTotal (%d)", got, poolBudgetTotal)
+	if got := retainedBytes.Load(); got > satBudget {
+		t.Fatalf("retainedBytes (%d) exceeded poolBudgetTotal (%d)", got, satBudget)
 	}
 
 	// Now age ONLY the ring head past bucketTTL and sync headPutSec.
@@ -1615,5 +1617,33 @@ func TestBatchStealL1AndAccountingInvariant(t *testing.T) {
 	if budget.ReservedBytes != budget.ActualBytes+sumCredits {
 		t.Fatalf("accounting mismatch after cross-P producer/consumer: Reserved=%d != Actual(%d)+Credits(%d)",
 			budget.ReservedBytes, budget.ActualBytes, sumCredits)
+	}
+}
+
+// TestSetPoolBudget verifies SetPoolBudget updates both global budget and
+// per-class ring caps cleanly without races.
+func TestSetPoolBudget(t *testing.T) {
+	resetAllClasses()
+	orig := poolBudgetTotal.Load()
+	defer func() {
+		SetPoolBudget(orig)
+		resetAllClasses()
+	}()
+
+	SetPoolBudget(16 << 20)
+	_, b := AllClassStats()
+	if b.TotalBytes != 16<<20 {
+		t.Fatalf("TotalBytes = %d, want %d", b.TotalBytes, 16<<20)
+	}
+	i64k := classIndex(65536)
+	if got, want := classPools[i64k].max, 256; got != want {
+		t.Fatalf("64K class max = %d, want %d for 16 MiB budget", got, want)
+	}
+	// Non-positive values must be ignored.
+	SetPoolBudget(0)
+	SetPoolBudget(-1)
+	_, b = AllClassStats()
+	if b.TotalBytes != 16<<20 {
+		t.Fatalf("TotalBytes changed on non-positive input: %d", b.TotalBytes)
 	}
 }
