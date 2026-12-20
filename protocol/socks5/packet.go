@@ -65,7 +65,10 @@ func (pc *PktConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 func (pc *PktConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	var ap netip.AddrPort
 	n, ap, err = pc.ReadFromAddrPort(b)
-	return n, net.UDPAddrFromAddrPort(ap), err
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
 // maxUDPWireSize covers the full 16-bit length a UDP underlay can deliver.
@@ -120,6 +123,9 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		addr = netip.AddrFrom4(ip)
 		portOffset = 8
 	case 0x04: // IPv6
+		if n < 22 {
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("packet too short"))
+		}
 		var ip [16]byte
 		copy(ip[:], wire[4:20])
 		addr = netip.AddrFrom16(ip)
@@ -148,7 +154,7 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 }
 
 func (pc *PktConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
-	addr := ap.Addr()
+	addr := ap.Addr().Unmap()
 	isIPv6 := addr.Is6()
 
 	// SOCKS5 UDP Header Length
