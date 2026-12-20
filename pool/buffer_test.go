@@ -2,6 +2,7 @@ package pool
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -27,6 +28,9 @@ func resetOneClass(i int) {
 		sh.n = 0
 		sh.lastSec = 0
 		sh.credit = 0
+		sh.gets = 0
+		sh.puts = 0
+		sh.l1Hit = 0
 		sh.mu.Unlock()
 	}
 	p.mu.Lock()
@@ -38,6 +42,8 @@ func resetOneClass(i int) {
 	p.mask = p.cap - 1
 	p.shrinkStreak = 0
 	p.credit = 0
+	p.l2n.Store(0)
+	p.headPutSec.Store(math.MaxInt64)
 	for s := range p.shards {
 		p.shards[s].gets.Store(0)
 		p.shards[s].puts.Store(0)
@@ -56,6 +62,7 @@ func resetAllClasses() {
 		resetOneClass(i)
 	}
 	retainedBytes.Store(0)
+	reclaimGate.creditsDirty.Store(false)
 }
 
 // putRing pushes a buffer directly into the L2 ring for white-box ring tests,
@@ -1346,5 +1353,254 @@ func TestGetPutZeroAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("steady-state GetBuffer+PutBuffer allocs = %.2f, want 0", allocs)
+	}
+}
+
+// TestFullBudgetSaturationAndExpiredHeadFastPath verifies that:
+//  1. Saturating the global byte budget clears creditsDirty once idle credits
+//     are drained so subsequent overflowing PutBuffers skip reclaimIdleCredits
+//     instead of triggering a TryLock storm.
+//  2. Non-expired full rings reject tryReplaceExpiredHead lock-free via
+//     p.headPutSec (and non-full rings keep headPutSec == math.MaxInt64).
+//  3. Once the full ring's head expires, PutBuffer replaces the expired head
+//     slot, demotes the old buffer to L3, advances headPutSec, and preserves
+//     the exact retainedBytes accounting invariant.
+func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
+	noGC(t)
+	resetAllClasses()
+	defer resetAllClasses()
+
+	const class = 32768
+	i := classIndex(class)
+	p := &classPools[i]
+	drainFallback(i)
+
+	origBudget := poolBudgetTotal
+	// Fit exactly initialRingSize (32) buffers in the budget = 1 MiB.
+	poolBudgetTotal = int64(initialRingSize) * class
+	defer func() {
+		poolBudgetTotal = origBudget
+		resetAllClasses()
+	}()
+
+	// Fill the L2 ring directly to exact capacity (p.n == p.cap == 32),
+	// consuming 100% of poolBudgetTotal.
+	for range initialRingSize {
+		if !putRing(i, make([]byte, class)) {
+			t.Fatal("putRing failed before budget was full")
+		}
+	}
+	if p.n != initialRingSize || p.l2n.Load() != initialRingSize {
+		t.Fatalf("ring n=%d l2n=%d, want %d", p.n, p.l2n.Load(), initialRingSize)
+	}
+	if got := p.headPutSec.Load(); got == math.MaxInt64 {
+		t.Fatalf("full ring headPutSec = MaxInt64, want valid putSec")
+	}
+
+	// Overflow PutBuffer calls under saturated budget must drain creditsDirty
+	// on the first miss and stay clean on subsequent puts (no reclaim storm),
+	// while rejecting non-expired full rings lock-free.
+	beforeDemoted := totalDemoted(p)
+	for range 16 {
+		PutBuffer(make([]byte, class))
+	}
+	if reclaimGate.creditsDirty.Load() {
+		t.Fatal("creditsDirty still true after full-budget saturation puts")
+	}
+	if got := totalDemoted(p); got != beforeDemoted {
+		t.Fatalf("non-expired full ring demoted %d entries, want 0", got-beforeDemoted)
+	}
+	if got := retainedBytes.Load(); got != poolBudgetTotal {
+		t.Fatalf("retainedBytes = %d, want %d", got, poolBudgetTotal)
+	}
+
+	// Concurrent full-budget PutBuffer burst under -race must stay consistent.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 64 {
+				PutBuffer(make([]byte, class))
+			}
+		}()
+	}
+	wg.Wait()
+	if got := retainedBytes.Load(); got > poolBudgetTotal {
+		t.Fatalf("retainedBytes (%d) exceeded poolBudgetTotal (%d)", got, poolBudgetTotal)
+	}
+
+	// Now age ONLY the ring head past bucketTTL and sync headPutSec.
+	nowSec := coarseSec.Load()
+	oldSec := nowSec - bucketTTLSecs - 10
+	p.mu.Lock()
+	oldHead := p.head
+	p.putSecs[p.head] = oldSec
+	p.syncHeadPutSec()
+	p.mu.Unlock()
+	if got := p.headPutSec.Load(); got != oldSec {
+		t.Fatalf("headPutSec = %d, want %d", got, oldSec)
+	}
+
+	// Next PutBuffer under full budget must take the expired-head fast path,
+	// overwrite the head slot, advance head, update headPutSec, and demote 1.
+	fresh := make([]byte, class)
+	fresh[0] = 0xAB
+	beforeDemoted = totalDemoted(p)
+	PutBuffer(fresh)
+	if got := totalDemoted(p); got != beforeDemoted+1 {
+		t.Fatalf("demoted = %d, want %d after expired-head replacement", got, beforeDemoted+1)
+	}
+	p.mu.Lock()
+	newHead := p.head
+	newHeadSec := p.putSecs[p.head]
+	p.mu.Unlock()
+	if newHead != (oldHead+1)&p.mask {
+		t.Fatalf("head = %d, want %d", newHead, (oldHead+1)&p.mask)
+	}
+	if got := p.headPutSec.Load(); got != newHeadSec {
+		t.Fatalf("headPutSec after replacement = %d, want %d", got, newHeadSec)
+	}
+
+	// Verify exact budget invariant after saturation + replacement.
+	stats, budget := AllClassStats()
+	var sumCredits int64
+	for _, cs := range stats {
+		sumCredits += cs.CreditBytes
+	}
+	if budget.ReservedBytes != budget.ActualBytes+sumCredits {
+		t.Fatalf("accounting mismatch: Reserved=%d != Actual(%d)+Credits(%d)",
+			budget.ReservedBytes, budget.ActualBytes, sumCredits)
+	}
+
+	// Popping one buffer from L2 makes ring non-full -> headPutSec resets to MaxInt64.
+	_ = p.get(class, class)
+	if got := p.headPutSec.Load(); got != math.MaxInt64 {
+		t.Fatalf("non-full ring headPutSec = %d, want MaxInt64", got)
+	}
+}
+
+// TestBatchStealL1AndAccountingInvariant verifies:
+//  1. stealL1 steals a batch take = min(max(sh2.n/2, 1), max(magCap/2, 1))
+//     into stash, returning 1 buffer with credit released and stashing take-1
+//     paid buffers while preserving exact retainedBytes accounting.
+//  2. Cross-P producer/consumer traffic via GetBuffer/PutBuffer exercises batch
+//     L1 stealing with L2 empty (p.l2n == 0) and preserves strict accounting
+//     under -race.
+func TestBatchStealL1AndAccountingInvariant(t *testing.T) {
+	resetAllClasses()
+	defer resetAllClasses()
+
+	const class = 2048
+	i := classIndex(class)
+	p := &classPools[i]
+	drainFallback(i)
+
+	// Deterministically seed shard 1 with 12 buffers (leaving shard 0 and L2 empty).
+	const seeded = 12
+	sh1 := &p.l1[1]
+	sh1.mu.Lock()
+	for range seeded {
+		if !acquireCreditNoReclaim(&sh1.credit, int64(class), p.shQ) {
+			sh1.mu.Unlock()
+			t.Fatal("acquireCreditNoReclaim failed")
+		}
+		sh1.ptrs[sh1.n] = unsafe.SliceData(make([]byte, class))
+		sh1.n++
+	}
+	sh1.mu.Unlock()
+
+	if p.l2n.Load() != 0 {
+		t.Fatalf("expected empty L2, got l2n=%d", p.l2n.Load())
+	}
+
+	// Steal from perspective of shard 0 (skip=0 -> probes shard 1 first).
+	var stash [maxMagCap]*byte
+	ret, nStash := p.stealL1(0, &stash)
+	if ret == nil {
+		t.Fatal("stealL1 returned nil on non-empty sibling shard")
+	}
+	wantTake := min(max(seeded/2, 1), max(p.magCap/2, 1)) // min(6, 8) = 6
+	if nStash != wantTake-1 {
+		t.Fatalf("stealL1 nStash = %d, want %d (take=%d)", nStash, wantTake-1, wantTake)
+	}
+	sh1.mu.Lock()
+	rem1 := sh1.n
+	sh1.mu.Unlock()
+	if rem1 != seeded-wantTake {
+		t.Fatalf("victim shard remaining = %d, want %d", rem1, seeded-wantTake)
+	}
+
+	// Stash the take-1 still-paid buffers into shard 0 just like GetBuffer does.
+	sh0 := &p.l1[0]
+	sh0.mu.Lock()
+	copy(sh0.ptrs[:nStash], stash[:nStash])
+	sh0.n = nStash
+	sh0.mu.Unlock()
+
+	// Verify exact accounting: ret left the pool (credit released), the
+	// remaining seeded-1 buffers are split across sh0 and sh1 with exact bytes.
+	stats, budget := AllClassStats()
+	cs := stats[i]
+	if cs.L1Occupancy != seeded-1 || cs.L2Occupancy != 0 {
+		t.Fatalf("L1=%d L2=%d, want %d / 0", cs.L1Occupancy, cs.L2Occupancy, seeded-1)
+	}
+	if cs.L1Hit != 1 {
+		t.Fatalf("L1Hit = %d, want 1", cs.L1Hit)
+	}
+	var sumCredits int64
+	for _, c := range stats {
+		sumCredits += c.CreditBytes
+	}
+	if budget.ActualBytes != int64((seeded-1)*class) {
+		t.Fatalf("ActualBytes = %d, want %d", budget.ActualBytes, (seeded-1)*class)
+	}
+	if budget.ReservedBytes != budget.ActualBytes+sumCredits {
+		t.Fatalf("accounting mismatch after batch steal: Reserved=%d != Actual(%d)+Credits(%d)",
+			budget.ReservedBytes, budget.ActualBytes, sumCredits)
+	}
+
+	// Cross-P producer/consumer stress test: producers PutBuffer, consumers
+	// GetBuffer across goroutines, verifying zero races and exact accounting.
+	resetAllClasses()
+	ch := make(chan []byte, 64)
+	const producers = 4
+	const consumers = 4
+	const perProducer = 400
+
+	var pwg, cwg sync.WaitGroup
+	for range producers {
+		pwg.Add(1)
+		go func() {
+			defer pwg.Done()
+			for range perProducer {
+				b := make([]byte, class)
+				b[0] = 0x5A
+				PutBuffer(b)
+				ch <- GetBuffer(class)
+			}
+		}()
+	}
+	for range consumers {
+		cwg.Add(1)
+		go func() {
+			defer cwg.Done()
+			for b := range ch {
+				PutBuffer(b)
+			}
+		}()
+	}
+	pwg.Wait()
+	close(ch)
+	cwg.Wait()
+
+	stats, budget = AllClassStats()
+	sumCredits = 0
+	for _, c := range stats {
+		sumCredits += c.CreditBytes
+	}
+	if budget.ReservedBytes != budget.ActualBytes+sumCredits {
+		t.Fatalf("accounting mismatch after cross-P producer/consumer: Reserved=%d != Actual(%d)+Credits(%d)",
+			budget.ReservedBytes, budget.ActualBytes, sumCredits)
 	}
 }

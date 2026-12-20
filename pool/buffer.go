@@ -172,9 +172,13 @@ func exactClassIndex(c int) int {
 type l1Shard struct {
 	mu      sync.Mutex
 	n       int
-	lastSec int64 // coarse second of last PutBuffer/stash into this shard
-	credit  int64 // local byte credit reserved from retainedBytes
+	credit  int64  // local byte credit reserved from retainedBytes
+	gets    uint64 // GetBuffer calls handled by this shard (guarded by mu)
+	puts    uint64 // PutBuffer calls handled by this shard (guarded by mu)
+	l1Hit   uint64 // L1 hits (local or stolen from this shard; guarded by mu)
+	lastSec int64  // coarse second of last PutBuffer/stash into this shard
 	ptrs    [maxMagCap]*byte
+	_       [8]byte // round to 192B (3*64B) before CacheLinePad so every shard stays cache-line aligned
 	_       cpu.CacheLinePad
 }
 
@@ -218,17 +222,19 @@ func (p *classPool) lockL1Shard() (uint8, *l1Shard) {
 	return idx, sh
 }
 
-// statShard holds per-class counters padded to a full cache line so concurrent
-// Ps updating different shards never false-share.
+// statShard holds per-class cold-path counters padded to a full cache line so
+// concurrent Ps updating different shards never false-share. Hot-path gets,
+// puts, and l1Hit live as plain uint64s inside l1Shard (updated under sh.mu);
+// gets/puts here are still used by tiny classes (<= smallClassSize).
 type statShard struct {
 	gets      atomic.Uint64
 	puts      atomic.Uint64
-	l1Hit     atomic.Uint64
 	l2Hit     atomic.Uint64
 	poolHit   atomic.Uint64
 	alloc     atomic.Uint64
 	demoted   atomic.Uint64
-	abandoned atomic.Uint64 // 8*8 = 64 bytes (1 cache line)
+	abandoned atomic.Uint64
+	_         uint64 // 8*8 = 64 bytes (1 cache line)
 }
 
 // classPool combines fixed GC-surviving sharded L1 caches in front of a
@@ -254,6 +260,13 @@ type classPool struct {
 
 	// Sharded cumulative counters surfaced via PoolStats / AllClassStats.
 	shards [numStatShards]statShard
+
+	// L2 lock-free fast-reject hints (written under mu, read lock-free).
+	// l2n mirrors p.n so GetBuffer skips locking p.mu when L2 is empty.
+	// headPutSec mirrors p.putSecs[p.head] when p.n == p.cap (and math.MaxInt64
+	// otherwise) so tryReplaceExpiredHead rejects non-expired rings lock-free.
+	l2n        atomic.Int32
+	headPutSec atomic.Int64
 
 	// L2 GC-surviving ring (batch-accessed under mu)
 	mu           sync.Mutex
@@ -289,6 +302,16 @@ var (
 	// cached per-shard/per-ring local credits.
 	poolBudgetTotal int64
 	retainedBytes   atomic.Int64
+
+	// reclaimGate isolates creditsDirty and reclaiming on their own cache line
+	// so hot-path creditsDirty.Load() never false-shares with retainedBytes or
+	// other package globals.
+	reclaimGate struct {
+		_            cpu.CacheLinePad
+		creditsDirty atomic.Bool
+		reclaiming   atomic.Bool
+		_            cpu.CacheLinePad
+	}
 
 	// EnableTrackingStack records the caller stack of every GetBuffer and
 	// offsets it on PutBuffer, so PoolStackTrace can report leaked buffers.
@@ -347,6 +370,7 @@ func init() {
 		classPools[i].max = bucketMax(size)
 		classPools[i].cap = min(initialRingSize, classPools[i].max)
 		classPools[i].mask = classPools[i].cap - 1
+		classPools[i].headPutSec.Store(math.MaxInt64)
 	}
 	// Background goroutine updates the coarse monotonic second clock at 1 Hz
 	// and periodically (every bucketTTL/2 = 90s) demotes expired L2 ring
@@ -473,23 +497,49 @@ func GetBuffer(size int) []byte {
 		}
 		// Fast path: fixed GC-surviving per-P L1 shard.
 		idx, sh := p.lockL1Shard()
-		stat := &p.shards[idx]
+		sh.gets++
 		if sh.n > 0 {
 			sh.n--
 			ptr := sh.ptrs[sh.n]
 			sh.ptrs[sh.n] = nil
 			releaseCredit(&sh.credit, int64(class), p.shQ)
+			sh.l1Hit++
 			sh.mu.Unlock()
-			stat.gets.Add(1)
-			stat.l1Hit.Add(1)
 			return unsafe.Slice(ptr, class)[:size]
 		}
 		sh.mu.Unlock()
-		stat.gets.Add(1)
+
+		stat := &p.shards[idx]
+		var stash [maxMagCap]*byte
 
 		// Slow path 1: batch-refill L1 shard from L2 GC-surviving ring.
-		var stash [maxMagCap]*byte
-		if ret, nStash := p.getBatch(&stash); ret != nil {
+		// Lock-free pre-check skips p.mu completely when L2 is empty.
+		if p.l2n.Load() > 0 {
+			if ret, nStash := p.getBatch(&stash); ret != nil {
+				if nStash > 0 {
+					sh.mu.Lock()
+					space := p.magCap - sh.n
+					push := min(nStash, space)
+					if push > 0 {
+						copy(sh.ptrs[sh.n:sh.n+push], stash[:push])
+						sh.n += push
+						sh.lastSec = coarseSec.Load()
+					}
+					sh.mu.Unlock()
+					if push < nStash {
+						p.putBatchPaid(i, stash[push:nStash])
+					}
+				}
+				stat.l2Hit.Add(1)
+				return unsafe.Slice(ret, class)[:size]
+			}
+		}
+
+		// Slow path 2: batch work-steal from another non-empty L1 shard
+		// (reuses buffers stranded by P migration without cold allocation).
+		// stealL1 increments sh2.l1Hit under sh2.mu, avoiding an extra lock
+		// when nStash == 0.
+		if ret, nStash := p.stealL1(idx, &stash); ret != nil {
 			if nStash > 0 {
 				sh.mu.Lock()
 				space := p.magCap - sh.n
@@ -504,15 +554,7 @@ func GetBuffer(size int) []byte {
 					p.putBatchPaid(i, stash[push:nStash])
 				}
 			}
-			stat.l2Hit.Add(1)
 			return unsafe.Slice(ret, class)[:size]
-		}
-
-		// Slow path 2: work-steal one buffer from another non-empty L1 shard
-		// (reuses buffers stranded by P migration without cold allocation).
-		if ptr := p.stealL1(idx); ptr != nil {
-			stat.l1Hit.Add(1)
-			return unsafe.Slice(ptr, class)[:size]
 		}
 
 		// Fallback: L3 GC-cleared overflow sync.Pool.
@@ -545,10 +587,23 @@ func PutBuffer(buf []byte) {
 		pools[i].Put(ptr)
 		return
 	}
-	idx, sh := p.lockL1Shard()
-	p.shards[idx].puts.Add(1)
-	if !acquireCredit(&sh.credit, int64(p.size), p.shQ) {
+	_, sh := p.lockL1Shard()
+	sh.puts++
+	need := int64(p.size)
+	if sh.credit >= need {
+		sh.credit -= need
+	} else if !acquireCreditNoReclaim(&sh.credit, need, p.shQ) {
 		sh.mu.Unlock()
+		// Budget appears tight: reclaim idle credits WITHOUT holding sh.mu
+		// so concurrent Ps are not stalled during the scan.
+		if reclaimIdleCredits() > 0 {
+			_, sh = p.lockL1Shard()
+			if acquireCreditNoReclaim(&sh.credit, need, p.shQ) {
+				p.pushL1Locked(i, sh, ptr)
+				return
+			}
+			sh.mu.Unlock()
+		}
 		if !p.tryReplaceExpiredHead(i, ptr) {
 			pools[i].Put(ptr)
 		}
@@ -580,6 +635,32 @@ func PutBuffer(buf []byte) {
 	p.putBatchPaid(i, batch[:half])
 }
 
+// pushL1Locked inserts an already-paid ptr into sh (with sh.mu held), unlocking
+// sh.mu before returning and spilling the oldest half to L2 if sh was full.
+func (p *classPool) pushL1Locked(i int, sh *l1Shard, ptr *byte) {
+	nowSec := coarseSec.Load()
+	if sh.n < p.magCap {
+		sh.ptrs[sh.n] = ptr
+		sh.n++
+		sh.lastSec = nowSec
+		sh.mu.Unlock()
+		return
+	}
+	half := max(p.magCap/2, 1)
+	var batch [maxMagCap]*byte
+	copy(batch[:half], sh.ptrs[:half])
+	rem := sh.n - half
+	copy(sh.ptrs[:rem], sh.ptrs[half:sh.n])
+	sh.ptrs[rem] = ptr
+	for j := rem + 1; j < sh.n; j++ {
+		sh.ptrs[j] = nil
+	}
+	sh.n = rem + 1
+	sh.lastSec = nowSec
+	sh.mu.Unlock()
+	p.putBatchPaid(i, batch[:half])
+}
+
 // AbandonBuffer settles the accounting for a buffer obtained from GetBuffer
 // that will never come back: the caller is deliberately leaving it to the GC
 // (for example a Close that cannot wait for an in-flight reader). Nothing is
@@ -592,10 +673,23 @@ func AbandonBuffer(buf []byte) {
 }
 
 // reclaimIdleCredits scans all class L2 rings and L1 shards using TryLock only
-// (never blocking, hence deadlock-free regardless of any lock held by the
-// caller) and returns unallocated local byte credits back to retainedBytes.
+// (never blocking, hence deadlock-free) and returns unallocated local byte
+// credits back to retainedBytes. Gated by creditsDirty + a single-scanner CAS
+// so a saturated budget never triggers a multi-goroutine TryLock storm.
 func reclaimIdleCredits() int64 {
+	if !reclaimGate.creditsDirty.Load() {
+		return 0
+	}
+	if !reclaimGate.reclaiming.CompareAndSwap(false, true) {
+		return 0
+	}
+	defer reclaimGate.reclaiming.Store(false)
+	// Clear dirty BEFORE scanning so any concurrent releaseCredit / grant
+	// running after this point re-marks creditsDirty = true.
+	reclaimGate.creditsDirty.Store(false)
+
 	var reclaimed int64
+	allScanned := true
 	for j := range classPools {
 		cp := &classPools[j]
 		if cp.size <= smallClassSize {
@@ -607,6 +701,8 @@ func reclaimIdleCredits() int64 {
 				cp.credit = 0
 			}
 			cp.mu.Unlock()
+		} else {
+			allScanned = false
 		}
 		for s := range activeL1Shards {
 			sh := &cp.l1[s]
@@ -616,36 +712,38 @@ func reclaimIdleCredits() int64 {
 					sh.credit = 0
 				}
 				sh.mu.Unlock()
+			} else {
+				allScanned = false
 			}
 		}
 	}
 	if reclaimed > 0 {
 		retainedBytes.Add(-reclaimed)
+		// If we reclaimed something and skipped a contended lock, allow a
+		// follow-up scan in case that lock also held idle credit. When
+		// reclaimed == 0 (saturated budget), leave creditsDirty false until a
+		// future releaseCredit or surplus grant creates new idle credit.
+		if !allScanned {
+			reclaimGate.creditsDirty.Store(true)
+		}
 	}
 	return reclaimed
 }
 
-// acquireCredit reserves need bytes from *credit, refilling from the global
-// retainedBytes budget in quantum steps when exhausted. When the global budget
-// appears tight, it reclaims idle credits from other classes/shards once before
-// reporting exhaustion. Caller holds the lock protecting *credit.
-func acquireCredit(credit *int64, need, quantum int64) bool {
+// acquireCreditNoReclaim reserves need bytes from *credit, refilling from the
+// global retainedBytes budget in quantum steps when exhausted. Caller holds
+// the lock protecting *credit; if false is returned, the caller may drop its
+// lock and invoke reclaimIdleCredits() before retrying.
+func acquireCreditNoReclaim(credit *int64, need, quantum int64) bool {
 	if *credit >= need {
 		*credit -= need
 		return true
 	}
-	reclaimed := false
 	for {
 		short := need - *credit
 		cur := retainedBytes.Load()
 		avail := poolBudgetTotal - cur
 		if avail < short {
-			if !reclaimed {
-				reclaimed = true
-				if reclaimIdleCredits() > 0 {
-					continue
-				}
-			}
 			return false
 		}
 		grant := quantum
@@ -657,6 +755,9 @@ func acquireCredit(credit *int64, need, quantum int64) bool {
 		}
 		if retainedBytes.CompareAndSwap(cur, cur+grant) {
 			*credit += grant - need
+			if *credit > 0 && !reclaimGate.creditsDirty.Load() {
+				reclaimGate.creditsDirty.Store(true)
+			}
 			return true
 		}
 	}
@@ -671,11 +772,19 @@ func releaseCredit(credit *int64, bytes, quantum int64) {
 		*credit = quantum
 		retainedBytes.Add(-flush)
 	}
+	if !reclaimGate.creditsDirty.Load() {
+		reclaimGate.creditsDirty.Store(true)
+	}
 }
 
-// stealL1 pops one buffer from another non-empty L1 shard using TryLock.
-// Called only on the slow path when both the local L1 shard and L2 ring are empty.
-func (p *classPool) stealL1(skip uint8) *byte {
+// stealL1 steals a batch of up to min(max(sh.n/2, 1), max(p.magCap/2, 1))
+// buffers from another non-empty L1 shard using TryLock. Returns the newest
+// buffer directly (releasing 1 buffer's byte credit since it leaves the pool)
+// and places the remaining take-1 still-paid buffers into stash. Increments
+// sh.l1Hit under sh.mu so callers need not re-lock their own shard when
+// nStash == 0.
+func (p *classPool) stealL1(skip uint8, stash *[maxMagCap]*byte) (*byte, int) {
+	want := max(p.magCap/2, 1)
 	for off := 1; off < activeL1Shards; off++ {
 		s := (int(skip) + off) % activeL1Shards
 		sh := &p.l1[s]
@@ -683,34 +792,59 @@ func (p *classPool) stealL1(skip uint8) *byte {
 			continue
 		}
 		if sh.n > 0 {
-			sh.n--
-			ptr := sh.ptrs[sh.n]
-			sh.ptrs[sh.n] = nil
+			take := min(max(sh.n/2, 1), want)
+			start := sh.n - take
+			for j := 0; j < take-1; j++ {
+				stash[j] = sh.ptrs[start+j]
+				sh.ptrs[start+j] = nil
+			}
+			ret := sh.ptrs[sh.n-1]
+			sh.ptrs[sh.n-1] = nil
+			sh.n -= take
+			// Only ret leaves the pool; the remaining take-1 buffers stay
+			// accounted as paid while transferring into the caller's L1 shard.
 			releaseCredit(&sh.credit, int64(p.size), p.shQ)
+			sh.l1Hit++
 			sh.mu.Unlock()
-			return ptr
+			return ret, take - 1
 		}
 		sh.mu.Unlock()
 	}
-	return nil
+	return nil, 0
+}
+
+// syncHeadPutSec updates the lock-free headPutSec hint. Caller holds p.mu.
+func (p *classPool) syncHeadPutSec() {
+	if p.n == p.cap && p.n > 0 {
+		p.headPutSec.Store(p.putSecs[p.head])
+	} else if p.headPutSec.Load() != math.MaxInt64 {
+		p.headPutSec.Store(math.MaxInt64)
+	}
 }
 
 // tryReplaceExpiredHead checks if the L2 ring is full with an expired head;
 // if so, it overwrites the head with ptr (zero net retainedBytes change) and
-// demotes the expired buffer to pools[i].
+// demotes the expired buffer to pools[i]. Non-full or non-expired rings are
+// rejected lock-free via p.headPutSec before touching p.mu.
 func (p *classPool) tryReplaceExpiredHead(i int, ptr *byte) bool {
 	nowSec := coarseSec.Load()
+	headSec := p.headPutSec.Load()
+	if headSec == math.MaxInt64 || nowSec-headSec <= bucketTTLSecs {
+		return false
+	}
 	p.mu.Lock()
 	if p.n == p.cap && p.n > 0 && nowSec-p.putSecs[p.head] > bucketTTLSecs {
 		evicted := p.ptrs[p.head]
 		p.ptrs[p.head] = ptr
 		p.putSecs[p.head] = nowSec
 		p.head = (p.head + 1) & p.mask
+		p.syncHeadPutSec()
 		p.mu.Unlock()
 		p.shards[0].demoted.Add(1)
 		pools[i].Put(evicted)
 		return true
 	}
+	p.syncHeadPutSec()
 	p.mu.Unlock()
 	return false
 }
@@ -739,6 +873,8 @@ func (p *classPool) getBatch(stash *[maxMagCap]*byte) (*byte, int) {
 	p.ptrs[topIdx] = nil
 	p.putSecs[topIdx] = 0
 	p.n -= take
+	p.l2n.Store(int32(p.n))
+	p.syncHeadPutSec()
 	// Only ret leaves the pool; the other take-1 buffers remain accounted as
 	// paid while moving into L1.
 	releaseCredit(&p.credit, int64(p.size), p.l2Q)
@@ -797,6 +933,8 @@ func (p *classPool) putBatchPaid(i int, batch []*byte) {
 	if released > 0 {
 		releaseCredit(&p.credit, released, p.l2Q)
 	}
+	p.l2n.Store(int32(p.n))
+	p.syncHeadPutSec()
 	p.mu.Unlock()
 
 	if demoted > 0 {
@@ -814,6 +952,24 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	size := int64(classSizes[i])
 	nowSec := timeToCoarseSec(now)
 
+	// Sum L1 and shard counters BEFORE locking p.mu so sh.mu and p.mu are
+	// never nested.
+	var gets, puts, abandoned uint64
+	if p.size > smallClassSize {
+		for s := range activeL1Shards {
+			sh := &p.l1[s]
+			sh.mu.Lock()
+			gets += sh.gets
+			puts += sh.puts
+			sh.mu.Unlock()
+		}
+	}
+	for s := range p.shards {
+		gets += p.shards[s].gets.Load()
+		puts += p.shards[s].puts.Load()
+		abandoned += p.shards[s].abandoned.Load()
+	}
+
 	var holdStart time.Time
 	if sweepLockHold != nil {
 		holdStart = time.Now()
@@ -822,12 +978,6 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	warmCount := p.cap >> warmCapShift
 	k := p.expiredPrefix(nowSec, warmCount)
 	live := int64(p.n - k)
-	var gets, puts, abandoned uint64
-	for s := range p.shards {
-		gets += p.shards[s].gets.Load()
-		puts += p.shards[s].puts.Load()
-		abandoned += p.shards[s].abandoned.Load()
-	}
 	if outs := int64(gets) - int64(puts) - int64(abandoned); outs > 0 {
 		live += outs
 	}
@@ -892,6 +1042,8 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 			p.scratch = nil
 		}
 	}
+	p.l2n.Store(int32(p.n))
+	p.syncHeadPutSec()
 	p.mu.Unlock()
 	if sweepLockHold != nil {
 		sweepLockHold(time.Since(holdStart))
@@ -967,6 +1119,8 @@ func (p *classPool) get(class, req int) []byte {
 	p.ptrs[idx] = nil
 	p.putSecs[idx] = 0
 	p.n--
+	p.l2n.Store(int32(p.n))
+	p.syncHeadPutSec()
 	releaseCredit(&p.credit, int64(class), p.l2Q)
 	p.mu.Unlock()
 	return unsafe.Slice(ptr, class)[:req]
@@ -976,46 +1130,69 @@ func (p *classPool) get(class, req int) []byte {
 func (p *classPool) put(i int, ptr *byte) bool {
 	nowSec := coarseSec.Load()
 	size := int64(classSizes[i])
-	var evicted *byte
+	reclaimed := false
 
-	p.mu.Lock()
-	if p.ptrs == nil {
-		p.ptrs = make([]*byte, p.cap)
-		p.putSecs = make([]int64, p.cap)
-	}
-	if p.n == p.cap {
-		if nowSec-p.putSecs[p.head] > bucketTTLSecs {
-			evicted = p.ptrs[p.head]
-			p.ptrs[p.head] = ptr
-			p.putSecs[p.head] = nowSec
-			p.head = (p.head + 1) & p.mask
+	for {
+		p.mu.Lock()
+		if p.ptrs == nil {
+			p.ptrs = make([]*byte, p.cap)
+			p.putSecs = make([]int64, p.cap)
+		}
+		if p.n == p.cap {
+			if nowSec-p.putSecs[p.head] > bucketTTLSecs {
+				evicted := p.ptrs[p.head]
+				p.ptrs[p.head] = ptr
+				p.putSecs[p.head] = nowSec
+				p.head = (p.head + 1) & p.mask
+				p.syncHeadPutSec()
+				p.mu.Unlock()
+				p.shards[0].demoted.Add(1)
+				pools[i].Put(evicted)
+				return true
+			}
+			if p.cap >= p.max {
+				p.mu.Unlock()
+				return false
+			}
+			if !acquireCreditNoReclaim(&p.credit, size, p.l2Q) {
+				p.mu.Unlock()
+				if !reclaimed {
+					reclaimed = true
+					if reclaimIdleCredits() > 0 {
+						continue
+					}
+				}
+				return false
+			}
+			p.grow()
+			idx := (p.head + p.n) & p.mask
+			p.ptrs[idx] = ptr
+			p.putSecs[idx] = nowSec
+			p.n++
+			p.l2n.Store(int32(p.n))
+			p.syncHeadPutSec()
 			p.mu.Unlock()
-			p.shards[0].demoted.Add(1)
-			pools[i].Put(evicted)
 			return true
 		}
-		if p.cap >= p.max || !acquireCredit(&p.credit, size, p.l2Q) {
+		if !acquireCreditNoReclaim(&p.credit, size, p.l2Q) {
 			p.mu.Unlock()
+			if !reclaimed {
+				reclaimed = true
+				if reclaimIdleCredits() > 0 {
+					continue
+				}
+			}
 			return false
 		}
-		p.grow()
 		idx := (p.head + p.n) & p.mask
 		p.ptrs[idx] = ptr
 		p.putSecs[idx] = nowSec
 		p.n++
+		p.l2n.Store(int32(p.n))
+		p.syncHeadPutSec()
 		p.mu.Unlock()
 		return true
 	}
-	if !acquireCredit(&p.credit, size, p.l2Q) {
-		p.mu.Unlock()
-		return false
-	}
-	idx := (p.head + p.n) & p.mask
-	p.ptrs[idx] = ptr
-	p.putSecs[idx] = nowSec
-	p.n++
-	p.mu.Unlock()
-	return true
 }
 
 // grow doubles the ring capacity (up to max), re-lining the live entries so
@@ -1158,6 +1335,7 @@ func (p *classPool) classStats() ClassStats {
 
 	var l1n int
 	var l1Cap int
+	var gets, puts, l1Hit uint64
 	if p.size > smallClassSize {
 		l1Cap = activeL1Shards * p.magCap
 		for s := range activeL1Shards {
@@ -1165,12 +1343,18 @@ func (p *classPool) classStats() ClassStats {
 			sh.mu.Lock()
 			l1n += sh.n
 			credits += sh.credit
+			gets += sh.gets
+			puts += sh.puts
+			l1Hit += sh.l1Hit
 			sh.mu.Unlock()
 		}
 	}
 
 	cs := ClassStats{
 		Size:        p.size,
+		Gets:        gets,
+		Puts:        puts,
+		L1Hit:       l1Hit,
 		L1Occupancy: l1n,
 		L2Occupancy: l2n,
 		Occupancy:   l1n + l2n,
@@ -1181,7 +1365,6 @@ func (p *classPool) classStats() ClassStats {
 	for s := range p.shards {
 		cs.Gets += p.shards[s].gets.Load()
 		cs.Puts += p.shards[s].puts.Load()
-		cs.L1Hit += p.shards[s].l1Hit.Load()
 		cs.L2Hit += p.shards[s].l2Hit.Load()
 		cs.PoolHit += p.shards[s].poolHit.Load()
 		cs.Alloc += p.shards[s].alloc.Load()
