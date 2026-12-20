@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/ciphers"
@@ -55,13 +56,14 @@ type TCPConn struct {
 	requestSalt []byte
 	saltMu      sync.RWMutex
 
-	nonceRead        [12]byte
-	nonceWrite       [12]byte
-	payloadLengthBuf []byte
+	nonceRead  [12]byte
+	nonceWrite [12]byte
 
 	readMutex  sync.Mutex
 	writeMutex sync.Mutex
 	closeOnce  sync.Once
+	closeErr   error
+	readClosed atomic.Bool
 
 	bufReader *ReusableReader
 
@@ -75,15 +77,14 @@ type Key struct {
 
 func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, sg shadowsocks.SaltGenerator, addr *socks5.AddressInfo, bloom *disk_bloom.FilterGroup) net.Conn {
 	tcpConn := &TCPConn{
-		Conn:             conn,
-		addr:             addr,
-		cipherConf:       conf,
-		pskList:          pskList,
-		uPSK:             uPSK,
-		sg:               sg,
-		payloadLengthBuf: pool.GetBuffer(2 + conf.TagLen),
-		bufReader:        &ReusableReader{},
-		bloom:            bloom,
+		Conn:       conn,
+		addr:       addr,
+		cipherConf: conf,
+		pskList:    pskList,
+		uPSK:       uPSK,
+		sg:         sg,
+		bufReader:  &ReusableReader{},
+		bloom:      bloom,
 	}
 	if _, ok := conn.(netproxy.CloseWriter); ok {
 		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: conn.(netproxy.CloseWriter)}
@@ -92,30 +93,19 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 }
 
 func (c *TCPConn) Close() error {
-	var err error
 	c.closeOnce.Do(func() {
-		// Close the underlying conn first: a Read parked in ReadFull wakes on
-		// it and releases readMutex, so the recycle below cannot race a live
-		// reader (and the same buffer cannot be put twice).
-		err = c.Conn.Close()
-		for range 10 {
-			if c.readMutex.TryLock() {
-				pool.PutBuffer(c.payloadLengthBuf)
-				c.bufReader.reset()
-				c.readMutex.Unlock()
-				return
-			}
-			time.Sleep(time.Millisecond)
+		// Mark closed and wake any blocked Read before attempting to recycle
+		// bufReader under readMutex. If a Read still holds readMutex, its defer
+		// observes readClosed and cleans up safely under the lock.
+		c.readClosed.Store(true)
+		_ = c.Conn.SetReadDeadline(time.Now())
+		c.closeErr = c.Conn.Close()
+		if c.readMutex.TryLock() {
+			c.bufReader.reset()
+			c.readMutex.Unlock()
 		}
-		// A reader is still inside the critical section; do not recycle arrays
-		// it may touch. Settle the accounting instead.
-		pool.AbandonBuffer(c.payloadLengthBuf)
-		c.bufReader.abandon()
 	})
-	if err == nil {
-		err = c.Conn.Close()
-	}
-	return err
+	return c.closeErr
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -129,7 +119,20 @@ func (c *TCPConn) CloseWrite() error {
 
 func (c *TCPConn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.bufReader.reset()
+		}
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			c.bufReader.reset()
+			c.readMutex.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
 
 	if n = c.bufReader.read(b); n > 0 {
 		return n, nil
@@ -203,10 +206,12 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 		c.onceRead = true
 	} else {
-		if _, err := io.ReadFull(c.Conn, c.payloadLengthBuf); err != nil {
+		var lenStack [32]byte
+		lenBuf := lenStack[:2+c.cipherConf.TagLen]
+		if _, err := io.ReadFull(c.Conn, lenBuf); err != nil {
 			return 0, err
 		}
-		payloadLenBuf, err := c.cipherRead.Open(c.payloadLengthBuf[:0], nonceRead, c.payloadLengthBuf, nil)
+		payloadLenBuf, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf, nil)
 		if err != nil {
 			return 0, protocol.ErrFailAuth
 		}
@@ -215,7 +220,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	}
 
 	if c.cipherRead == nil {
-		return 0, oops.Wrapf(err, "cipher is not initialized")
+		return 0, oops.Errorf("cipher is not initialized")
 	}
 
 	if len(b) >= payloadLength+c.cipherConf.TagLen {
@@ -225,9 +230,11 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		if _, err = io.ReadFull(c.Conn, target); err != nil {
 			return 0, err
 		}
-		_, err = c.cipherRead.Open(b[:0], nonceRead, target, nil)
+		if _, err = c.cipherRead.Open(b[:0], nonceRead, target, nil); err != nil {
+			return 0, protocol.ErrFailAuth
+		}
 		common.BytesIncLittleEndian(nonceRead)
-		return payloadLength, err
+		return payloadLength, nil
 	}
 
 	// Slow path
@@ -418,15 +425,9 @@ func (r *ReusableReader) read(p []byte) int {
 }
 
 func (r *ReusableReader) reset() {
-	pool.PutBuffer(r.data)
-	r.data = nil
-	r.offset = 0
-}
-
-// abandon settles the accounting without recycling the array, for callers that
-// cannot prove nobody else still references it.
-func (r *ReusableReader) abandon() {
-	pool.AbandonBuffer(r.data)
-	r.data = nil
+	if r.data != nil {
+		pool.PutBuffer(r.data)
+		r.data = nil
+	}
 	r.offset = 0
 }

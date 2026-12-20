@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common"
@@ -38,6 +40,9 @@ type TCPConn struct {
 
 	readMutex  sync.Mutex
 	writeMutex sync.Mutex
+	closeOnce  sync.Once
+	closeErr   error
+	readClosed atomic.Bool
 
 	bufReader *ReusableReader
 	bloom     *disk_bloom.FilterGroup
@@ -60,8 +65,19 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg Sa
 }
 
 func (c *TCPConn) Close() error {
-	c.bufReader.reset()
-	return c.Conn.Close()
+	c.closeOnce.Do(func() {
+		// Mark closed and wake any blocked Read before attempting to recycle
+		// bufReader under readMutex. If a Read still holds readMutex, its defer
+		// observes readClosed and cleans up safely under the lock.
+		c.readClosed.Store(true)
+		_ = c.Conn.SetReadDeadline(time.Now())
+		c.closeErr = c.Conn.Close()
+		if c.readMutex.TryLock() {
+			c.bufReader.reset()
+			c.readMutex.Unlock()
+		}
+	})
+	return c.closeErr
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -75,7 +91,20 @@ func (c *TCPConn) CloseWrite() error {
 
 func (c *TCPConn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.bufReader.reset()
+		}
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			c.bufReader.reset()
+			c.readMutex.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
 
 	// 1. Prioritize reading from buffered leftover data (zero-copy)
 	if n = c.bufReader.read(b); n > 0 {
@@ -124,9 +153,11 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			return 0, err
 		}
 		// In-place decryption directly into user buffer
-		_, err = c.cipherRead.Open(b[:0], nonceRead, b[:totalChunkLen], nil)
+		if _, err = c.cipherRead.Open(b[:0], nonceRead, b[:totalChunkLen], nil); err != nil {
+			return 0, protocol.ErrFailAuth
+		}
 		common.BytesIncLittleEndian(nonceRead)
-		return payloadLength, err
+		return payloadLength, nil
 	}
 
 	// Slow path: User buffer is too small, use pool for temporary storage

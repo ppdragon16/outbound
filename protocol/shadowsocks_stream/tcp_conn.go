@@ -95,14 +95,17 @@ func (c *TcpConn) Write(b []byte) (n int, err error) {
 			return 0, err
 		}
 	}
+	var iv []byte
 	if firstWrite {
-		iv := c.cipher.IV()
-		buf := pool.GetBuffer(len(b) + len(iv))
-		defer pool.PutBuffer(buf)
+		iv = c.cipher.IV()
 		ivLen = len(iv)
+	}
+	// Always encrypt into a separate pooled buffer so the caller's slice b is
+	// never mutated in-place (io.Writer contract).
+	buf := pool.GetBuffer(ivLen + len(b))
+	defer pool.PutBuffer(buf)
+	if firstWrite {
 		copy(buf, iv)
-		copy(buf[ivLen:], b)
-		b = buf
 
 		// For SSR obfs.
 		if innerConn, ok := c.Conn.(interface {
@@ -116,11 +119,11 @@ func (c *TcpConn) Write(b []byte) (n int, err error) {
 			innerConn.SetAddrLen(lenToWrite)
 		}
 	}
-	c.cipher.Encrypt(b[ivLen:], b[ivLen:])
+	c.cipher.Encrypt(buf[ivLen:], b)
 	// On the first write the IV rides at the front of this frame, so the
 	// stream stays uncommitted until every byte is out: a short write must
 	// not let the next Write prepend a second IV.
-	if _, err = iout.WriteFull(c.Conn, b); err != nil {
+	if _, err = iout.WriteFull(c.Conn, buf); err != nil {
 		c.writeBroken = true
 		return 0, err
 	}

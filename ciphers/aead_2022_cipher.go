@@ -51,70 +51,79 @@ func ValidateBase64PSK(pskBase64 string, expectedKeyLen int) ([]byte, error) {
 	return psk, nil
 }
 
-// SlidingWindowFilter implements a sliding window filter for packet ID replay protection
+// SlidingWindowFilter implements a bit-level sliding window filter for packet ID replay protection.
 type SlidingWindowFilter struct {
-	window     []uint64
-	windowSize int
-	latest     uint64
-	mutex      sync.RWMutex
+	window      []uint64
+	windowSize  int
+	latest      uint64
+	initialized bool
+	mutex       sync.Mutex
 }
 
-// NewSlidingWindowFilter creates a new sliding window filter
+// NewSlidingWindowFilter creates a new sliding window filter tracking windowSize packet IDs.
 func NewSlidingWindowFilter(windowSize int) *SlidingWindowFilter {
+	if windowSize <= 0 {
+		windowSize = 64
+	}
+	numWords := (windowSize + 63) / 64
 	return &SlidingWindowFilter{
-		window:     make([]uint64, windowSize),
+		window:     make([]uint64, numWords),
 		windowSize: windowSize,
 	}
 }
 
-// CheckAndUpdate checks if the packet ID is valid and updates the window
+// CheckAndUpdate checks if the packet ID is valid (not replayed and within window) and marks it seen.
 func (f *SlidingWindowFilter) CheckAndUpdate(packetID uint64) bool {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 
-	// Packet ID too old
-	if packetID+uint64(f.windowSize) <= f.latest {
-		return false
+	if !f.initialized {
+		f.initialized = true
+		f.latest = packetID
+		f.window[0] = 1
+		return true
 	}
 
-	// Packet ID in the future, update latest
+	// Packet ID advances the window head.
 	if packetID > f.latest {
-		// Shift window
 		shift := packetID - f.latest
 		if shift >= uint64(f.windowSize) {
-			// Clear entire window
-			for i := range f.window {
-				f.window[i] = 0
-			}
+			clear(f.window)
 		} else {
-			// Shift window by 'shift' positions
-			for i := 0; i < len(f.window)-int(shift); i++ {
-				f.window[i] = f.window[i+int(shift)]
-			}
-			for i := len(f.window) - int(shift); i < len(f.window); i++ {
-				f.window[i] = 0
+			wordShift := int(shift / 64)
+			bitShift := uint(shift % 64)
+			// Distance 0 (latest) lives at word 0 bit 0; advancing latest by shift
+			// increases every existing packet's distance by shift (shift toward higher bit indices).
+			for i := len(f.window) - 1; i >= 0; i-- {
+				var v uint64
+				if src := i - wordShift; src >= 0 {
+					v = f.window[src] << bitShift
+					if bitShift > 0 && src-1 >= 0 {
+						v |= f.window[src-1] >> (64 - bitShift)
+					}
+				}
+				f.window[i] = v
 			}
 		}
+		f.window[0] |= 1
 		f.latest = packetID
 		return true
 	}
 
-	// Packet ID in the window
-	index := int(f.latest - packetID)
-	if index >= f.windowSize {
+	// Packet ID is at or behind latest; check window bounds without uint64 overflow.
+	diff := f.latest - packetID
+	if diff >= uint64(f.windowSize) {
 		return false
 	}
 
-	wordIndex := index / 64
-	bitIndex := index % 64
+	wordIndex := int(diff / 64)
+	bitIndex := uint(diff % 64)
 	mask := uint64(1) << bitIndex
 
-	// Check if already seen
 	if f.window[wordIndex]&mask != 0 {
 		return false
 	}
 
-	// Mark as seen
 	f.window[wordIndex] |= mask
 	return true
 }

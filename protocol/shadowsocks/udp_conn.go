@@ -61,7 +61,7 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
-	addr := ap.Addr()
+	addr := ap.Addr().Unmap()
 	isV4 := addr.Is4()
 
 	// 1. Calculate address field length: ATYP(1) + IP(4 or 16) + Port(2)

@@ -102,7 +102,10 @@ func (c *UdpConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	var ap netip.AddrPort
 	n, ap, err = c.ReadFromAddrPort(b)
-	return n, net.UDPAddrFromAddrPort(ap), err
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
 func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
@@ -136,7 +139,7 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	binary.BigEndian.PutUint16(msgBuf[9:11], 0) // No padding
 
 	// Address info
-	addr := ap.Addr()
+	addr := ap.Addr().Unmap()
 	addrInfo := socks5.AddressInfo{IP: addr, Port: ap.Port()}
 	if addr.Is4() {
 		addrInfo.Type = socks5.AddressTypeIPv4
@@ -215,7 +218,13 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		return 0, netip.AddrPort{}, protocol.ErrReplayAttack
 	}
 
-	// Skip client session ID (8 bytes) and read padding length
+	// SIP022 §3.2.2: verify the echoed 8-byte client_session_id binds this
+	// server packet to our client session.
+	if !bytes.Equal(decrypted[9:17], c.sessionID[:]) {
+		return 0, netip.AddrPort{}, protocol.ErrFailAuth
+	}
+
+	// Padding length follows client_session_id (bytes 17..19).
 	offset := 19 + int(binary.BigEndian.Uint16(decrypted[17:19]))
 
 	// ATYP + ADDR + PORT

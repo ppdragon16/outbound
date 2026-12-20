@@ -105,31 +105,40 @@ func newChacha20IETFStream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 type salsaStreamCipher struct {
 	nonce   [8]byte
 	key     [32]byte
-	counter int
+	counter uint64
 }
 
 func (c *salsaStreamCipher) XORKeyStream(dst, src []byte) {
-	var buf []byte
-	padLen := c.counter % 64
-	dataSize := len(src) + padLen
-	if cap(dst) >= dataSize {
-		buf = dst[:dataSize]
-	} else {
-		buf = pool.GetBuffer(dataSize)
-		defer pool.PutBuffer(buf)
+	if len(src) == 0 {
+		return
+	}
+	if len(dst) < len(src) {
+		panic("crypto/cipher: output smaller than input")
 	}
 
 	var subNonce [16]byte
 	copy(subNonce[:], c.nonce[:])
-	binary.LittleEndian.PutUint64(subNonce[len(c.nonce):], uint64(c.counter/64))
 
-	// It's difficult to avoid data copy here. src or dst maybe slice from
-	// Conn.Read/Write, which can't have padding.
-	copy(buf[padLen:], src[:])
-	salsa.XORKeyStream(buf, buf, &subNonce, &c.key)
-	copy(dst, buf[padLen:])
+	// Handle any unaligned leading bytes in a stack block so we never touch
+	// bytes beyond dst[:len(src)] (even when cap(dst) > len(dst)).
+	if padLen := int(c.counter % 64); padLen != 0 {
+		var block [64]byte
+		n := min(len(src), 64-padLen)
+		binary.LittleEndian.PutUint64(subNonce[len(c.nonce):], c.counter/64)
+		copy(block[padLen:], src[:n])
+		salsa.XORKeyStream(block[:padLen+n], block[:padLen+n], &subNonce, &c.key)
+		copy(dst[:n], block[padLen:padLen+n])
+		c.counter += uint64(n)
+		dst = dst[n:]
+		src = src[n:]
+		if len(src) == 0 {
+			return
+		}
+	}
 
-	c.counter += len(src)
+	binary.LittleEndian.PutUint64(subNonce[len(c.nonce):], c.counter/64)
+	salsa.XORKeyStream(dst[:len(src)], src, &subNonce, &c.key)
+	c.counter += uint64(len(src))
 }
 
 func newSalsa20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
