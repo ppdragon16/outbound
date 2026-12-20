@@ -2,9 +2,11 @@ package juicity
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -26,11 +28,15 @@ func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
 
 type TransportPacketConn struct {
 	*quic.Transport
-	proxyAddr *net.UDPAddr
-	tgt       netip.AddrPort
-	masterKey []byte
-	firstIv   []byte
-	mu        sync.Mutex
+	// sharedTransport indicates that Transport is owned by the Dialer and shared
+	// across active QUIC connections; Close must not tear down Transport/Conn
+	// and deadline changes must not mutate the shared UDP socket.
+	sharedTransport bool
+	proxyAddr       *net.UDPAddr
+	tgt             netip.AddrPort
+	masterKey       []byte
+	firstIv         []byte
+	mu              sync.Mutex
 
 	// readDeadline is the deadline installed by SetDeadline/SetReadDeadline.
 	// It is deliberately NOT armed on the shared UDP socket: that socket is
@@ -40,6 +46,10 @@ type TransportPacketConn struct {
 	// deadline is carried by a context instead.
 	readDeadlineMu sync.Mutex
 	readDeadline   time.Time
+	writeDeadline  time.Time
+	closed         bool
+	closeCtx       context.Context
+	closeCancel    context.CancelFunc
 }
 
 // LocalAddr implements net.PacketConn.
@@ -48,11 +58,16 @@ func (c *TransportPacketConn) LocalAddr() net.Addr {
 }
 
 // SetDeadline implements net.PacketConn. Reads are bounded by the context built
-// from the stored deadline; only the write deadline is forwarded to the socket.
+// from the stored deadline; the write deadline is only forwarded to the socket
+// when this connection exclusively owns the transport.
 func (c *TransportPacketConn) SetDeadline(t time.Time) error {
 	c.readDeadlineMu.Lock()
 	c.readDeadline = t
+	c.writeDeadline = t
 	c.readDeadlineMu.Unlock()
+	if c.sharedTransport {
+		return nil
+	}
 	return c.Conn.SetWriteDeadline(t)
 }
 
@@ -64,20 +79,36 @@ func (c *TransportPacketConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// readContext returns a context that expires with the stored read deadline, so
-// ReadNonQUICPacket can be released by it. Zero means no deadline.
-func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc) {
+// readContext returns a context that expires with the stored read deadline or
+// when Close is called, so ReadNonQUICPacket can be released cleanly even when
+// sharing a transport. Zero deadline means cancel-on-close only.
+func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc, error) {
 	c.readDeadlineMu.Lock()
+	if c.closed {
+		c.readDeadlineMu.Unlock()
+		return nil, nil, net.ErrClosed
+	}
+	if c.closeCtx == nil {
+		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
+	}
+	baseCtx := c.closeCtx
 	deadline := c.readDeadline
 	c.readDeadlineMu.Unlock()
 	if deadline.IsZero() {
-		return context.Background(), func() {}
+		return baseCtx, func() {}, nil
 	}
-	return context.WithDeadline(context.Background(), deadline)
+	ctx, cancel := context.WithDeadline(baseCtx, deadline)
+	return ctx, cancel, nil
 }
 
 // SetWriteDeadline implements net.PacketConn.
 func (c *TransportPacketConn) SetWriteDeadline(t time.Time) error {
+	c.readDeadlineMu.Lock()
+	c.writeDeadline = t
+	c.readDeadlineMu.Unlock()
+	if c.sharedTransport {
+		return nil
+	}
 	return c.Conn.SetWriteDeadline(t)
 }
 
@@ -110,12 +141,21 @@ func (c *TransportPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 
 // ReadFromAddrPort reads a packet and returns the source address as netip.AddrPort.
 func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
+	ctx, cancel, err := c.readContext()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	defer cancel()
 	buf := pool.GetBuffer(len(p) + CipherConf.SaltLen + CipherConf.TagLen)
 	defer pool.PutBuffer(buf)
-	ctx, cancel := c.readContext()
-	defer cancel()
 	n, _, err = c.Transport.ReadNonQUICPacket(ctx, buf)
 	if err != nil {
+		c.readDeadlineMu.Lock()
+		closed := c.closed
+		c.readDeadlineMu.Unlock()
+		if closed && errors.Is(err, context.Canceled) {
+			return 0, netip.AddrPort{}, net.ErrClosed
+		}
 		return 0, netip.AddrPort{}, err
 	}
 	plain, err := decryptJuicityUDP(c.masterKey, buf[:n], CipherConf)
@@ -129,6 +169,16 @@ func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPo
 // WriteToAddrPort writes a packet to the target address.
 // Returns plaintext length as required by the io.Writer/PacketConn contract.
 func (c *TransportPacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
+	c.readDeadlineMu.Lock()
+	closed := c.closed
+	writeDeadline := c.writeDeadline
+	c.readDeadlineMu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	if c.sharedTransport && !writeDeadline.IsZero() && !time.Now().Before(writeDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var salt []byte
@@ -157,9 +207,21 @@ func (c *TransportPacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n in
 	return len(b), nil
 }
 
-// Close closes both the Transport and the underlying Conn so no resources leak.
-// Closing only Conn leaves the Transport's goroutines and connection state alive.
+// Close releases this packet conn. When the underlying Transport is shared
+// with the Dialer, Close only cancels in-flight reads on this conn so other
+// QUIC connections on the Dialer remain intact.
 func (c *TransportPacketConn) Close() error {
+	c.readDeadlineMu.Lock()
+	alreadyClosed := c.closed
+	c.closed = true
+	cancel := c.closeCancel
+	c.readDeadlineMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if c.sharedTransport || alreadyClosed {
+		return nil
+	}
 	var err error
 	if c.Transport != nil {
 		err = c.Transport.Close()

@@ -17,7 +17,11 @@ type Conn struct {
 
 	writeMutex sync.Mutex
 	onceWrite  bool
-	onceRead   sync.Once
+	closed     bool
+	flushTimer *time.Timer
+
+	onceRead    sync.Once
+	readInitErr error
 
 	closeDeferFn func()
 
@@ -46,19 +50,56 @@ func (c *Conn) readReqHeader() (err error) {
 		return err
 	}
 	c.Metadata.Network = ParseNetwork(buf[0])
-	n := c.Metadata.Len()
+	if c.Metadata.Network == "invalid" {
+		return fmt.Errorf("invalid juicity header")
+	}
+	n, err := c.Metadata.Unpack(c.Stream)
+	if err != nil {
+		return err
+	}
 	if n < 2 {
 		return fmt.Errorf("invalid juicity header")
 	}
-	if _, err = c.Metadata.Unpack(c.Stream); err != nil {
-		return err
-	}
 	return nil
+}
+
+// startInitialFlushTimer flushes the client request header after 100ms if no
+// Write has occurred yet, so server-speaks-first protocols do not stall.
+// Stopped automatically on the first Write or Close.
+func (c *Conn) startInitialFlushTimer() {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	if c.onceWrite || c.closed || !c.Metadata.IsClient {
+		return
+	}
+	c.flushTimer = time.AfterFunc(100*time.Millisecond, c.flushHeader)
+}
+
+func (c *Conn) flushHeader() {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	if c.closed || c.onceWrite || !c.Metadata.IsClient {
+		return
+	}
+	c.flushTimer = nil
+	header := c.reqHeader()
+	defer pool.PutBuffer(header)
+	if _, err := c.Stream.Write(header); err != nil {
+		return
+	}
+	c.onceWrite = true
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
 	if !c.onceWrite {
 		if c.Metadata.IsClient {
 			header := c.reqHeader()
@@ -80,11 +121,12 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 func (c *Conn) Read(b []byte) (n int, err error) {
 	c.onceRead.Do(func() {
 		if !c.Metadata.IsClient {
-			if err = c.readReqHeader(); err != nil {
-				return
-			}
+			c.readInitErr = c.readReqHeader()
 		}
 	})
+	if c.readInitErr != nil {
+		return 0, c.readInitErr
+	}
 	return c.Stream.Read(b)
 }
 
@@ -129,6 +171,12 @@ func (c *Conn) close() error {
 	// This lock is eventually acquired despite Write also acquiring it, because we set a deadline to writes.
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
+
+	c.closed = true
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
 
 	// We have to clean up the receiving stream ourselves since the Close in the bottom does not handle that.
 	c.Stream.CancelRead(0)

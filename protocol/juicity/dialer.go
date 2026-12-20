@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/daeuniverse/outbound/common"
@@ -31,9 +32,9 @@ type Dialer struct {
 	// stale or after a failed connect, falling back to the cached list on DNS
 	// hiccups, so rotated entry IPs heal without a daemon restart.
 	addrs           *C.AddrCache
-	dialFn          common.DialFunc // cached dial function, avoids per-call closure allocation
-	sharedTransport *quic.Transport // shared QUIC transport across all clientImpls; created on first use
-	transportMu     sync.Mutex      // protects sharedTransport
+	dialFn          common.DialFunc                // cached dial function, avoids per-call closure allocation
+	sharedTransport atomic.Pointer[quic.Transport] // shared QUIC transport across all clientImpls; created on first use
+	transportMu     sync.Mutex                     // serializes creation and teardown of sharedTransport
 	nextDialer      netproxy.Dialer
 }
 
@@ -78,18 +79,20 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	d.dialFn = func(ctx context.Context, dialer netproxy.Dialer) (transport *quic.Transport, addrs []net.Addr, err error) {
 		d.transportMu.Lock()
 		defer d.transportMu.Unlock()
-		if d.sharedTransport == nil {
+		st := d.sharedTransport.Load()
+		if st == nil {
 			pc, err := dialer.ListenPacket(ctx, d.proxyAddress)
 			if err != nil {
 				return nil, nil, err
 			}
-			d.sharedTransport = &quic.Transport{Conn: pc}
+			st = &quic.Transport{Conn: pc}
+			d.sharedTransport.Store(st)
 		}
 		addrs, err = d.addrs.Get()
 		if err != nil {
 			return nil, nil, err
 		}
-		return d.sharedTransport, addrs, nil
+		return st, addrs, nil
 	}
 	win := quicwin.ForRxBytesPerSecWithRTT(header.QuicRxBytesPerSec, header.QuicRxRTT)
 	d.clientRing = newClientRing(func(capabilityCallback func(n int64)) *clientImpl {
@@ -154,12 +157,20 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 				if err != nil {
 					return nil, err
 				}
+				if len(addrs) == 0 {
+					return nil, fmt.Errorf("no resolved proxy address")
+				}
+				proxyAddr, ok := addrs[0].(*net.UDPAddr)
+				if !ok {
+					return nil, fmt.Errorf("unexpected proxy address type: %T", addrs[0])
+				}
 				pktConn := &TransportPacketConn{
-					Transport: transport,
-					proxyAddr: addrs[0].(*net.UDPAddr),
-					tgt:       innerAddr.AddrPort(),
-					masterKey: psk,
-					firstIv:   iv,
+					Transport:       transport,
+					sharedTransport: true,
+					proxyAddr:       proxyAddr,
+					tgt:             innerAddr.AddrPort(),
+					masterKey:       psk,
+					firstIv:         iv,
 				}
 				return &netproxy.BindPacketConn{
 					PacketConn: pktConn,
@@ -177,12 +188,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, err
 		}
 		if network == "tcp" {
-			time.AfterFunc(100*time.Millisecond, func() {
-				// avoid the situation where the server sends messages first
-				if _, err = conn.Write(nil); err != nil {
-					return
-				}
-			})
+			conn.startInitialFlushTimer()
 			return conn, nil
 		} else {
 			// UDP packet conn wrapping a QUIC stream
@@ -247,9 +253,11 @@ func (d *Dialer) Disconnect() error {
 	_ = d.clientRing.Close()
 	// Close the shared QUIC transport and its underlying UDP socket.
 	d.transportMu.Lock()
-	if d.sharedTransport != nil {
-		d.sharedTransport.Close()
-		d.sharedTransport = nil
+	if st := d.sharedTransport.Swap(nil); st != nil {
+		st.Close()
+		if st.Conn != nil {
+			_ = st.Conn.Close()
+		}
 	}
 	d.transportMu.Unlock()
 	return d.nextDialer.Disconnect()

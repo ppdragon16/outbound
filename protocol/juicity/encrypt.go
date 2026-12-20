@@ -14,11 +14,13 @@ import (
 // Assumes len(out) <= 40 (sufficient for SS key sizes).
 func fastHKDFSHA1(secret, salt, info, out []byte) {
 	// 1. Extract: PRK = HMAC-SHA1(salt, secret)
-	var prk [20]byte
+	var prk [sha1.Size]byte
+	defer clear(prk[:])
 	computeHMACSHA1(salt, prk[:], secret)
 
 	// 2. Expand T(1) = HMAC-SHA1(PRK, info + 0x01)
-	var t1 [20]byte
+	var t1 [sha1.Size]byte
+	defer clear(t1[:])
 	computeHMACSHA1(prk[:], t1[:], info, []byte{0x01})
 	n := copy(out, t1[:])
 
@@ -29,41 +31,25 @@ func fastHKDFSHA1(secret, salt, info, out []byte) {
 	}
 }
 
-// computeHMACSHA1 computes HMAC-SHA1 and writes result to out (must be >= 20 bytes).
-// data supports multiple slices to avoid intermediate concatenation.
+// computeHMACSHA1 computes RFC 2104 HMAC-SHA1 and writes up to sha1.Size bytes
+// to out. data supports multiple slices to avoid intermediate concatenation.
 func computeHMACSHA1(key []byte, out []byte, data ...[]byte) {
-	var ipad, opad [64]byte
-	var k0 [64]byte
-
-	if len(key) > 64 {
-		s := sha1.Sum(key)
-		copy(k0[:], s[:])
-	} else {
-		copy(k0[:], key)
-	}
-
-	for i := range 64 {
-		ipad[i] = k0[i] ^ 0x36
-		opad[i] = k0[i] ^ 0x5c
-	}
-
-	inner := hmac.New(sha1.New, ipad[:])
+	h := hmac.New(sha1.New, key)
 	for _, d := range data {
-		inner.Write(d)
+		h.Write(d)
 	}
-	innerHash := inner.Sum(nil)
-
-	outer := hmac.New(sha1.New, opad[:])
-	outer.Write(innerHash)
-	copy(out, outer.Sum(nil))
+	var sum [sha1.Size]byte
+	copy(out, h.Sum(sum[:0]))
 }
 
 func createJuicityCipher(masterKey []byte, salt []byte, cipherConf *ciphers.CipherConf) (cipher.AEAD, error) {
 	subKey := pool.GetBuffer(cipherConf.KeyLen)
+	defer func() {
+		clear(subKey)
+		pool.PutBuffer(subKey)
+	}()
 	fastHKDFSHA1(masterKey, salt, ciphers.JuicityReusedInfo, subKey)
-	ciph, err := cipherConf.NewCipher(subKey)
-	pool.PutBuffer(subKey)
-	return ciph, err
+	return cipherConf.NewCipher(subKey)
 }
 
 // encryptJuicityUDP encrypts plaintext with AEAD, prepending salt.

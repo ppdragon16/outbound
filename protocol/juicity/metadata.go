@@ -109,10 +109,11 @@ func (m *Metadata) PackTo(dst []byte) (n int) {
 		binary.BigEndian.PutUint16(dst[17:], m.Port)
 		return 19
 	case protocol.MetadataTypeDomain:
-		dst[1] = byte(len([]byte(m.Hostname)))
+		domainLen := len(m.Hostname)
+		dst[1] = byte(domainLen)
 		copy(dst[2:], m.Hostname)
-		binary.BigEndian.PutUint16(dst[2+dst[1]:], m.Port)
-		return 4 + int(dst[1])
+		binary.BigEndian.PutUint16(dst[2+domainLen:], m.Port)
+		return 4 + domainLen
 	case protocol.MetadataTypeMsg:
 		dst[1] = byte(m.Cmd)
 		return 2

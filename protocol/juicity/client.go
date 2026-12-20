@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -93,7 +94,7 @@ type clientImpl struct {
 
 	// Shared transport support: when non-nil, points to Dialer.sharedTransport.
 	// clientImpls share one UDP socket + Transport instead of creating one each.
-	sharedTransportPtr **quic.Transport
+	sharedTransportPtr *atomic.Pointer[quic.Transport]
 	// sharedAddrs is the Dialer's refreshable candidate cache; Get re-resolves
 	// when the list is stale or the previous connect failed.
 	sharedAddrs *C.AddrCache
@@ -119,7 +120,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	var addrs []net.Addr
 	var err error
 	if t.sharedTransportPtr != nil {
-		if st := *t.sharedTransportPtr; st != nil {
+		if st := t.sharedTransportPtr.Load(); st != nil {
 			transport = st
 			if t.sharedAddrs != nil {
 				// Get never fails here: the cache is always seeded by

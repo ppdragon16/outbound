@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 )
@@ -24,6 +26,7 @@ type PacketConn struct {
 	// pool while a writer still holds it would let an unrelated pooled user
 	// receive memory that is being written).
 	writeScratch []byte
+	closed       bool
 	writeMu      sync.Mutex
 }
 
@@ -98,28 +101,37 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err e
 		if n, err = io.ReadFull(c.Conn, p); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
-		_, _ = io.CopyN(io.Discard, c.Conn, int64(length-len(p)))
+		if _, err = io.CopyN(io.Discard, c.Conn, int64(length-len(p))); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
 		return n, ap, nil
 	}
 }
 
 // WriteToAddrPort writes a packet to the given netip.AddrPort.
 func (c *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
+	if len(p) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	addr := ap.Addr().Unmap()
 	metadata := Metadata{
 		Metadata: protocol.Metadata{
 			Type:       protocol.MetadataTypeIPv4,
-			CachedAddr: ap.Addr(),
+			CachedAddr: addr,
 			Port:       ap.Port(),
 			IsClient:   true,
 		},
 		Network: "udp",
 	}
-	if ap.Addr().Is6() {
+	if addr.Is6() {
 		metadata.Type = protocol.MetadataTypeIPv6
 	}
 	need := metadata.Len() + 2 + len(p)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
 	if len(c.writeScratch) < need {
 		if c.writeScratch != nil {
 			pool.PutBuffer(c.writeScratch)
@@ -135,6 +147,7 @@ func (c *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err er
 
 func (c *PacketConn) Close() error {
 	c.writeMu.Lock()
+	c.closed = true
 	if c.writeScratch != nil {
 		pool.PutBuffer(c.writeScratch)
 		c.writeScratch = nil
