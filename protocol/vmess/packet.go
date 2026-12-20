@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -72,14 +71,11 @@ func (c *Conn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error
 			c.discardReadRemainder()
 			return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
 		}
-		if !c.dialTgtAddrPort.IsValid() {
-			tgt, err := common.ResolveUDPAddr(c.dialTgt)
-			if err != nil {
-				return 0, netip.AddrPort{}, err
-			}
-			c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
+		ap, err := c.resolveDialTgtAddrPort()
+		if err != nil {
+			return 0, netip.AddrPort{}, err
 		}
-		return n, c.dialTgtAddrPort, nil
+		return n, ap, nil
 	}
 }
 
@@ -120,7 +116,10 @@ func (c *Conn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
 
 		PutPacketAddrFromAddrPort(buf, ap)
 		copy(buf[packetAddrLen:], p)
-		return c.write(buf)
+		if _, err := c.write(buf); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
 
 	return c.write(p)

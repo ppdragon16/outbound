@@ -49,7 +49,8 @@ type Conn struct {
 	metadata        Metadata
 	cmdKey          []byte
 	dialTgt         string
-	dialTgtAddrPort netip.AddrPort // lazy resolve
+	dialTgtMu       sync.Mutex
+	dialTgtAddrPort netip.AddrPort // lazy resolve, guarded by dialTgtMu
 
 	NewAEAD func(key []byte) (cipher.AEAD, error)
 
@@ -210,6 +211,9 @@ func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 }
 
 func (c *Conn) InitContext(instructionData []byte) error {
+	if len(instructionData) < 36 {
+		return fmt.Errorf("vmess: instruction data too short: %d", len(instructionData))
+	}
 	c.responseAuth = instructionData[33]
 	copy(c.requestBodyIV[:], instructionData[1:])
 	copy(c.requestBodyKey[:], instructionData[17:])
@@ -274,16 +278,26 @@ func (c *Conn) WriteReqHeader() (err error) {
 	return err
 }
 
+func (c *Conn) resolveDialTgtAddrPort() (netip.AddrPort, error) {
+	c.dialTgtMu.Lock()
+	defer c.dialTgtMu.Unlock()
+	if !c.dialTgtAddrPort.IsValid() {
+		tgt, err := common.ResolveUDPAddr(c.dialTgt)
+		if err != nil {
+			return netip.AddrPort{}, err
+		}
+		c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
+	}
+	return c.dialTgtAddrPort, nil
+}
+
 func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.metadata.IsPacketAddr() {
-		if !c.dialTgtAddrPort.IsValid() {
-			tgt, err := common.ResolveUDPAddr(c.dialTgt)
-			if err != nil {
-				return 0, err
-			}
-			c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
+		ap, err := c.resolveDialTgtAddrPort()
+		if err != nil {
+			return 0, err
 		}
-		return c.WriteTo(b, net.UDPAddrFromAddrPort(c.dialTgtAddrPort))
+		return c.WriteToAddrPort(b, ap)
 	} else {
 		return c.write(b)
 	}
@@ -386,6 +400,10 @@ func (c *Conn) read(b []byte) (n int, err error) {
 				return
 			}
 			headerSize := binary.BigEndian.Uint16(bufSize[:2])
+			if headerSize < 4 {
+				err = fmt.Errorf("invalid response header size: %d", headerSize)
+				return
+			}
 			buf := pool.GetBuffer(int(headerSize) + 16)
 			defer pool.PutBuffer(buf)
 			if _, err = io.ReadFull(c.Conn, buf); err != nil {
@@ -500,8 +518,10 @@ func (c *Conn) read(b []byte) (n int, err error) {
 		n = copy(b, c.leftToRead[c.indexToRead:])
 		c.indexToRead += n
 		if c.indexToRead >= len(c.leftToRead) {
-			// put the buf back
+			// put the buf back and clear ownership so Close() cannot double-put it
 			pool.PutBuffer(c.leftToRead)
+			c.leftToRead = nil
+			c.indexToRead = 0
 		}
 		return n, nil
 	}
@@ -549,8 +569,12 @@ func (c *Conn) readChunkFromPool() (b []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
+	minSize := c.readBodyCipher.Overhead() + int(padding)
+	if int(size) < minSize {
+		return nil, fmt.Errorf("vmess: invalid chunk size %d (minimum %d)", size, minSize)
+	}
 	// terminal signal
-	if size == uint16(c.readBodyCipher.Overhead())+padding {
+	if int(size) == minSize {
 		return nil, io.EOF
 	}
 	b = pool.GetBuffer(int(size))

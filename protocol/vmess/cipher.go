@@ -165,8 +165,11 @@ func ReqInstructionDataFromPool(metadata Metadata) []byte {
 	buf[37] = NetworkToByte(metadata.Network)             // TCP/UDP
 	binary.BigEndian.PutUint16(buf[38:40], metadata.Port) // Port
 	buf[40] = MetadataTypeToByte(metadata.Type)           // Address Type
-	metadata.PutAddr(buf[41:])                            // Address
+	addrLen := metadata.PutAddr(buf[41:])                 // Address
 	n := len(buf) - 4
+	if P > 0 {
+		fastrand.Read(buf[41+addrLen : n])
+	}
 	h := fnv.New32a()
 	h.Write(buf[:n])
 	binary.BigEndian.PutUint32(buf[n:], h.Sum32()) // FNV1a
@@ -199,8 +202,11 @@ func EncryptReqHeaderFromPool(instruction []byte, cmdKey []byte) ([]byte, error)
 }
 
 func RespHeaderFromPool(V byte) []byte {
-	buf := pool.GetBuffer(4) // V(1)+Option(1)+Cmd(1)+InstructionLen(1); already zeroed
+	buf := pool.GetBuffer(4) // V(1)+Option(1)+Cmd(1)+InstructionLen(1)
 	buf[0] = V
+	buf[1] = 0
+	buf[2] = 0
+	buf[3] = 0
 	// no instruction data
 	return buf
 }
