@@ -51,15 +51,15 @@ func newPacketNumberIndexedQueue[T any](size int) *packetNumberIndexedQueue[T] {
 // queue, filling up the missing intermediate entries as necessary.  Returns
 // true if the element has been inserted successfully, false if it was already
 // in the queue or inserted out of order.
-func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumber, entry *T) bool {
-	if packetNumber == invalidPacketNumber || entry == nil {
+func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumber, entry T) bool {
+	if packetNumber == invalidPacketNumber {
 		return false
 	}
 
 	if p.IsEmpty() {
 		p.entries.PushBack(entryWrapper[T]{
 			present: true,
-			entry:   *entry,
+			entry:   entry,
 		})
 		p.numberOfPresentEntries = 1
 		p.firstPacket = packetNumber
@@ -81,7 +81,7 @@ func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumb
 
 	p.entries.PushBack(entryWrapper[T]{
 		present: true,
-		entry:   *entry,
+		entry:   entry,
 	})
 	p.numberOfPresentEntries++
 	return true

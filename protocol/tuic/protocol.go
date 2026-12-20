@@ -262,12 +262,26 @@ type Packet struct {
 	DATA       []byte
 
 	dataFromPool bool
+	datagramBuf  []byte
+	releaseBufFn func([]byte)
 	released     bool
 }
 
-// releaseData returns DATA to the pool if pool-backed; no-op otherwise.
+// releaseData returns DATA to the pool (or quic-go datagram pool) if owned; no-op otherwise.
 func (p *Packet) releaseData() {
-	if p == nil || !p.dataFromPool {
+	if p == nil {
+		return
+	}
+	if p.releaseBufFn != nil {
+		buf := p.datagramBuf
+		fn := p.releaseBufFn
+		p.datagramBuf = nil
+		p.releaseBufFn = nil
+		p.DATA = nil
+		fn(buf)
+		return
+	}
+	if !p.dataFromPool {
 		return
 	}
 	p.dataFromPool = false

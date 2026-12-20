@@ -101,10 +101,11 @@ func (r *chunkRing) available() int {
 	return total - r.off
 }
 
-// read copies up to len(p) bytes from the ring into p, consuming them.
+// readCollect copies up to len(p) bytes from the ring into p, consuming them.
 // Partially-consumed chunks stay in the ring; fully-consumed chunks are
-// returned to the pool. Returns the number of bytes copied.
-func (r *chunkRing) read(p []byte) int {
+// appended to *recycled so the caller can return them to the pool AFTER
+// releasing readMu. Returns the number of bytes copied.
+func (r *chunkRing) readCollect(p []byte, recycled *[][]byte) int {
 	total := 0
 	for total < len(p) && !r.isEmpty() {
 		chunk := r.buf[r.head][r.off:]
@@ -112,11 +113,23 @@ func (r *chunkRing) read(p []byte) int {
 		total += n
 		r.off += n
 		if r.off >= len(r.buf[r.head]) {
-			pool.PutBuffer(r.pop())
+			*recycled = append(*recycled, r.pop())
 			r.off = 0
 		}
 	}
 	return total
+}
+
+// read copies up to len(p) bytes from the ring into p, returning consumed
+// chunks directly to the pool (kept for direct ring callers/tests).
+func (r *chunkRing) read(p []byte) int {
+	var buf [8][]byte
+	recycled := buf[:0]
+	n := r.readCollect(p, &recycled)
+	for _, c := range recycled {
+		pool.PutBuffer(c)
+	}
+	return n
 }
 
 // drain calls fn on every queued chunk (typically pool.PutBuffer) and
@@ -182,24 +195,34 @@ func (c *stream) Write(b []byte) (n int, err error) {
 }
 
 func (c *stream) Read(b []byte) (n int, err error) {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	var recycledStack [8][]byte
+	recycled := recycledStack[:0]
 
+	c.readMu.Lock()
 	for c.readRing.isEmpty() && !c.readEOF && c.readErr == nil {
 		if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
+			c.readMu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		c.readCond.Wait()
 	}
 	if c.readErr != nil {
-		return 0, c.readErr
+		err = c.readErr
+		c.readMu.Unlock()
+		return 0, err
 	}
 	if c.readEOF && c.readRing.isEmpty() {
+		c.readMu.Unlock()
 		return 0, io.EOF
 	}
 
-	n = c.readRing.read(b)
+	n = c.readRing.readCollect(b, &recycled)
 	c.readCond.Signal() // wake a blocked pushData
+	c.readMu.Unlock()
+
+	for _, buf := range recycled {
+		pool.PutBuffer(buf)
+	}
 	return n, nil
 }
 
@@ -207,14 +230,15 @@ func (c *stream) Read(b []byte) (n int, err error) {
 // The caller must not use chunk after this call.
 func (c *stream) pushData(chunk []byte) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
 	for {
 		if c.readEOF || c.readErr != nil {
+			c.readMu.Unlock()
 			pool.PutBuffer(chunk)
 			return
 		}
 		if c.readRing.push(chunk) {
 			c.readCond.Signal()
+			c.readMu.Unlock()
 			return
 		}
 		c.readCond.Wait()
@@ -367,20 +391,26 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	if ps.closed.Load() {
 		return 0, netip.AddrPort{}, net.ErrClosed
 	}
+	var recycledStack [8][]byte
+	recycled := recycledStack[:0]
+
 	ps.readMu.Lock()
-	defer ps.readMu.Unlock()
 
 	// Wait for the 2-byte length prefix.
 	for ps.readRing.available() < 2 && !ps.readEOF && ps.readErr == nil {
 		if !ps.readDeadline.IsZero() && !time.Now().Before(ps.readDeadline) {
+			ps.readMu.Unlock()
 			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		}
 		ps.readCond.Wait()
 	}
 	if ps.readErr != nil {
-		return 0, netip.AddrPort{}, ps.readErr
+		err := ps.readErr
+		ps.readMu.Unlock()
+		return 0, netip.AddrPort{}, err
 	}
 	if ps.readRing.available() < 2 {
+		ps.readMu.Unlock()
 		return 0, netip.AddrPort{}, io.EOF
 	}
 
@@ -389,6 +419,7 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	// can corrupt the ring or desynchronize framing.
 	length := int(ps.readRing.peekUint16())
 	if len(p) < length {
+		ps.readMu.Unlock()
 		return 0, netip.AddrPort{}, io.ErrShortBuffer
 	}
 
@@ -396,21 +427,30 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	need := 2 + length
 	for ps.readRing.available() < need && !ps.readEOF && ps.readErr == nil {
 		if !ps.readDeadline.IsZero() && !time.Now().Before(ps.readDeadline) {
+			ps.readMu.Unlock()
 			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		}
 		ps.readCond.Wait()
 	}
 	if ps.readErr != nil {
-		return 0, netip.AddrPort{}, ps.readErr
+		err := ps.readErr
+		ps.readMu.Unlock()
+		return 0, netip.AddrPort{}, err
 	}
 	if ps.readRing.available() < need {
+		ps.readMu.Unlock()
 		return 0, netip.AddrPort{}, io.ErrUnexpectedEOF
 	}
 
 	var lenBuf [2]byte
-	ps.readRing.read(lenBuf[:])
-	n := ps.readRing.read(p[:length])
+	ps.readRing.readCollect(lenBuf[:], &recycled)
+	n := ps.readRing.readCollect(p[:length], &recycled)
 	ps.readCond.Broadcast() // wake a blocked pushData (ring may have been full)
+	ps.readMu.Unlock()
+
+	for _, buf := range recycled {
+		pool.PutBuffer(buf)
+	}
 	return n, ps.addr, nil
 }
 
@@ -451,7 +491,36 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		} else {
 			tgtAddrLen = 19 // ATYP(1) + IPv6(16) + Port(2)
 		}
-		data := pool.GetBuffer(1 + tgtAddrLen + 2 + len(p))
+		udpLen := 1 + tgtAddrLen + 2 + len(p)
+		if udpLen <= maxFramePayloadSize {
+			// Single-buffer encode: anytls PSH header + UDP addr header + payload.
+			buf := pool.GetBuffer(headerOverHeadSize + udpLen)
+			defer pool.PutBuffer(buf)
+			buf[0] = cmdPSH
+			binary.BigEndian.PutUint32(buf[1:], ps.id)
+			binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
+			data := buf[headerOverHeadSize:]
+			data[0] = 1
+			if addr.Is4() {
+				data[1] = socks.ATypIP4
+				ip4 := addr.As4()
+				copy(data[2:6], ip4[:])
+				binary.BigEndian.PutUint16(data[6:8], ap.Port())
+			} else {
+				data[1] = socks.ATypIP6
+				ip16 := addr.As16()
+				copy(data[2:18], ip16[:])
+				binary.BigEndian.PutUint16(data[18:20], ap.Port())
+			}
+			binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
+			copy(data[1+tgtAddrLen+2:], p)
+			if _, err := ps.session.writeConn(buf); err != nil {
+				return 0, err
+			}
+			ps.udpWriteAddr = true
+			return len(p), nil
+		}
+		data := pool.GetBuffer(udpLen)
 		defer pool.PutBuffer(data)
 		data[0] = 1
 		if addr.Is4() {
@@ -475,7 +544,23 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		return len(p), nil
 	}
 
-	data := pool.GetBuffer(2 + len(p))
+	udpLen := 2 + len(p)
+	if udpLen <= maxFramePayloadSize {
+		// Single-buffer encode: anytls PSH header + 2-byte length + payload.
+		buf := pool.GetBuffer(headerOverHeadSize + udpLen)
+		defer pool.PutBuffer(buf)
+		buf[0] = cmdPSH
+		binary.BigEndian.PutUint32(buf[1:], ps.id)
+		binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
+		binary.BigEndian.PutUint16(buf[headerOverHeadSize:], uint16(len(p)))
+		copy(buf[headerOverHeadSize+2:], p)
+		if _, err := ps.session.writeConn(buf); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+
+	data := pool.GetBuffer(udpLen)
 	defer pool.PutBuffer(data)
 	binary.BigEndian.PutUint16(data, uint16(len(p)))
 	copy(data[2:], p)

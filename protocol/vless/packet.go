@@ -36,15 +36,10 @@ func (c *Conn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error
 	// FIXME: a compromise on Symmetric NAT
 	addr = c.cachedProxyAddrIpIP
 
-	// The prefix buffer must come from the pool: bLen flows into the
-	// io.Reader interface call, so a stack array would escape and turn this
-	// into a per-datagram malloc.
-	bLen := pool.GetBuffer(2)
-	defer pool.PutBuffer(bLen)
-	if _, err = io.ReadFull(&c.readWrapper, bLen); err != nil {
+	if _, err = io.ReadFull(&c.readWrapper, c.readLenBuf[:]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	length := int(binary.BigEndian.Uint16(bLen))
+	length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
 	if len(p) < length {
 		// Drain the oversized datagram so its tail cannot be mistaken for
 		// the next packet.

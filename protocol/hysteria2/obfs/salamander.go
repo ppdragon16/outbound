@@ -12,10 +12,9 @@ package obfs
 import (
 	"encoding/binary"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"sync"
-	"time"
 
 	"golang.org/x/crypto/blake2b"
 )
@@ -24,6 +23,11 @@ const (
 	smPSKMinLen = 4
 	smSaltLen   = 8
 	smKeyLen    = blake2b.Size256
+
+	// smStackBufLen fits PSK + 8-byte salt on the stack for PSKs <= 120 bytes,
+	// eliminating both locking and heap allocation on the hot path.
+	smStackBufLen = 128
+	smMaxStackPSK = smStackBufLen - smSaltLen
 )
 
 var _ obfuscator = (*salamanderObfuscator)(nil)
@@ -34,11 +38,8 @@ var ErrPSKTooShort = fmt.Errorf("PSK must be at least %d bytes", smPSKMinLen)
 // pre-shared key combined with a random salt.
 // Packet format: [8-byte salt][payload]
 type salamanderObfuscator struct {
-	PSK     []byte
-	RandSrc *rand.Rand
-
-	lk       sync.Mutex
-	keyInput []byte
+	PSK          []byte
+	keyInputPool sync.Pool // only used when len(PSK) > smMaxStackPSK
 }
 
 func newSalamanderObfuscator(psk []byte) (*salamanderObfuscator, error) {
@@ -46,13 +47,17 @@ func newSalamanderObfuscator(psk []byte) (*salamanderObfuscator, error) {
 		return nil, ErrPSKTooShort
 	}
 	pskCopy := append([]byte(nil), psk...)
-	keyInput := make([]byte, len(pskCopy)+smSaltLen)
-	copy(keyInput, pskCopy)
-	return &salamanderObfuscator{
-		PSK:      pskCopy,
-		RandSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
-		keyInput: keyInput,
-	}, nil
+	o := &salamanderObfuscator{
+		PSK: pskCopy,
+	}
+	if len(pskCopy) > smMaxStackPSK {
+		o.keyInputPool.New = func() any {
+			buf := make([]byte, len(pskCopy)+smSaltLen)
+			copy(buf, pskCopy)
+			return &buf
+		}
+	}
+	return o, nil
 }
 
 // WrapPacketConnSalamander wraps conn with Salamander obfuscation: each
@@ -71,10 +76,8 @@ func (o *salamanderObfuscator) Obfuscate(in, out []byte) int {
 	if len(out) < outLen {
 		return 0
 	}
-	o.lk.Lock()
-	_, _ = o.RandSrc.Read(out[:smSaltLen])
-	key := o.keyLocked(out[:smSaltLen])
-	o.lk.Unlock()
+	binary.LittleEndian.PutUint64(out[:smSaltLen], rand.Uint64())
+	key := o.key(out[:smSaltLen])
 	xorKeyStream(out[smSaltLen:], in, &key)
 	return outLen
 }
@@ -84,9 +87,7 @@ func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
 	if outLen <= 0 || len(out) < outLen {
 		return 0
 	}
-	o.lk.Lock()
-	key := o.keyLocked(in[:smSaltLen])
-	o.lk.Unlock()
+	key := o.key(in[:smSaltLen])
 	xorKeyStream(out, in[smSaltLen:], &key)
 	return outLen
 }
@@ -95,13 +96,6 @@ func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
 // repeated every smKeyLen bytes and phase-locked to the payload offset: dst[i]
 // = src[i] ^ key[i%smKeyLen]. dst must be at least len(src) long and is written
 // only within that range.
-//
-// Whole key blocks go through 64-bit words and the tail through bytes; both
-// produce identical output, so the wire format is unchanged. The Go compiler
-// does not vectorize the byte loop, which made it ~90% of the per-packet
-// obfuscation cost for a 1200-byte QUIC packet (the BLAKE2b block is ~130 ns,
-// the byte loop ~700 ns). The XOR is endianness-agnostic because the key and
-// the payload are read through the same word layout.
 func xorKeyStream(dst, src []byte, key *[smKeyLen]byte) {
 	k0 := binary.LittleEndian.Uint64(key[0:])
 	k1 := binary.LittleEndian.Uint64(key[8:])
@@ -124,7 +118,17 @@ func (o *salamanderObfuscator) Overhead() int {
 	return smSaltLen
 }
 
-func (o *salamanderObfuscator) keyLocked(salt []byte) [smKeyLen]byte {
-	copy(o.keyInput[len(o.PSK):], salt[:smSaltLen])
-	return blake2b.Sum256(o.keyInput)
+func (o *salamanderObfuscator) key(salt []byte) [smKeyLen]byte {
+	if len(o.PSK) <= smMaxStackPSK {
+		var buf [smStackBufLen]byte
+		n := copy(buf[:], o.PSK)
+		copy(buf[n:n+smSaltLen], salt[:smSaltLen])
+		return blake2b.Sum256(buf[:n+smSaltLen])
+	}
+	bp := o.keyInputPool.Get().(*[]byte)
+	buf := *bp
+	copy(buf[len(o.PSK):], salt[:smSaltLen])
+	sum := blake2b.Sum256(buf)
+	o.keyInputPool.Put(bp)
+	return sum
 }

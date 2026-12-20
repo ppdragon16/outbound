@@ -487,7 +487,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		ctx:    pctx,
 		cancel: cancel,
 		flows:  make(map[netip.AddrPort]*udpFlow),
-		readCh: make(chan datagramMsg, maxUDPFlows*4),
+		readCh: make(chan datagramMsg, 64),
 	}, nil
 }
 

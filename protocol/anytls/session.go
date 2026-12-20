@@ -100,14 +100,10 @@ func (s *session) newStream(addr string) (*stream, error) {
 			return nil, err
 		}
 	} else {
-		frame := newFrame(cmdSYN, sid)
-		if _, err := writeFrame(s, frame); err != nil {
-			s.Close()
-			return nil, err
-		}
-		frame = newFrame(cmdPSH, sid)
-		frame.data = tgtAddr
-		if _, err := writeFrame(s, frame); err != nil {
+		syn := newFrame(cmdSYN, sid)
+		initialData := newFrame(cmdPSH, sid)
+		initialData.data = tgtAddr
+		if _, err := writeFrames(s, syn, initialData); err != nil {
 			s.Close()
 			return nil, err
 		}

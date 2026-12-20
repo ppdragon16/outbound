@@ -38,6 +38,7 @@ type CommonConn struct {
 	PeerPadding []byte
 	rawInput    bytes.Buffer // PeerInBytes
 	input       bytes.Reader // PeerCache
+	peerHeader  [5]byte
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -51,12 +52,14 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	outBytes := pool.GetBuffer(5 + 8192 + 16)
+	// 5 (header) + 8171 (payload) + 16 (AEAD tag) == 8192 (exact 8 KiB pool class).
+	const maxChunk = 8171
+	outBytes := pool.GetBuffer(5 + maxChunk + 16)
 	defer pool.PutBuffer(outBytes)
 	for n := 0; n < len(b); {
 		b := b[n:]
-		if len(b) > 8192 {
-			b = b[:8192] // for avoiding another copy() in peer's Read()
+		if len(b) > maxChunk {
+			b = b[:maxChunk] // fits 8 KiB pool class and avoids extra copy in peer Read()
 		}
 		n += len(b)
 		headerAndData := outBytes[:5+len(b)+16]
@@ -106,7 +109,7 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if c.input.Len() > 0 {
 		return c.input.Read(b)
 	}
-	peerHeader := [5]byte{}
+	peerHeader := &c.peerHeader
 	if _, err := io.ReadFull(c.Conn, peerHeader[:]); err != nil {
 		return 0, err
 	}

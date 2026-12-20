@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
 
 	"github.com/google/uuid"
@@ -519,14 +520,33 @@ func writePadding(w io.Writer, p []byte, command byte, userUUID []byte, longPadd
 }
 
 func writePaddingFrame(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
-	prefix, suffix := ApplyPaddingFromPool(p, command, userUUID, longPadding)
-	defer pool.PutBuffer(prefix)
-	defer pool.PutBuffer(suffix)
-	frame := pool.GetBuffer(len(prefix) + len(p) + len(suffix))[:0]
+	contentLen := int32(len(p))
+	var paddingLen int32
+	if contentLen < 900 && longPadding {
+		paddingLen = fastrand.Int31n(500) + 900 - contentLen
+	} else {
+		paddingLen = fastrand.Int31n(256)
+	}
+	prefixLen := len(userUUID) + 1 + 2 + 2
+	totalLen := prefixLen + len(p) + int(paddingLen)
+
+	frame := pool.GetBuffer(totalLen)
 	defer pool.PutBuffer(frame)
-	frame = append(frame, prefix...)
-	frame = append(frame, p...)
-	frame = append(frame, suffix...)
+
+	off := 0
+	if len(userUUID) > 0 {
+		off += copy(frame[off:], userUUID)
+	}
+	frame[off] = command
+	off++
+	binary.BigEndian.PutUint16(frame[off:], uint16(contentLen))
+	off += 2
+	binary.BigEndian.PutUint16(frame[off:], uint16(paddingLen))
+	off += 2
+	off += copy(frame[off:], p)
+	if paddingLen > 0 {
+		_, _ = fastrand.Read(frame[off:])
+	}
 	_, err := w.Write(frame)
 	return err
 }

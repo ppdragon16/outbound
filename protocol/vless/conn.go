@@ -48,6 +48,7 @@ type Conn struct {
 
 	addonsBytes []byte
 	readWrapper netproxy.ReadWrapper
+	readLenBuf  [2]byte
 }
 
 // Unwrap returns the underlying net.Conn, allowing transport layers
@@ -166,13 +167,14 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		if len(b) > math.MaxUint16 {
 			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 		}
-		// logrus.Println("!!!", "UDP, write")
-		bLen := pool.GetBuffer(2)
-		defer pool.PutBuffer(bLen)
-		binary.BigEndian.PutUint16(bLen, uint16(len(b)))
-		if _, err = c.write(bLen); err != nil {
+		buf := pool.GetBuffer(2 + len(b))
+		defer pool.PutBuffer(buf)
+		binary.BigEndian.PutUint16(buf, uint16(len(b)))
+		copy(buf[2:], b)
+		if n, err = c.write(buf); err != nil {
 			return 0, err
 		}
+		return n - 2, nil
 	}
 	return c.write(b)
 }
@@ -201,12 +203,10 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	defer c.readMutex.Unlock()
 
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		bLen := pool.GetBuffer(2)
-		defer pool.PutBuffer(bLen)
-		if _, err = io.ReadFull(&c.readWrapper, bLen); err != nil {
+		if _, err = io.ReadFull(&c.readWrapper, c.readLenBuf[:]); err != nil {
 			return 0, err
 		}
-		length := int(binary.BigEndian.Uint16(bLen))
+		length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
 		if len(b) < length {
 			if _, discardErr := io.CopyN(io.Discard, &c.readWrapper, int64(length)); discardErr != nil {
 				return 0, discardErr

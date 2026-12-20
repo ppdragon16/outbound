@@ -18,6 +18,14 @@ import (
 // Allocations: 1 (ADDR slice). Packet, Address, and DATA are obtained
 // from sync.Pool.
 func readPacketFromMessage(msg []byte) (*Packet, error) {
+	return readPacketFromMessageZeroCopy(msg, nil)
+}
+
+// readPacketFromMessageZeroCopy parses a TUIC Packet command directly from msg.
+// When releaseFn is non-nil, DATA aliases msg without copying or pool checkout,
+// and Packet.Release invokes releaseFn(msg) (matching hysteria2's zero-copy
+// quic-go datagram ownership). On error, the caller still owns msg.
+func readPacketFromMessageZeroCopy(msg []byte, releaseFn func([]byte)) (*Packet, error) {
 	// VER(1) + TYPE(1) + ASSOC_ID(2) + PKT_ID(2) + FRAG_TOTAL(1) + FRAG_ID(1) + SIZE(2)
 	const fixedLen = 2 + 2 + 2 + 1 + 1 + 2
 	if len(msg) < fixedLen {
@@ -53,8 +61,12 @@ func readPacketFromMessage(msg []byte) (*Packet, error) {
 			addressPool.Put(addr)
 			return nil, fmt.Errorf("tuic: data truncated: need %d have %d", size, len(msg[off:]))
 		}
-		data = pool.GetBuffer(int(size))
-		copy(data, msg[off:off+int(size)])
+		if releaseFn != nil {
+			data = msg[off : off+int(size)]
+		} else {
+			data = pool.GetBuffer(int(size))
+			copy(data, msg[off:off+int(size)])
+		}
 	}
 
 	p := getPacket()
@@ -66,7 +78,15 @@ func readPacketFromMessage(msg []byte) (*Packet, error) {
 	p.SIZE = size
 	p.ADDR = addr
 	p.DATA = data
-	p.dataFromPool = size > 0
+	if releaseFn != nil {
+		p.dataFromPool = false
+		p.datagramBuf = msg
+		p.releaseBufFn = releaseFn
+	} else {
+		p.dataFromPool = size > 0
+		p.datagramBuf = nil
+		p.releaseBufFn = nil
+	}
 	return p, nil
 }
 

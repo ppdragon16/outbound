@@ -35,6 +35,7 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 
 	"github.com/daeuniverse/outbound/common/quicwin"
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	quiccongestion "github.com/daeuniverse/quic-go/congestion"
 	"github.com/daeuniverse/quic-go/quicvarint"
@@ -324,7 +325,8 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 	// Target -> client. The socket read is woken immediately via stopWake when
 	// the client stream or server shuts down, and bounded by udpPollInterval so
 	// idleTimeout is enforced cleanly.
-	buf := make([]byte, 1+65536)
+	buf := pool.GetBuffer(1 + 65536)
+	defer pool.PutBuffer(buf)
 	buf[0] = 0 // RFC 9298 context ID 0
 	for {
 		if ctx.Err() != nil {

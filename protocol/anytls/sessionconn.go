@@ -140,13 +140,9 @@ func (s *session) newDirectConn(addr string) (*sessionConn, error) {
 		}
 	} else {
 		syn := newFrame(cmdSYN, sid)
-		if _, err := writeFrame(s, syn); err != nil {
-			s.Close()
-			return nil, err
-		}
-		frame := newFrame(cmdPSH, sid)
-		frame.data = tgtAddr
-		if _, err := writeFrame(s, frame); err != nil {
+		initialData := newFrame(cmdPSH, sid)
+		initialData.data = tgtAddr
+		if _, err := writeFrames(s, syn, initialData); err != nil {
 			s.Close()
 			return nil, err
 		}

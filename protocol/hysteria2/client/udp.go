@@ -51,7 +51,8 @@ type udpConn struct {
 
 	// deFraggers reassembles fragmented datagrams by PacketID. Guarded by
 	// receiveMu (same as the old single Defragger's Feed/Close).
-	deFraggers map[uint16]*frag.Defragger
+	deFraggers    map[uint16]*frag.Defragger
+	hasDeFraggers atomic.Bool
 	// lastSweep bounds how often ReadFromAddrPort scans deFraggers for
 	// abandoned reassemblies. Guarded by receiveMu.
 	lastSweep time.Time
@@ -93,12 +94,17 @@ func (u *udpConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err erro
 	for {
 		// Opportunistically abandon reassemblies whose fragments never
 		// completed (a fragment was lost). Bounded to defraggerSweepInterval.
-		u.receiveMu.Lock()
-		if now := time.Now(); now.Sub(u.lastSweep) >= defraggerSweepInterval {
-			u.lastSweep = now
-			u.sweepDeFraggers(now)
+		// Fast-path skips lock and time.Now() when no fragments are pending.
+		if u.hasDeFraggers.Load() {
+			u.receiveMu.Lock()
+			if len(u.deFraggers) > 0 {
+				if now := time.Now(); now.Sub(u.lastSweep) >= defraggerSweepInterval {
+					u.lastSweep = now
+					u.sweepDeFraggers(now)
+				}
+			}
+			u.receiveMu.Unlock()
 		}
-		u.receiveMu.Unlock()
 
 		select {
 		case <-u.ctx.Done():
@@ -168,6 +174,7 @@ func (u *udpConn) feedDefrag(m *protocol.UDPMessage, p []byte) (int, bool) {
 		delete(u.deFraggers, m.PacketID)
 		d.Put()
 	}
+	u.hasDeFraggers.Store(len(u.deFraggers) > 0)
 	return n, assembled
 }
 
@@ -180,6 +187,7 @@ func (u *udpConn) sweepDeFraggers(now time.Time) {
 			delete(u.deFraggers, pktID)
 		}
 	}
+	u.hasDeFraggers.Store(len(u.deFraggers) > 0)
 }
 
 // releaseDeFraggers releases every in-flight reassembly. Called on Close so
@@ -189,6 +197,7 @@ func (u *udpConn) releaseDeFraggers() {
 		d.Put()
 		delete(u.deFraggers, pktID)
 	}
+	u.hasDeFraggers.Store(false)
 }
 
 func (u *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {

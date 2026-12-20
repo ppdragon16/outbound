@@ -44,8 +44,10 @@ type TCPConn struct {
 	closeErr   error
 	readClosed atomic.Bool
 
-	bufReader *ReusableReader
-	bloom     *disk_bloom.FilterGroup
+	bufReader   ReusableReader
+	lenReadBuf  [32]byte
+	lenWriteBuf [2]byte
+	bloom       *disk_bloom.FilterGroup
 }
 
 func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator, addr *socks5.AddressInfo, bloom *disk_bloom.FilterGroup) net.Conn {
@@ -55,7 +57,6 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg Sa
 		cipherConf: conf,
 		masterKey:  masterKey,
 		sg:         sg,
-		bufReader:  &ReusableReader{},
 		bloom:      bloom,
 	}
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
@@ -129,9 +130,8 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	}
 
 	// 3. Decrypt Chunk Length (2 bytes + Tag)
-	var lenStack [32]byte
 	lenBufSize := 2 + c.cipherConf.TagLen
-	lenBuf := lenStack[:lenBufSize]
+	lenBuf := c.lenReadBuf[:lenBufSize]
 
 	if _, err = io.ReadFull(c.Conn, lenBuf[:lenBufSize]); err != nil {
 		return 0, err
@@ -251,26 +251,29 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		plainLen := len(pPrefix) + bLen
 
 		// A. Seal Chunk Length (2 bytes)
-		var lenStack [2]byte
-		binary.BigEndian.PutUint16(lenStack[:], uint16(plainLen))
+		binary.BigEndian.PutUint16(c.lenWriteBuf[:], uint16(plainLen))
 		nonceWrite := c.nonceWrite[:]
-		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, lenStack[:], nil)
+		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, c.lenWriteBuf[:], nil)
 		curr += 2 + c.cipherConf.TagLen
 		common.BytesIncLittleEndian(nonceWrite)
 
 		// B. Seal Payload Chunk (Metadata + Data)
-		payloadStart := curr
-		if len(pPrefix) > 0 {
-			curr += copy(buf[curr:], pPrefix)
-		}
-		if bLen > 0 {
-			curr += copy(buf[curr:], remainingB[:bLen])
+		if len(pPrefix) == 0 {
+			// Fast path: seal directly from remainingB into buf without double-copy.
+			c.cipherWrite.Seal(buf[curr:curr], nonceWrite, remainingB[:bLen], nil)
+			curr += bLen + c.cipherConf.TagLen
 			remainingB = remainingB[bLen:]
+		} else {
+			payloadStart := curr
+			curr += copy(buf[curr:], pPrefix)
+			if bLen > 0 {
+				curr += copy(buf[curr:], remainingB[:bLen])
+				remainingB = remainingB[bLen:]
+			}
+			// In-place encryption: dst and src overlap
+			c.cipherWrite.Seal(buf[payloadStart:payloadStart], nonceWrite, buf[payloadStart:curr], nil)
+			curr += c.cipherConf.TagLen
 		}
-
-		// In-place encryption: dst and src overlap
-		c.cipherWrite.Seal(buf[payloadStart:payloadStart], nonceWrite, buf[payloadStart:curr], nil)
-		curr += c.cipherConf.TagLen
 		common.BytesIncLittleEndian(nonceWrite)
 	}
 

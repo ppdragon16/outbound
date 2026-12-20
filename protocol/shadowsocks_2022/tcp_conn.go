@@ -65,7 +65,9 @@ type TCPConn struct {
 	closeErr   error
 	readClosed atomic.Bool
 
-	bufReader *ReusableReader
+	bufReader      ReusableReader
+	lenReadBuf     [32]byte
+	chunkLengthBuf [2]byte
 
 	bloom *disk_bloom.FilterGroup
 }
@@ -83,7 +85,6 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 		pskList:    pskList,
 		uPSK:       uPSK,
 		sg:         sg,
-		bufReader:  &ReusableReader{},
 		bloom:      bloom,
 	}
 	if _, ok := conn.(netproxy.CloseWriter); ok {
@@ -206,8 +207,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 		c.onceRead = true
 	} else {
-		var lenStack [32]byte
-		lenBuf := lenStack[:2+c.cipherConf.TagLen]
+		lenBuf := c.lenReadBuf[:2+c.cipherConf.TagLen]
 		if _, err := io.ReadFull(c.Conn, lenBuf); err != nil {
 			return 0, err
 		}
@@ -303,9 +303,19 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	firstWrite := !c.onceWrite
+	if !firstWrite && len(b) == 0 {
+		return 0, nil
+	}
 
 	// 1. 预计算总空间，一次性拿够
-	totalNeed := c.cipherConf.SaltLen + (len(c.pskList)-1)*16 + 2048 + len(b) + (len(b)/16384+2)*40
+	chunkOverhead := 2 + 2*c.cipherConf.TagLen
+	var totalNeed int
+	if firstWrite {
+		totalNeed = c.cipherConf.SaltLen + (len(c.pskList)-1)*16 + 2048 + len(b) + (len(b)/TCPChunkMaxLen+2)*chunkOverhead
+	} else {
+		numChunks := (len(b) + TCPChunkMaxLen - 1) / TCPChunkMaxLen
+		totalNeed = len(b) + numChunks*chunkOverhead
+	}
 	buf := pool.GetBuffer(totalNeed)
 	defer pool.PutBuffer(buf)
 
@@ -368,13 +378,13 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 	}
 
 	// --- D. Data Chunks ---
-	var chunkLengthBuf [2]byte
+	chunkLengthBuf := c.chunkLengthBuf[:]
 	for len(remainingB) > 0 {
 		chunkLen := common.Min(TCPChunkMaxLen, len(remainingB))
 
 		// 1. Seal Length (2 bytes)
-		binary.BigEndian.PutUint16(chunkLengthBuf[:], uint16(chunkLen))
-		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, chunkLengthBuf[:], nil)
+		binary.BigEndian.PutUint16(chunkLengthBuf, uint16(chunkLen))
+		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, chunkLengthBuf, nil)
 		curr += 2 + c.cipherConf.TagLen
 		common.BytesIncLittleEndian(nonceWrite)
 

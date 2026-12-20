@@ -177,10 +177,153 @@ func (d *directDialer) dialDomain(ctx context.Context, network, addr string) (ne
 	return d.resolveAndDial(ctx, network, addr)
 }
 
-// tryCachedIPs races the cached ip:port addrs concurrently; the winner is
-// re-cached first by raceIPs.
+// happyEyeballsDelay is the RFC 8305 stagger before falling back to secondary
+// cached IPs when ips[0] (the previously winning IP) has not connected yet.
+const happyEyeballsDelay = 200 * time.Millisecond
+
+// tryCachedIPs prefers entry.ips[0] (the last winning IP) to avoid spawning
+// redundant parallel connections and taking dnsCacheMu.Lock() on every dial.
+// If ips[0] fails or takes longer than happyEyeballsDelay, the remaining cached
+// IPs are raced concurrently and the cache is updated only when a different IP wins.
 func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, entry *dnsCacheEntry) (net.Conn, error) {
-	return d.raceIPs(ctx, network, addr, entry.ips)
+	ips := entry.ips
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no cached IP for %s", addr)
+	}
+	if len(ips) == 1 {
+		return d.dialer.DialContext(ctx, network, ips[0])
+	}
+
+	type dialRes struct {
+		conn net.Conn
+		addr string
+		err  error
+	}
+	primaryCtx, primaryCancel := context.WithCancel(ctx)
+	primaryCh := make(chan dialRes, 1)
+	go func() {
+		conn, err := d.dialer.DialContext(primaryCtx, network, ips[0])
+		primaryCh <- dialRes{conn: conn, addr: ips[0], err: err}
+	}()
+
+	timer := time.NewTimer(happyEyeballsDelay)
+	select {
+	case r := <-primaryCh:
+		timer.Stop()
+		primaryCancel()
+		if r.err == nil {
+			// Primary won and TTL is already fresh: skip dnsCacheMu write lock.
+			return r.conn, nil
+		}
+		// Primary failed fast: race remaining cached IPs.
+		return d.raceIPs(ctx, network, addr, ips[1:])
+	case <-timer.C:
+		// Primary still in flight after stagger: race secondary IPs against it.
+	case <-ctx.Done():
+		timer.Stop()
+		primaryCancel()
+		return nil, ctx.Err()
+	}
+
+	fallbackCtx, fallbackCancel := context.WithCancel(ctx)
+	fallbackCh := make(chan dialRes, 1)
+	go func() {
+		conn, winner, err := d.raceIPsNoCache(fallbackCtx, network, ips[1:])
+		fallbackCh <- dialRes{conn: conn, addr: winner, err: err}
+	}()
+
+	var primaryDone, fallbackDone bool
+	var lastErr error
+	for !primaryDone || !fallbackDone {
+		select {
+		case r := <-primaryCh:
+			primaryDone = true
+			if r.err == nil {
+				fallbackCancel()
+				primaryCancel()
+				go func() {
+					if !fallbackDone {
+						if fr := <-fallbackCh; fr.conn != nil {
+							_ = fr.conn.Close()
+						}
+					}
+				}()
+				return r.conn, nil
+			}
+			lastErr = r.err
+		case r := <-fallbackCh:
+			fallbackDone = true
+			if r.err == nil {
+				primaryCancel()
+				fallbackCancel()
+				go func() {
+					if !primaryDone {
+						if pr := <-primaryCh; pr.conn != nil {
+							_ = pr.conn.Close()
+						}
+					}
+				}()
+				d.cacheWinner(addr, r.addr, ips)
+				return r.conn, nil
+			}
+			lastErr = r.err
+		case <-ctx.Done():
+			primaryCancel()
+			fallbackCancel()
+			go func() {
+				if !primaryDone {
+					if pr := <-primaryCh; pr.conn != nil {
+						_ = pr.conn.Close()
+					}
+				}
+				if !fallbackDone {
+					if fr := <-fallbackCh; fr.conn != nil {
+						_ = fr.conn.Close()
+					}
+				}
+			}()
+			return nil, ctx.Err()
+		}
+	}
+	primaryCancel()
+	fallbackCancel()
+	return nil, lastErr
+}
+
+func (d *directDialer) raceIPsNoCache(ctx context.Context, network string, ips []string) (net.Conn, string, error) {
+	type dialResult struct {
+		conn net.Conn
+		addr string
+	}
+	outcome, err := common.Race(ctx, ips, func(ctx context.Context, s string) (dialResult, error) {
+		conn, err := d.dialer.DialContext(ctx, network, s)
+		if err != nil {
+			return dialResult{}, err
+		}
+		return dialResult{conn: conn, addr: s}, nil
+	}, func(r dialResult) {
+		_ = r.conn.Close()
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return outcome.conn, outcome.addr, nil
+}
+
+func (d *directDialer) cacheWinner(addr, winner string, ips []string) {
+	ordered := make([]string, 0, len(ips))
+	ordered = append(ordered, winner)
+	for _, s := range ips {
+		if s != winner {
+			ordered = append(ordered, s)
+		}
+	}
+	d.dnsCacheMu.Lock()
+	d.dnsCache[addr] = &dnsCacheEntry{
+		ips:      ordered,
+		expireAt: time.Now().Add(d.option.CacheTTL),
+	}
+	d.dnsCacheMu.Unlock()
 }
 
 // resolveAndDial resolves the host in addr to all IPs and races the dial

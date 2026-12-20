@@ -17,14 +17,18 @@ import (
 //	[ADDR_TYPE(1)][ADDR(var)][PORT(2)][DATA(var)]
 func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
 	var addrType byte
+	var ip4 [4]byte
+	var ip6 [16]byte
 	var addrRaw []byte
 	ip := addr.Addr().Unmap()
 	if ip.Is4() {
 		addrType = AtypIPv4
-		addrRaw = ip.AsSlice()
+		ip4 = ip.As4()
+		addrRaw = ip4[:]
 	} else {
 		addrType = AtypIPv6
-		addrRaw = ip.AsSlice()
+		ip6 = ip.As16()
+		addrRaw = ip6[:]
 	}
 	// header: 2 + 2+2+1+1+2 = 10, plus addr: 1 + len(addrRaw) + 2
 	headerSize := 10 + 1 + len(addrRaw) + 2
@@ -62,14 +66,18 @@ func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, 
 // trip per datagram.
 func writePacketBufInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
 	var addrType byte
+	var ip4 [4]byte
+	var ip6 [16]byte
 	var addrRaw []byte
 	ip := addr.Addr().Unmap()
 	if ip.Is4() {
 		addrType = AtypIPv4
-		addrRaw = ip.AsSlice()
+		ip4 = ip.As4()
+		addrRaw = ip4[:]
 	} else {
 		addrType = AtypIPv6
-		addrRaw = ip.AsSlice()
+		ip6 = ip.As16()
+		addrRaw = ip6[:]
 	}
 	off := 0
 	buf[off] = Ver5

@@ -328,6 +328,9 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 // to keep the hot path cheap; deFraggers is only touched from the single
 // ReadFromAddrPort goroutine, so no synchronization is needed.
 func (q *quicStreamPacketConn) sweepDeFraggersIfDue() {
+	if len(q.deFraggers) == 0 {
+		return
+	}
 	now := time.Now()
 	if now.Sub(q.lastSweep) < deFraggerSweepInterval {
 		return

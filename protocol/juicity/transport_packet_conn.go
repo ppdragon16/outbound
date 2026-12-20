@@ -181,13 +181,18 @@ func (c *TransportPacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n in
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var saltBuf [32]byte
 	var salt []byte
 	if c.firstIv != nil {
 		salt = c.firstIv
 		c.firstIv = nil
 	} else {
-		salt = pool.GetBuffer(CipherConf.SaltLen)
-		defer pool.PutBuffer(salt)
+		if CipherConf.SaltLen <= len(saltBuf) {
+			salt = saltBuf[:CipherConf.SaltLen]
+		} else {
+			salt = pool.GetBuffer(CipherConf.SaltLen)
+			defer pool.PutBuffer(salt)
+		}
 		salt[0] = 0
 		salt[1] = 0
 		fastrand.Read(salt[2:])

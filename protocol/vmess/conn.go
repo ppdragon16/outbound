@@ -74,6 +74,7 @@ type Conn struct {
 	responseAuth    byte
 
 	readMutex   sync.Mutex
+	readSizeBuf [2]byte
 	leftToRead  []byte
 	indexToRead int
 }
@@ -139,6 +140,23 @@ func GenerateChunkNonce(nonce []byte, size uint32) BytesGenerator {
 	}
 }
 
+// sealInto packs b into dst (which must have capacity for SizeBytes + Overhead + MaxPaddingLen + len(b))
+// and returns the sealed subslice.
+func (c *Conn) sealInto(dst, b []byte) []byte {
+	sizeSize := int(c.writeChunkSizeParser.SizeBytes())
+	encryptedSize := len(b) + c.writeBodyCipher.Overhead()
+	paddingSize := int(c.writePaddingGenerator.NextPaddingLen())
+	totalLen := sizeSize + encryptedSize + paddingSize
+
+	data := dst[:totalLen]
+	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), data)
+	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
+	if paddingSize > 0 {
+		fastrand.Read(data[totalLen-paddingSize:])
+	}
+	return data
+}
+
 // seal packs the b. The overhead is sizeParser.SizeBytes() + auth.Overhead() + paddingSize(no more than maxPadding).
 func (c *Conn) sealFromPool(b []byte) (data []byte) {
 	sizeSize := c.writeChunkSizeParser.SizeBytes()
@@ -149,37 +167,44 @@ func (c *Conn) sealFromPool(b []byte) (data []byte) {
 	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), data)
 
 	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
-	fastrand.Read(data[len(data)-int(paddingSize):])
-	//log.Warn("write: size: %v, padding: %v", encryptedSize+paddingSize, paddingSize)
+	if paddingSize > 0 {
+		fastrand.Read(data[len(data)-int(paddingSize):])
+	}
 	return data
 }
 
-// writeStream splits mb into multiple FIXED size (payloadSize) chunks.
-// Then seal the chunks and write separately.
-// If the sum size of mb less than one payloadSize, seal and write it directly.
+// writeStream splits b into chunks of payloadSize, reusing one pooled write
+// buffer across all chunks (and coalescing preWrite without bytes.Join).
 func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	payloadSize, numChunks := c.chunks(len(b))
+	maxChunkOverhead := int(c.writeChunkSizeParser.SizeBytes()) + c.writeBodyCipher.Overhead() + int(c.writePaddingGenerator.MaxPaddingLen())
+	firstChunkLen := common.Min(payloadSize, len(b))
+	bufSize := common.Min(len(b), payloadSize) + maxChunkOverhead
+	if len(preWrite) > 0 {
+		if need := len(preWrite) + firstChunkLen + maxChunkOverhead; need > bufSize {
+			bufSize = need
+		}
+	}
+	buf := pool.GetBuffer(bufSize)
+	defer pool.PutBuffer(buf)
+
 	var start = 0
 	if preWrite != nil {
 		start++
-		data := c.sealFromPool(b[n:common.Min(n+payloadSize, len(b))])
-		defer pool.PutBuffer(data)
-		if _, err = c.Conn.Write(bytes.Join([][]byte{preWrite, data}, nil)); err != nil {
+		preLen := copy(buf, preWrite)
+		sealed := c.sealInto(buf[preLen:], b[:firstChunkLen])
+		if _, err = c.Conn.Write(buf[:preLen+len(sealed)]); err != nil {
 			return 0, err
 		}
-		n += payloadSize
+		n += firstChunkLen
 	}
 	for i := start; i < numChunks; i++ {
-		data := c.sealFromPool(b[n:common.Min(n+payloadSize, len(b))])
-		if _, err = c.Conn.Write(data); err != nil {
-			pool.PutBuffer(data)
+		end := common.Min(n+payloadSize, len(b))
+		sealed := c.sealInto(buf, b[n:end])
+		if _, err = c.Conn.Write(sealed); err != nil {
 			return n, err
 		}
-		pool.PutBuffer(data)
-		n += payloadSize
-	}
-	if n > len(b) {
-		n = len(b)
+		n = end
 	}
 	return n, nil
 }
@@ -526,15 +551,45 @@ func (c *Conn) read(b []byte) (n int, err error) {
 		return n, nil
 	}
 
-	chunk, err := c.readChunkFromPool()
+	size, padding, err := c.readSize()
 	if err != nil {
 		return 0, err
 	}
-	//log.Trace("vmess: read len(chunk)=%v", len(chunk))
-	n = copy(b, chunk)
-	if n < len(chunk) {
+	minSize := c.readBodyCipher.Overhead() + int(padding)
+	if int(size) < minSize {
+		return 0, fmt.Errorf("vmess: invalid chunk size %d (minimum %d)", size, minSize)
+	}
+	// terminal signal
+	if int(size) == minSize {
+		return 0, io.EOF
+	}
+	// Fast path: decrypt directly into caller's buffer b when it fits the full
+	// encrypted chunk + padding, eliminating pool round-trip and 16 KiB copy.
+	if len(b) >= int(size) {
+		target := b[:int(size)]
+		if _, err = io.ReadFull(c.Conn, target); err != nil {
+			return 0, err
+		}
+		out, err := c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), target[:int(size)-int(padding)], nil)
+		if err != nil {
+			return 0, err
+		}
+		return len(out), nil
+	}
+	chunk := pool.GetBuffer(int(size))
+	if _, err = io.ReadFull(c.Conn, chunk); err != nil {
+		pool.PutBuffer(chunk)
+		return 0, err
+	}
+	out, err := c.readBodyCipher.Open(chunk[:0], c.readNonceGenerator(), chunk[:int(size)-int(padding)], nil)
+	if err != nil {
+		pool.PutBuffer(chunk)
+		return 0, err
+	}
+	n = copy(b, out)
+	if n < len(out) {
 		// wait for the next read
-		c.leftToRead = chunk
+		c.leftToRead = out
 		c.indexToRead = n
 	} else {
 		// full reading. put the buf back
@@ -549,18 +604,16 @@ func (c *Conn) Metadata() Metadata {
 
 // readSize reads the size and padding from Conn. size=encryptedSize+padding
 func (c *Conn) readSize() (size uint16, padding uint16, err error) {
-	// SizeBytes is always 2 (ShakeSizeParser/PlainChunkSizeParser): use a
-	// stack array to avoid per-chunk pool operations on the hot path.
-	var buf [2]byte
-	if _, err := io.ReadFull(c.Conn, buf[:]); err != nil {
+	// SizeBytes is always 2 (ShakeSizeParser/PlainChunkSizeParser): reuse the
+	// embedded struct field to avoid per-chunk heap escape via io.ReadFull.
+	if _, err := io.ReadFull(c.Conn, c.readSizeBuf[:]); err != nil {
 		return 0, 0, err
 	}
 	padding = c.readPaddingGenerator.NextPaddingLen()
-	size, err = c.readChunkSizeParser.Decode(buf[:])
+	size, err = c.readChunkSizeParser.Decode(c.readSizeBuf[:])
 	if err != nil {
 		return size, padding, err
 	}
-	//log.Warn("read: size: %v, padding: %v", size, padding)
 	return size, padding, nil
 }
 

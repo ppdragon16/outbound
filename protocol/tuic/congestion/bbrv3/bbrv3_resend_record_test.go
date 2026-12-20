@@ -51,8 +51,8 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 	if entry.size != firstSendBytes {
 		t.Fatalf("first send record was overwritten: size = %d, want %d", entry.size, firstSendBytes)
 	}
-	if !entry.sentTime.Equal(base.Add(10 * time.Millisecond)) {
-		t.Fatalf("first send record was overwritten: sentTime = %v, want %v", entry.sentTime, base.Add(10*time.Millisecond))
+	if wantNs := int64(10 * time.Millisecond); entry.sentTimeNs != wantNs {
+		t.Fatalf("first send record was overwritten: sentTimeNs = %v, want %v", entry.sentTimeNs, wantNs)
 	}
 
 	// Sampler level: acknowledging the packet must produce the sample anchored
@@ -73,15 +73,14 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 // the property above rests on.
 func TestEmplaceRefusesDuplicateAndOutOfOrderInserts(t *testing.T) {
 	q := newPacketNumberIndexedQueue[connectionStateOnSentPacket](8)
-	base := time.Now()
 
-	if !q.Emplace(1, &connectionStateOnSentPacket{sentTime: base, size: 1200}) {
+	if !q.Emplace(1, connectionStateOnSentPacket{sentTimeNs: 0, size: 1200}) {
 		t.Fatal("first insert rejected")
 	}
-	if q.Emplace(1, &connectionStateOnSentPacket{sentTime: base.Add(time.Second), size: 1}) {
+	if q.Emplace(1, connectionStateOnSentPacket{sentTimeNs: int64(time.Second), size: 1}) {
 		t.Fatal("duplicate insert of the same packet number accepted")
 	}
-	if q.Emplace(0, &connectionStateOnSentPacket{sentTime: base, size: 1}) {
+	if q.Emplace(0, connectionStateOnSentPacket{sentTimeNs: 0, size: 1}) {
 		t.Fatal("out-of-order insert below the window accepted")
 	}
 	entry := q.GetEntry(1)

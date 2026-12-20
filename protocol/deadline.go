@@ -6,18 +6,20 @@ package protocol
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Deadline is an abstraction for handling timeouts.
 type Deadline struct {
-	mu     sync.Mutex // Guards timer and cancel
+	mu     sync.Mutex // Guards timer and channel replacement
 	timer  *time.Timer
-	cancel chan struct{} // Must be non-nil
+	cancel atomic.Pointer[chan struct{}]
+	initCh chan struct{} // Immutable initial channel created by MakeDeadline
 }
 
 func MakeDeadline() Deadline {
-	return Deadline{cancel: make(chan struct{})}
+	return Deadline{initCh: make(chan struct{})}
 }
 
 // Set sets the point in time when the deadline will time out.
@@ -30,16 +32,18 @@ func (d *Deadline) Set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	cur := d.currentLocked()
 	if d.timer != nil && !d.timer.Stop() {
-		<-d.cancel // Wait for the timer callback to finish and close cancel
+		<-cur // Wait for the timer callback to finish and close cur
 	}
 	d.timer = nil
 
 	// Time is zero, then there is no deadline.
-	closed := isClosedChan(d.cancel)
+	closed := isClosedChan(cur)
 	if t.IsZero() {
 		if closed {
-			d.cancel = make(chan struct{})
+			ch := make(chan struct{})
+			d.cancel.Store(&ch)
 		}
 		return
 	}
@@ -47,25 +51,42 @@ func (d *Deadline) Set(t time.Time) {
 	// Time in the future, setup a timer to cancel in the future.
 	if dur := time.Until(t); dur > 0 {
 		if closed {
-			d.cancel = make(chan struct{})
+			ch := make(chan struct{})
+			d.cancel.Store(&ch)
+			cur = ch
 		}
+		target := cur
 		d.timer = time.AfterFunc(dur, func() {
-			close(d.cancel)
+			close(target)
 		})
 		return
 	}
 
 	// Time in the past, so close immediately.
 	if !closed {
-		close(d.cancel)
+		close(cur)
 	}
 }
 
+func (d *Deadline) currentLocked() chan struct{} {
+	if p := d.cancel.Load(); p != nil {
+		return *p
+	}
+	if d.initCh != nil {
+		return d.initCh
+	}
+	ch := make(chan struct{})
+	d.cancel.Store(&ch)
+	return ch
+}
+
 // Wait returns a channel that is closed when the deadline is exceeded.
+// Lock-free on the hot path via atomic.Pointer.
 func (d *Deadline) Wait() chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.cancel
+	if p := d.cancel.Load(); p != nil {
+		return *p
+	}
+	return d.initCh
 }
 
 func isClosedChan(c <-chan struct{}) bool {

@@ -80,13 +80,15 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	}
 
 	// Receive the whole datagram before parsing. The underlay may silently
-	// truncate an oversized reply to len(b) (a kernel recvfrom or a transport
-	// queue copy does not report the cut), and a cut SOCKS UDP header still
-	// parses, so reading straight into b would deliver a short payload as
-	// success. (Port of olicesx/outbound, the oversized-reply contract.)
+	// truncate an oversized reply to len(wire), and a cut SOCKS UDP header still
+	// parses. Sizing wire to len(b)+23 (max 22B IPv6 SOCKS5 header + len(b)
+	// payload + 1 sentinel byte) guarantees len(payload) > len(b) whenever the
+	// reply exceeds len(b), while avoiding a 64 KiB pool checkout on every small
+	// UDP datagram.
 	wire := b
 	if len(b) < maxUDPWireSize {
-		wire = pool.GetBuffer(maxUDPWireSize)
+		need := min(len(b)+23, maxUDPWireSize)
+		wire = pool.GetBuffer(need)
 		defer pool.PutBuffer(wire)
 	}
 	n, err := pc.Conn.Read(wire)
@@ -174,8 +176,14 @@ func (pc *PktConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	buf[0], buf[1], buf[2] = 0, 0, 0 // RSV, FRAG
 	buf[3] = atyp
 
-	// IP + PORT
-	copy(buf[4:], addr.AsSlice())
+	// IP + PORT (use As4/As16 stack arrays to avoid AsSlice heap escape)
+	if isIPv6 {
+		ip16 := addr.As16()
+		copy(buf[4:], ip16[:])
+	} else {
+		ip4 := addr.As4()
+		copy(buf[4:], ip4[:])
+	}
 	binary.BigEndian.PutUint16(buf[4+addrLen:], ap.Port())
 
 	// Payload

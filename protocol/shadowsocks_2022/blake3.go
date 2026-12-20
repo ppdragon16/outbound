@@ -89,26 +89,62 @@ func (h *Hasher) Write(p []byte) (int, error) {
 	return lenp, nil
 }
 
-func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
-	// 1. 第一步：计算 Context 的派生 IV (256-bit CV)
-	h1 := obtainHasher(guts.IV, guts.FlagDeriveKeyContext)
-	h1.Write([]byte(ctx))
+var (
+	sessionSubkeyCV  [8]uint32
+	identitySubkeyCV [8]uint32
+)
 
-	// 获取完整的 512-bit 输出，但只取前 256-bit (8个 uint32) 作为 CV
-	fullOut1 := guts.CompressNode(h1.rootNode())
+func init() {
+	sessionSubkeyCV = deriveContextCV(Shadowsocks2022ReusedInfo)
+	identitySubkeyCV = deriveContextCV(Shadowsocks2022IdentityHeaderInfo)
+}
+
+func deriveContextCV(ctx string) [8]uint32 {
 	var cv [8]uint32
-	copy(cv[:], fullOut1[:8])
-	recycleHasher(h1)
+	if len(ctx) <= guts.ChunkSize {
+		var buf [guts.ChunkSize]byte
+		n := copy(buf[:], ctx)
+		node := guts.CompressSlice(buf[:n], &guts.IV, 0, guts.FlagDeriveKeyContext)
+		node.Flags |= guts.FlagRoot
+		fullOut := guts.CompressNode(node)
+		copy(cv[:], fullOut[:8])
+		return cv
+	}
+	h := obtainHasher(guts.IV, guts.FlagDeriveKeyContext)
+	h.Write([]byte(ctx))
+	fullOut := guts.CompressNode(h.rootNode())
+	copy(cv[:], fullOut[:8])
+	recycleHasher(h)
+	return cv
+}
+
+func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
+	// 1. 第一步：使用预计算的常量 Context CV（非常量时回退动态计算）
+	var cv [8]uint32
+	switch ctx {
+	case Shadowsocks2022ReusedInfo:
+		cv = sessionSubkeyCV
+	case Shadowsocks2022IdentityHeaderInfo:
+		cv = identitySubkeyCV
+	default:
+		cv = deriveContextCV(ctx)
+	}
 
 	// 2. 第二步：使用派生 CV 作为 Key 计算最终 SubKey
+	// 单块快路径（SS-2022 psk+salt 通常为 32..64 字节，远小于 ChunkSize=1024）
+	if len(srcKey) <= guts.ChunkSize {
+		node := guts.CompressSlice(srcKey, &cv, 0, guts.FlagDeriveKeyMaterial)
+		node.Flags |= guts.FlagRoot
+		fullOut := guts.CompressNode(node)
+		finalBytes := guts.WordsToBytes(fullOut)
+		copy(subKey, finalBytes[:len(subKey)])
+		return
+	}
+
 	h2 := obtainHasher(cv, guts.FlagDeriveKeyMaterial)
 	h2.Write(srcKey)
-
-	// 因为 subKey <= 32 字节，直接通过一次 CompressNode 即可获取结果
-	// guts.WordsToBytes 返回 [64]byte，我们只拷贝需要的长度 (16 或 32)
 	fullOut2 := guts.CompressNode(h2.rootNode())
 	finalBytes := guts.WordsToBytes(fullOut2)
 	copy(subKey, finalBytes[:len(subKey)])
-
 	recycleHasher(h2)
 }

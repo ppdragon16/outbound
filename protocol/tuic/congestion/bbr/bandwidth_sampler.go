@@ -9,6 +9,7 @@ import (
 
 const (
 	infRTT                             = time.Duration(math.MaxInt64)
+	invalidRelTimeNs                   = int64(math.MinInt64)
 	defaultConnectionStateMapQueueSize = 256
 	defaultCandidatesBufferSize        = 256
 )
@@ -44,8 +45,8 @@ func newSendTimeState(
 	totalBytesAcked congestion.ByteCount,
 	totalBytesLost congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
-) *sendTimeState {
-	return &sendTimeState{
+) sendTimeState {
+	return sendTimeState{
 		isValid:         true,
 		isAppLimited:    isAppLimited,
 		totalBytesSent:  totalBytesSent,
@@ -90,8 +91,8 @@ type bandwidthSample struct {
 	stateAtSend sendTimeState
 }
 
-func newBandwidthSample() *bandwidthSample {
-	return &bandwidthSample{
+func newBandwidthSample() bandwidthSample {
+	return bandwidthSample{
 		sendRate: infBandwidth,
 	}
 }
@@ -239,9 +240,10 @@ func (m *maxAckHeightTracker) NumAckAggregationEpochs() uint64 {
 	return m.numAckAggregationEpochs
 }
 
-// AckPoint represents a point on the ack line.
+// AckPoint represents a point on the ack line using relative monotonic
+// nanoseconds (pointer-free noscan storage).
 type ackPoint struct {
-	ackTime         time.Time
+	ackTimeNs       int64
 	totalBytesAcked congestion.ByteCount
 }
 
@@ -250,20 +252,20 @@ type recentAckPoints struct {
 	ackPoints [2]ackPoint
 }
 
-func (r *recentAckPoints) Update(ackTime time.Time, totalBytesAcked congestion.ByteCount) {
-	if ackTime.Before(r.ackPoints[1].ackTime) {
-		r.ackPoints[1].ackTime = ackTime
-	} else if ackTime.After(r.ackPoints[1].ackTime) {
+func (r *recentAckPoints) Update(ackTimeNs int64, totalBytesAcked congestion.ByteCount) {
+	if r.ackPoints[1].ackTimeNs == invalidRelTimeNs || ackTimeNs < r.ackPoints[1].ackTimeNs {
+		r.ackPoints[1].ackTimeNs = ackTimeNs
+	} else if ackTimeNs > r.ackPoints[1].ackTimeNs {
 		r.ackPoints[0] = r.ackPoints[1]
-		r.ackPoints[1].ackTime = ackTime
+		r.ackPoints[1].ackTimeNs = ackTimeNs
 	}
 
 	r.ackPoints[1].totalBytesAcked = totalBytesAcked
 }
 
 func (r *recentAckPoints) Clear() {
-	r.ackPoints[0] = ackPoint{}
-	r.ackPoints[1] = ackPoint{}
+	r.ackPoints[0] = ackPoint{ackTimeNs: invalidRelTimeNs}
+	r.ackPoints[1] = ackPoint{ackTimeNs: invalidRelTimeNs}
 }
 
 func (r *recentAckPoints) MostRecentPoint() *ackPoint {
@@ -279,44 +281,30 @@ func (r *recentAckPoints) LessRecentPoint() *ackPoint {
 }
 
 // ConnectionStateOnSentPacket represents the information about a sent packet
-// and the state of the connection at the moment the packet was sent,
-// specifically the information about the most recently acknowledged packet at
-// that moment.
+// and the state of the connection at the moment the packet was sent.
+// All timestamps are relative int64 nanoseconds (pointer-free noscan).
 type connectionStateOnSentPacket struct {
-	// Time at which the packet is sent.
-	sentTime time.Time
-	// Size of the packet.
-	size congestion.ByteCount
-	// The value of |totalBytesSentAtLastAckedPacket| at the time the
-	// packet was sent.
+	sentTimeNs                      int64
+	size                            congestion.ByteCount
 	totalBytesSentAtLastAckedPacket congestion.ByteCount
-	// The value of |lastAckedPacketSentTime| at the time the packet was
-	// sent.
-	lastAckedPacketSentTime time.Time
-	// The value of |lastAckedPacketAckTime| at the time the packet was
-	// sent.
-	lastAckedPacketAckTime time.Time
-	// Send time states that are returned to the congestion controller when the
-	// packet is acked or lost.
-	sendTimeState sendTimeState
+	lastAckedPacketSentTimeNs       int64
+	lastAckedPacketAckTimeNs        int64
+	sendTimeState                   sendTimeState
 }
 
-// Snapshot constructor. Records the current state of the bandwidth
-// sampler.
-// |bytes_in_flight| is the bytes in flight right after the packet is sent.
 func newConnectionStateOnSentPacket(
-	sentTime time.Time,
+	sentTimeNs int64,
 	size congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
 	sampler *bandwidthSampler,
-) *connectionStateOnSentPacket {
-	return &connectionStateOnSentPacket{
-		sentTime:                        sentTime,
+) connectionStateOnSentPacket {
+	return connectionStateOnSentPacket{
+		sentTimeNs:                      sentTimeNs,
 		size:                            size,
 		totalBytesSentAtLastAckedPacket: sampler.totalBytesSentAtLastAckedPacket,
-		lastAckedPacketSentTime:         sampler.lastAckedPacketSentTime,
-		lastAckedPacketAckTime:          sampler.lastAckedPacketAckTime,
-		sendTimeState: *newSendTimeState(
+		lastAckedPacketSentTimeNs:       sampler.lastAckedPacketSentTimeNs,
+		lastAckedPacketAckTimeNs:        sampler.lastAckedPacketAckTimeNs,
+		sendTimeState: newSendTimeState(
 			sampler.isAppLimited,
 			sampler.totalBytesSent,
 			sampler.totalBytesAcked,
@@ -431,8 +419,8 @@ type congestionEventSample struct {
 	extraAcked congestion.ByteCount
 }
 
-func newCongestionEventSample() *congestionEventSample {
-	return &congestionEventSample{
+func newCongestionEventSample() congestionEventSample {
+	return congestionEventSample{
 		sampleRtt: infRTT,
 	}
 }
@@ -454,12 +442,11 @@ type bandwidthSampler struct {
 	// was sent. Valid only when |last_acked_packet_sent_time_| is valid.
 	totalBytesSentAtLastAckedPacket congestion.ByteCount
 
-	// The time at which the last acknowledged packet was sent. Set to
-	// QuicTime::Zero() if no valid timestamp is available.
-	lastAckedPacketSentTime time.Time
-
-	// The time at which the most recent packet was acknowledged.
-	lastAckedPacketAckTime time.Time
+	baseTime                  time.Time
+	hasBaseTime               bool
+	lastAckedPacketSentTimeNs int64
+	lastAckedPacketAckTimeNs  int64
+	lastAckedPacketAckTime    time.Time
 
 	// The most recently sent packet.
 	lastSentPacket congestion.PacketNumber
@@ -495,14 +482,29 @@ type bandwidthSampler struct {
 	limitMaxAckHeightTrackerBySendRate bool
 }
 
+func (b *bandwidthSampler) toRelNs(t time.Time) int64 {
+	if t.IsZero() {
+		return invalidRelTimeNs
+	}
+	if !b.hasBaseTime {
+		b.baseTime = t
+		b.hasBaseTime = true
+		return 0
+	}
+	return int64(t.Sub(b.baseTime))
+}
+
 func newBandwidthSampler(maxAckHeightTrackerWindowLength roundTripCount) *bandwidthSampler {
 	b := &bandwidthSampler{
-		maxAckHeightTracker:  newMaxAckHeightTracker(maxAckHeightTrackerWindowLength),
-		connectionStateMap:   newPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize),
-		lastSentPacket:       invalidPacketNumber,
-		lastAckedPacket:      invalidPacketNumber,
-		endOfAppLimitedPhase: invalidPacketNumber,
+		maxAckHeightTracker:       newMaxAckHeightTracker(maxAckHeightTrackerWindowLength),
+		connectionStateMap:        newPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize),
+		lastSentPacket:            invalidPacketNumber,
+		lastAckedPacket:           invalidPacketNumber,
+		endOfAppLimitedPhase:      invalidPacketNumber,
+		lastAckedPacketSentTimeNs: invalidRelTimeNs,
+		lastAckedPacketAckTimeNs:  invalidRelTimeNs,
 	}
+	b.recentAckPoints.Clear()
 
 	b.a0Candidates.Init(defaultCandidatesBufferSize)
 
@@ -571,11 +573,13 @@ func (b *bandwidthSampler) OnPacketSent(
 	// artificially low samples for most packets in flight, but it provides with
 	// samples at important points where we would not have them otherwise, most
 	// importantly at the beginning of the connection.
+	sentTimeNs := b.toRelNs(sentTime)
 	if bytesInFlight == 0 {
+		b.lastAckedPacketAckTimeNs = sentTimeNs
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
 			b.recentAckPoints.Clear()
-			b.recentAckPoints.Update(sentTime, b.totalBytesAcked)
+			b.recentAckPoints.Update(sentTimeNs, b.totalBytesAcked)
 			b.a0Candidates.Clear()
 			b.a0Candidates.PushBack(*b.recentAckPoints.MostRecentPoint())
 		}
@@ -583,11 +587,11 @@ func (b *bandwidthSampler) OnPacketSent(
 
 		// In this situation ack compression is not a concern, set send rate to
 		// effectively infinite.
-		b.lastAckedPacketSentTime = sentTime
+		b.lastAckedPacketSentTimeNs = sentTimeNs
 	}
 
 	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
-		sentTime,
+		sentTimeNs,
 		bytes,
 		bytesInFlight+bytes,
 		b,
@@ -616,7 +620,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	if len(ackedPackets) == 0 {
 		// Only populate send state for a loss-only event.
 		eventSample.lastPacketSendState = lastLostPacketSendState
-		return *eventSample
+		return eventSample
 	}
 
 	var lastAckedPacketSendState sendTimeState
@@ -670,7 +674,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 
 	eventSample.extraAcked = b.onAckEventEnd(min(estBandwidthUpperBound, maxBandwidth), isNewMaxBandwidth, roundTripCount)
 
-	return *eventSample
+	return eventSample
 }
 
 func (b *bandwidthSampler) OnPacketLost(packetNumber congestion.PacketNumber, bytesLost congestion.ByteCount) (s sendTimeState) {
@@ -763,71 +767,58 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime time.Time, packetNumber 
 	b.lastAckedPacket = packetNumber
 	sentPacketPointer := b.connectionStateMap.GetEntry(packetNumber)
 	if sentPacketPointer == nil {
-		return *sample
+		return sample
 	}
 
+	ackTimeNs := b.toRelNs(ackTime)
 	// OnPacketAcknowledgedInner
 	b.totalBytesAcked += sentPacketPointer.size
 	b.totalBytesSentAtLastAckedPacket = sentPacketPointer.sendTimeState.totalBytesSent
-	b.lastAckedPacketSentTime = sentPacketPointer.sentTime
+	b.lastAckedPacketSentTimeNs = sentPacketPointer.sentTimeNs
+	b.lastAckedPacketAckTimeNs = ackTimeNs
 	b.lastAckedPacketAckTime = ackTime
 	if b.overestimateAvoidance {
-		b.recentAckPoints.Update(ackTime, b.totalBytesAcked)
+		b.recentAckPoints.Update(ackTimeNs, b.totalBytesAcked)
 	}
 
 	if b.isAppLimited {
-		// Exit app-limited phase in two cases:
-		// (1) end_of_app_limited_phase_ is not initialized, i.e., so far all
-		// packets are sent while there are buffered packets or pending data.
-		// (2) The current acked packet is after the sent packet marked as the end
-		// of the app limit phase.
 		if b.endOfAppLimitedPhase == invalidPacketNumber ||
 			packetNumber > b.endOfAppLimitedPhase {
 			b.isAppLimited = false
 		}
 	}
 
-	// There might have been no packets acknowledged at the moment when the
-	// current packet was sent. In that case, there is no bandwidth sample to
-	// make.
-	if sentPacketPointer.lastAckedPacketSentTime.IsZero() {
-		return *sample
+	if sentPacketPointer.lastAckedPacketSentTimeNs == invalidRelTimeNs {
+		return sample
 	}
 
-	// Infinite rate indicates that the sampler is supposed to discard the
-	// current send rate sample and use only the ack rate.
 	sendRate := infBandwidth
-	if sentPacketPointer.sentTime.After(sentPacketPointer.lastAckedPacketSentTime) {
+	if sentPacketPointer.sentTimeNs > sentPacketPointer.lastAckedPacketSentTimeNs {
 		sendRate = BandwidthFromDelta(
 			sentPacketPointer.sendTimeState.totalBytesSent-sentPacketPointer.totalBytesSentAtLastAckedPacket,
-			sentPacketPointer.sentTime.Sub(sentPacketPointer.lastAckedPacketSentTime))
+			time.Duration(sentPacketPointer.sentTimeNs-sentPacketPointer.lastAckedPacketSentTimeNs))
 	}
 
 	var a0 ackPoint
 	if b.overestimateAvoidance && b.chooseA0Point(sentPacketPointer.sendTimeState.totalBytesAcked, &a0) {
 	} else {
-		a0.ackTime = sentPacketPointer.lastAckedPacketAckTime
+		a0.ackTimeNs = sentPacketPointer.lastAckedPacketAckTimeNs
 		a0.totalBytesAcked = sentPacketPointer.sendTimeState.totalBytesAcked
 	}
 
-	// During the slope calculation, ensure that ack time of the current packet is
-	// always larger than the time of the previous packet, otherwise division by
-	// zero or integer underflow can occur.
-	if ackTime.Sub(a0.ackTime) <= 0 {
-		return *sample
+	ackDelta := time.Duration(ackTimeNs - a0.ackTimeNs)
+	if a0.ackTimeNs == invalidRelTimeNs || ackDelta <= 0 {
+		return sample
 	}
 
-	ackRate := BandwidthFromDelta(b.totalBytesAcked-a0.totalBytesAcked, ackTime.Sub(a0.ackTime))
+	ackRate := BandwidthFromDelta(b.totalBytesAcked-a0.totalBytesAcked, ackDelta)
 
 	sample.bandwidth = min(sendRate, ackRate)
-	// Note: this sample does not account for delayed acknowledgement time.  This
-	// means that the RTT measurements here can be artificially high, especially
-	// on low bandwidth connections.
-	sample.rtt = ackTime.Sub(sentPacketPointer.sentTime)
+	sample.rtt = time.Duration(ackTimeNs - sentPacketPointer.sentTimeNs)
 	sample.sendRate = sendRate
 	sentPacketToSendTimeState(sentPacketPointer, &sample.stateAtSend)
 
-	return *sample
+	return sample
 }
 
 func (b *bandwidthSampler) onAckEventEnd(

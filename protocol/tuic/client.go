@@ -277,6 +277,10 @@ func (t *clientImpl) sendAuthentication(quicConn quic.Connection) (err error) {
 	return nil
 }
 
+var uniStreamReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReader(nil) },
+}
+
 func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 	defer func() {
 		t.deferQuicConn(quicConn, err)
@@ -298,7 +302,12 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 				}
 				stream.CancelRead(0)
 			}()
-			reader := bufio.NewReader(stream)
+			reader := uniStreamReaderPool.Get().(*bufio.Reader)
+			reader.Reset(stream)
+			defer func() {
+				reader.Reset(nil)
+				uniStreamReaderPool.Put(reader)
+			}()
 			var commandHead *CommandHead
 			commandHead, err = ReadCommandHead(reader)
 			if err != nil {
@@ -335,6 +344,7 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 		t.deferQuicConn(quicConn, err)
 	}()
 	receiveCtx := context.Background()
+	releaseDatagram := quicConn.ReleaseDatagram
 	for {
 		message, err := quicConn.ReceiveDatagram(receiveCtx)
 		if err != nil {
@@ -346,10 +356,9 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 		}
 		switch CommandType(message[1]) {
 		case PacketType:
-			packet, parseErr := readPacketFromMessage(message)
-			// message buffer copied during parsing; release immediately.
-			quicConn.ReleaseDatagram(message)
+			packet, parseErr := readPacketFromMessageZeroCopy(message, releaseDatagram)
 			if parseErr != nil {
+				quicConn.ReleaseDatagram(message)
 				// Drop a single malformed UDP datagram instead of killing the
 				// entire shared QUIC connection.
 				continue
@@ -361,7 +370,7 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 					continue
 				}
 			}
-			// Packet not dispatched: release pool-backed resources.
+			// Packet not dispatched: release datagram + pool-backed resources.
 			packet.Release()
 		case HeartbeatType:
 			quicConn.ReleaseDatagram(message)

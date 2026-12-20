@@ -15,6 +15,9 @@ import (
 
 type PacketConn struct {
 	net.Conn
+	// Embedded header buffer avoids stack-array escape through io.ReadFull.
+	// Max Header: ATYP(1) + IPv6(16) + Port(2) + Len(2) + CRLF(2) = 23 bytes.
+	headerStack [32]byte
 }
 
 func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
@@ -52,33 +55,27 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
-	// Use a small stack buffer to read the header in fewer operations.
-	// Max Header: ATYP(1) + IPv6(16) + Port(2) + Len(2) + CRLF(2) = 23 bytes.
-	var headerStack [32]byte
-
-	// 1. Read ATYP first to determine the address length
-	if _, err := io.ReadFull(c.Conn, headerStack[:1]); err != nil {
+	// Minimum header length is 11 bytes (IPv4: ATYP(1) + IPv4(4) + Port(2) + Len(2) + CRLF(2)).
+	// Read 11 bytes in a single io.ReadFull; IPv6 reads the remaining 12 bytes.
+	if _, err := io.ReadFull(c.Conn, c.headerStack[:11]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 
 	var addrLen int
-	atyp := headerStack[0]
+	atyp := c.headerStack[0]
 	switch atyp {
 	case byte(socks5.AddressTypeIPv4):
 		addrLen = 4
 	case byte(socks5.AddressTypeIPv6):
 		addrLen = 16
+		if _, err := io.ReadFull(c.Conn, c.headerStack[11:23]); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
 	default:
 		return 0, netip.AddrPort{}, fmt.Errorf("unsupported atyp: %v", atyp)
 	}
 
-	// 2. Read the rest of the header: Address + Port + PayloadLen + CRLF
-	// Length: addrLen + 2 (port) + 2 (len) + 2 (crlf)
-	remainingHeaderLen := addrLen + 6
-	headerTail := headerStack[1 : 1+remainingHeaderLen]
-	if _, err := io.ReadFull(c.Conn, headerTail); err != nil {
-		return 0, netip.AddrPort{}, err
-	}
+	headerTail := c.headerStack[1 : 1+addrLen+6]
 
 	// 3. Parse Address and Port (Zero-allocation)
 	var addr netip.Addr
