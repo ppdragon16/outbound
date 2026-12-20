@@ -15,7 +15,6 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
-	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	"github.com/daeuniverse/quic-go"
 	"github.com/google/uuid"
 )
@@ -108,14 +107,11 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 					DisablePathMTUDiscovery:        false,
 					EnableDatagrams:                false,
 					HandshakeIdleTimeout:           8 * time.Second,
-					CapabilityCallback:             capabilityCallback,
-					Versions:                       protocol.QuicVersions(header.Flags),
-					// Use the configured congestion controller from the start
-					// to avoid allocating a CUBIC sender that would be
-					// immediately replaced via SetCongestionControl.
-					InitialCongestionControl: congestion.NewInitialSender(
-						cc, proxyAddrs[0],
-					),
+					CapabilityCallback: capabilityCallback,
+					Versions:           protocol.QuicVersions(header.Flags),
+					// InitialCongestionControl is populated per dial attempt on
+					// a cloned quic.Config inside getQuicConn so happy-eyeballs
+					// candidates and reconnects never share one stateful sender.
 				},
 				Uuid:                 id,
 				Password:             header.Password,

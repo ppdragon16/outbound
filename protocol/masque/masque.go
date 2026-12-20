@@ -102,14 +102,17 @@ type Client struct {
 	alive  atomic.Bool
 }
 
-// ccAddr returns the proxy address for the congestion controller's initial
-// packet-size heuristic. An unresolvable host yields nil, which the controller
-// treats as the minimum size.
-func ccAddr(addr string) net.Addr {
-	if ua, err := direct.ResolveUDPAddr(addr); err == nil {
-		return ua
+// dialQuicConfig returns a per-connection quic.Config clone with a fresh
+// initial congestion controller so reconnects never reuse a stateful sender
+// whose packet-number queue still reflects the previous connection.
+func (c *Client) dialQuicConfig(remoteAddr net.Addr) *quic.Config {
+	cfg := c.quicConf.Clone()
+	if c.congestionControl == "brutal" && c.bandwidth > 0 {
+		cfg.InitialCongestionControl = congestion.NewBrutalSenderWithBandwidth(c.bandwidth)
+	} else {
+		cfg.InitialCongestionControl = congestion.NewInitialSender(c.congestionControl, remoteAddr)
 	}
-	return nil
+	return cfg
 }
 
 // Option customizes a Client.
@@ -223,14 +226,6 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	for _, opt := range opts {
 		opt(c)
 	}
-	// Set after the options so WithCongestionControl/WithBandwidth are
-	// honoured.
-	switch {
-	case c.congestionControl == "brutal" && c.bandwidth > 0:
-		c.quicConf.InitialCongestionControl = congestion.NewBrutalSenderWithBandwidth(c.bandwidth)
-	default:
-		c.quicConf.InitialCongestionControl = congestion.NewInitialSender(c.congestionControl, ccAddr(addr))
-	}
 
 	if c.zeroRTT {
 		// 0-RTT needs a session ticket to resume from; without a cache
@@ -261,12 +256,8 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		// it would fail every subsequent dial.
 		c.conn, c.qconn = nil, nil
 	}
-	transport := &http3.Transport{
-		TLSClientConfig: c.tlsConf,
-		QUICConfig:      c.quicConf,
-		EnableDatagrams: true,
-	}
 	var qconn quic.Connection
+	var quicConf *quic.Config
 	if c.dialUDP != nil {
 		pconn, err := c.dialUDP(ctx, c.addr)
 		if err != nil {
@@ -277,11 +268,12 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 			pconn.Close()
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}
+		quicConf = c.dialQuicConfig(udpAddr)
 		qt := &quic.Transport{Conn: pconn}
 		if c.zeroRTT {
-			qconn, err = qt.DialEarly(ctx, udpAddr, c.tlsConf, c.quicConf)
+			qconn, err = qt.DialEarly(ctx, udpAddr, c.tlsConf, quicConf)
 		} else {
-			qconn, err = qt.Dial(ctx, udpAddr, c.tlsConf, c.quicConf)
+			qconn, err = qt.Dial(ctx, udpAddr, c.tlsConf, quicConf)
 		}
 		if err != nil {
 			pconn.Close()
@@ -295,15 +287,21 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}
+		quicConf = c.dialQuicConfig(udpAddr)
 		var qerr error
 		if c.zeroRTT {
-			qconn, qerr = quic.DialAddrEarly(ctx, udpAddr.String(), c.tlsConf, c.quicConf)
+			qconn, qerr = quic.DialAddrEarly(ctx, udpAddr.String(), c.tlsConf, quicConf)
 		} else {
-			qconn, qerr = quic.DialAddr(ctx, udpAddr.String(), c.tlsConf, c.quicConf)
+			qconn, qerr = quic.DialAddr(ctx, udpAddr.String(), c.tlsConf, quicConf)
 		}
 		if qerr != nil {
 			return nil, fmt.Errorf("masque: dial quic: %w", qerr)
 		}
+	}
+	transport := &http3.Transport{
+		TLSClientConfig: c.tlsConf,
+		QUICConfig:      quicConf,
+		EnableDatagrams: true,
 	}
 	c.conn = transport.NewClientConn(qconn)
 	c.qconn = qconn

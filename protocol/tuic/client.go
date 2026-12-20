@@ -18,6 +18,7 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	"github.com/daeuniverse/quic-go"
 )
 
@@ -115,10 +116,11 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	// Race the QUIC handshake across all resolved addresses (happy-eyeballs).
 	quicConn, err := C.Race(ctx, addrs, func(ctx context.Context, addr net.Addr) (quic.Connection, error) {
+		quicConf := t.dialQuicConfig(addr)
 		if t.ReduceRtt || t.ZeroRTT {
-			return transport.DialEarly(ctx, addr, tlsConf, t.QuicConfig)
+			return transport.DialEarly(ctx, addr, tlsConf, quicConf)
 		}
-		return transport.Dial(ctx, addr, tlsConf, t.QuicConfig)
+		return transport.Dial(ctx, addr, tlsConf, quicConf)
 	}, func(qc quic.Connection) {
 		_ = qc.CloseWithError(0, "")
 	})
@@ -189,6 +191,22 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	t.quicConn = quicConn
 	return quicConn, nil
+}
+
+// dialQuicConfig returns a per-attempt quic.Config clone with a fresh initial
+// congestion controller so concurrent happy-eyeballs candidates and reconnects
+// never share one stateful sender.
+func (t *clientImpl) dialQuicConfig(addr net.Addr) *quic.Config {
+	var cfg *quic.Config
+	if t.QuicConfig != nil {
+		cfg = t.QuicConfig.Clone()
+	} else {
+		cfg = &quic.Config{}
+	}
+	if cfg.InitialCongestionControl == nil {
+		cfg.InitialCongestionControl = congestion.NewInitialSender(t.CongestionController, addr)
+	}
+	return cfg
 }
 
 // Err0RTTNotUsable is returned when a connection was established with 0-RTT

@@ -108,9 +108,9 @@ func New(conf Config) (*Server, error) {
 	// peer sends, and the default cubic controller plus small windows cap a
 	// long-RTT path far below the line rate.
 	win := quicwin.ForRxBytesPerSec(0)
-	quicConf := &quic.Config{
+	baseQuicConf := &quic.Config{
 		Allow0RTT:                      true,
-		InitialCongestionControl:       initialCC(conf.CongestionControl, conf.Bandwidth),
+		EnableDatagrams:                true,
 		InitialStreamReceiveWindow:     win.InitialStream,
 		MaxStreamReceiveWindow:         win.MaxStream,
 		InitialConnectionReceiveWindow: win.InitialConn,
@@ -119,7 +119,21 @@ func New(conf Config) (*Server, error) {
 		MaxIncomingStreams:             conf.MaxIncomingStreams,
 	}
 	if conf.InitialPacketSize > 0 {
-		quicConf.InitialPacketSize = uint16(conf.InitialPacketSize)
+		baseQuicConf.InitialPacketSize = uint16(conf.InitialPacketSize)
+	}
+	// Construct a fresh congestion controller per incoming client connection
+	// via GetConfigForClient. Sharing one stateful sender across concurrent
+	// QUIC connections races on its unsynchronized RingBuffer and
+	// packetNumberIndexedQueue (and diverging packet numbers trigger gap-fills).
+	quicConf := baseQuicConf.Clone()
+	quicConf.GetConfigForClient = func(info *quic.ClientHelloInfo) (*quic.Config, error) {
+		cfg := baseQuicConf.Clone()
+		var remoteAddr net.Addr
+		if info != nil {
+			remoteAddr = info.RemoteAddr
+		}
+		cfg.InitialCongestionControl = initialCC(conf.CongestionControl, conf.Bandwidth, remoteAddr)
+		return cfg, nil
 	}
 	s := &Server{conf: conf, log: conf.Logger}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -133,8 +147,6 @@ func New(conf Config) (*Server, error) {
 			Certificates: []utls.Certificate{conf.Certificate},
 		},
 		ConnContext: conf.ConnContext,
-		// QUICConfig stays nil on purpose: http3.Server then defaults to
-		// Allow0RTT: true, which the client's zero_rtt option relies on.
 	}
 	return s, nil
 }
@@ -333,11 +345,11 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 
 // initialCC builds the send-direction congestion controller: Brutal with an
 // explicit rate, or the named fair-share controller ("bbrv3"/"bbr").
-func initialCC(name string, bandwidth uint64) quiccongestion.CongestionControl {
+func initialCC(name string, bandwidth uint64, remoteAddr net.Addr) quiccongestion.CongestionControl {
 	if name == "brutal" && bandwidth > 0 {
 		return congestion.NewBrutalSenderWithBandwidth(bandwidth)
 	}
-	return congestion.NewInitialSender(name, nil)
+	return congestion.NewInitialSender(name, remoteAddr)
 }
 
 // udpPollInterval bounds how long a relay's socket read can delay shutdown.

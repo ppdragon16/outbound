@@ -497,7 +497,7 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 	}()
 	rt := &http3.Transport{
 		TLSClientConfig: &c.config.TLSConfig,
-		QUICConfig:      &c.config.QUICConfig,
+		QUICConfig:      c.dialQUICConfig(remoteAddr),
 		Dial: func(dialCtx context.Context, _ string, tlsCfg *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
 			qc, err := quic.DialEarly(dialCtx, pktConn, remoteAddr, tlsCfg, cfg)
 			if err != nil {
@@ -528,6 +528,28 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 		return nil, nil, oops.Errorf("authentication error, HTTP status code: %v", resp.StatusCode)
 	}
 	return established, resp, nil
+}
+
+// dialQUICConfig returns a per-attempt quic.Config clone with a fresh initial
+// congestion controller so happy-eyeballs candidates, port-hopping retries,
+// and reconnects never share one stateful sender (or race on http3.Transport's
+// in-place QUICConfig adjustments).
+func (c *Client) dialQUICConfig(remoteAddr net.Addr) *quic.Config {
+	cfg := c.config.QUICConfig.Clone()
+	if cfg.InitialCongestionControl == nil {
+		cfg.InitialCongestionControl = congestion.NewInitialSender("", ccPacketSizeAddr(remoteAddr))
+	}
+	return cfg
+}
+
+// ccPacketSizeAddr adapts a remote address (including *udphop.UDPHopAddr) so
+// the congestion controller can derive its initial packet size from the IP
+// family.
+func ccPacketSizeAddr(addr net.Addr) net.Addr {
+	if hop, ok := addr.(*udphop.UDPHopAddr); ok && hop.IP != nil {
+		return &net.UDPAddr{IP: hop.IP}
+	}
+	return addr
 }
 
 // applyPostHandshake configures congestion control and the optional UDP

@@ -14,7 +14,6 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
-	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	"github.com/daeuniverse/quic-go"
 	"github.com/google/uuid"
 )
@@ -113,17 +112,11 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 					DisablePathMTUDiscovery:        false,
 					EnableDatagrams:                true,
 					HandshakeIdleTimeout:           8 * time.Second,
-					CapabilityCallback:             capabilityCallback,
-					Versions:                       protocol.QuicVersions(header.Flags),
-					// Install the configured controller at dial time. The
-					// previous post-handshake SetCongestionControl allocated a
-					// throwaway CUBIC sender, ran the first RTTs on the wrong
-					// controller, and mutated the sent-packet handler while the
-					// connection's receive path was reading it (a data race).
-					// "brutal" is the one case that still swaps after the
-					// handshake: its target bandwidth is a cwnd value that the
-					// config-time helper cannot carry.
-					InitialCongestionControl: congestion.NewInitialSender(cc, proxyAddrs[0]),
+					CapabilityCallback: capabilityCallback,
+					Versions:           protocol.QuicVersions(header.Flags),
+					// InitialCongestionControl is populated per dial attempt on
+					// a cloned quic.Config inside getQuicConn so happy-eyeballs
+					// candidates and reconnects never share one stateful sender.
 				},
 				Uuid:                  id,
 				Password:              header.Password,

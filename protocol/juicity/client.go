@@ -18,6 +18,7 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/tuic"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	"github.com/daeuniverse/quic-go"
 )
 
@@ -136,7 +137,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	// Race the QUIC handshake across all resolved addresses (happy-eyeballs).
 	quicConn, err := C.Race(ctx, addrs, func(ctx context.Context, addr net.Addr) (quic.Connection, error) {
-		return transport.Dial(ctx, addr, t.TlsConfig, t.QuicConfig)
+		return transport.Dial(ctx, addr, t.TlsConfig, t.dialQuicConfig(addr))
 	}, func(qc quic.Connection) {
 		_ = qc.CloseWithError(0, "")
 	})
@@ -154,10 +155,9 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		return nil, err
 	}
 
-	// BBR congestion controller is already set via QuicConfig.InitialCongestionControl.
-	// No need to call SetCongestionController again — doing so would create a second
-	// BBR sender and immediately GC the first.
-	if t.QuicConfig.InitialCongestionControl == nil {
+	// BBR/BBRv3 were installed at dial time via dialQuicConfig; only brutal
+	// needs a post-handshake swap because its target bandwidth is carried in CWND.
+	if t.CongestionController == "brutal" && t.CWND > 0 {
 		common.SetCongestionController(quicConn, t.CongestionController, t.CWND)
 	}
 
@@ -173,6 +173,22 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	t.quicConn = quicConn
 	return quicConn, nil
+}
+
+// dialQuicConfig returns a per-attempt quic.Config clone with a fresh initial
+// congestion controller so concurrent happy-eyeballs candidates and reconnects
+// never share one stateful sender.
+func (t *clientImpl) dialQuicConfig(addr net.Addr) *quic.Config {
+	var cfg *quic.Config
+	if t.QuicConfig != nil {
+		cfg = t.QuicConfig.Clone()
+	} else {
+		cfg = &quic.Config{}
+	}
+	if cfg.InitialCongestionControl == nil {
+		cfg.InitialCongestionControl = congestion.NewInitialSender(t.CongestionController, addr)
+	}
+	return cfg
 }
 
 func (t *clientImpl) sendAuthentication(quicConn quic.Connection) (err error) {
