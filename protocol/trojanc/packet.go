@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 
@@ -44,7 +45,10 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 func (c *PacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	var ap netip.AddrPort
 	n, ap, err = c.ReadFromAddrPort(b)
-	return n, net.UDPAddrFromAddrPort(ap), err
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
 func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
@@ -107,7 +111,10 @@ func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 }
 
 func (c *PacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
-	addr := ap.Addr()
+	if len(b) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	addr := ap.Addr().Unmap()
 	isV4 := addr.Is4()
 
 	// 1. Calculate header size accurately

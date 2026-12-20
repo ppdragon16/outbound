@@ -39,9 +39,22 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	}, nil
 }
 
+func (d *Dialer) dialPacketConn(ctx context.Context, addr string) (*PacketConn, error) {
+	addressInfo, err := socks5.AddressFromString(addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse address: %w", err)
+	}
+	conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to proxy: %w", err)
+	}
+	tcpConn := NewConn(conn, addressInfo, "udp", d.hexPassword)
+	return &PacketConn{Conn: tcpConn}, nil
+}
+
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
 	switch network {
-	case "tcp", "udp":
+	case "tcp":
 		// 1. Prepare address metadata
 		addressInfo, err := socks5.AddressFromString(addr)
 		if err != nil {
@@ -56,34 +69,23 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 
 		// 3. Wrap with Trojan protocol.
 		// Note: Pass hexPassword directly to avoid re-hashing.
-		tcpConn := NewConn(conn, addressInfo, network, d.hexPassword)
-
-		if network == "udp" {
-			return &netproxy.BindPacketConn{
-				PacketConn: &PacketConn{Conn: tcpConn},
-				Address:    netproxy.NewAddr("udp", addr),
-			}, nil
+		return NewConn(conn, addressInfo, network, d.hexPassword), nil
+	case "udp":
+		pc, err := d.dialPacketConn(ctx, addr)
+		if err != nil {
+			return nil, err
 		}
-		return tcpConn, nil
+		return &netproxy.BindPacketConn{
+			PacketConn: pc,
+			Address:    netproxy.NewAddr("udp", addr),
+		}, nil
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	// Reuse logic: Dialing UDP in Trojan is just a TCP connection with UDP command.
-	// Most Trojan implementations use a zero/fake address for ListenPacket
-	// until the first WriteTo is called, but following your existing logic:
-	conn, err := d.DialContext(ctx, "udp", addr)
-	if err != nil {
-		return nil, err
-	}
-
-	// If DialContext returns net.Conn, we need the underlying PacketConn for ListenPacket interface
-	if pc, ok := conn.(net.PacketConn); ok {
-		return pc, nil
-	}
-
-	// Fallback/Safety wrapper
-	return &PacketConn{Conn: conn}, nil
+	// Return *PacketConn directly (not wrapped in BindPacketConn) so callers
+	// can use the zero-allocation AddrPortPacketConn fast path.
+	return d.dialPacketConn(ctx, addr)
 }
