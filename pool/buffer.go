@@ -347,7 +347,6 @@ func AbandonBuffer(buf []byte) {
 // byte budget. Called periodically by the background sweeper; separate method
 // so tests can drive it with a synthetic clock.
 func (p *classPool) sweepExpired(i int, now time.Time) {
-	warmCount := p.cap >> warmCapShift
 	size := int64(1) << i
 
 	var holdStart time.Time
@@ -355,6 +354,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 		holdStart = time.Now()
 	}
 	p.mu.Lock()
+	warmCount := p.cap >> warmCapShift
 	k := p.expiredPrefix(now, warmCount)
 	// Shrink: the live set -- what the ring holds after this sweep's expiry
 	// plus the buffers a caller is still holding (gets minus puts) -- is at or
