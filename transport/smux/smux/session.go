@@ -209,30 +209,37 @@ func (s *Session) OpenStream() (*Stream, error) {
 
 	stream := newStream(sid, s.config.MaxFrameSize, s)
 
-	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
-		return nil, err
-	}
-
+	// Register the stream BEFORE sending cmdSYN so an immediate reply from the
+	// peer (cmdPSH/cmdFIN/cmdUPD) can never race OpenStream and be dropped.
 	s.streamLock.Lock()
-	defer s.streamLock.Unlock()
 	select {
 	case <-s.chSocketReadError:
+		s.streamLock.Unlock()
 		return nil, s.socketReadError.Load().(error)
 	case <-s.chSocketWriteError:
+		s.streamLock.Unlock()
 		return nil, s.socketWriteError.Load().(error)
 	case <-s.die:
+		s.streamLock.Unlock()
 		return nil, io.ErrClosedPipe
 	default:
 		s.streams[sid] = stream
-		wrapper := &Stream{stream: stream}
-		// NOTE(x): disabled finalizer for issue #997
-		/*
-			runtime.SetFinalizer(wrapper, func(s *Stream) {
-				s.Close()
-			})
-		*/
-		return wrapper, nil
 	}
+	s.streamLock.Unlock()
+
+	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
+		s.streamLock.Lock()
+		if cur, ok := s.streams[sid]; ok && cur == stream {
+			delete(s.streams, sid)
+			stream.sessionClose()
+			_ = stream.recycleTokens()
+		}
+		s.streamLock.Unlock()
+		return nil, err
+	}
+
+	wrapper := &Stream{stream: stream}
+	return wrapper, nil
 }
 
 // Open returns a generic ReadWriteCloser

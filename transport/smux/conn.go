@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
@@ -95,4 +96,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		return len(b), err
 	}
 	return c.Conn.Write(b)
+}
+
+// CloseWrite forwards half-close to the underlying smux stream so callers can
+// signal a clean FIN without tearing down the read direction.
+func (c *Conn) CloseWrite() error {
+	return netproxy.ForwardCloseWrite(c.Conn)
 }

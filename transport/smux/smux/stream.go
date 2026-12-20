@@ -375,6 +375,9 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 				return n, ew
 			}
 		} else if ew := s.waitRead(); ew != nil {
+			if ew == io.EOF {
+				return n, nil
+			}
 			return n, ew
 		}
 	}
@@ -439,6 +442,9 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 				s.tryHalfCloseCleanup()
 			}
 		} else if ew := s.waitRead(); ew != nil {
+			if ew == io.EOF {
+				return n, nil
+			}
 			return n, ew
 		}
 	}
