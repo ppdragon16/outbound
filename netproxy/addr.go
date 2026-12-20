@@ -20,7 +20,7 @@ func (a *ProxyAddr) String() string  { return a.address }
 
 func NewAddr(network, address string) (addr net.Addr) {
 	if addrport, err := netip.ParseAddrPort(address); err != nil {
-		addr = NewProxyAddr("udp", address)
+		addr = NewProxyAddr(network, address)
 	} else {
 		switch network {
 		case "tcp":
