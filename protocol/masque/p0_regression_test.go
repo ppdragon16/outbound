@@ -1,0 +1,283 @@
+package masque
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	quic "github.com/daeuniverse/quic-go"
+	"github.com/daeuniverse/quic-go/http3"
+)
+
+type mockDatagramStream struct {
+	http3.RequestStream
+
+	recvFn   func(ctx context.Context) ([]byte, error)
+	sendFn   func(b []byte) error
+	canceled atomic.Bool
+}
+
+func (m *mockDatagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return m.recvFn(ctx)
+}
+
+func (m *mockDatagramStream) SendDatagram(b []byte) error {
+	if m.sendFn != nil {
+		return m.sendFn(b)
+	}
+	return nil
+}
+
+func (m *mockDatagramStream) CancelRead(quic.StreamErrorCode)  { m.canceled.Store(true) }
+func (m *mockDatagramStream) CancelWrite(quic.StreamErrorCode) { m.canceled.Store(true) }
+
+func TestPacketConnCloseConcurrentWithFlowReadLoopNoPanicAndReleasesBuffers(t *testing.T) {
+	target := netip.MustParseAddrPort("1.1.1.1:53")
+	for iter := 0; iter < 50; iter++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		pc := &packetConn{
+			ctx:    ctx,
+			cancel: cancel,
+			flows:  make(map[netip.AddrPort]*udpFlow),
+			readCh: make(chan datagramMsg, 8),
+		}
+
+		var emitted atomic.Int64
+		var released atomic.Int64
+		str := &mockDatagramStream{
+			recvFn: func(ctx context.Context) ([]byte, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+				}
+				emitted.Add(1)
+				return []byte{0x00, 'p', 'k', 't'}, nil
+			},
+		}
+		flow := &udpFlow{
+			target:  target,
+			udpAddr: net.UDPAddrFromAddrPort(target),
+			str:     str,
+			release: func([]byte) { released.Add(1) },
+		}
+
+		pc.mu.Lock()
+		pc.flows[target] = flow
+		pc.flowWG.Add(1)
+		pc.mu.Unlock()
+		go pc.flowReadLoop(flow)
+
+		// Also run a concurrent reader to exercise Close waking read().
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, 32)
+			for {
+				if _, _, err := pc.ReadFromAddrPort(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		time.Sleep(time.Millisecond)
+		if err := pc.Close(); err != nil {
+			t.Fatalf("iter %d: Close: %v", iter, err)
+		}
+		<-readDone
+
+		if gotE, gotR := emitted.Load(), released.Load(); gotE != gotR {
+			t.Fatalf("iter %d: buffer leak/double-release: emitted=%d released=%d", iter, gotE, gotR)
+		}
+	}
+}
+
+func TestFlowReadLoopNilReleaseDoesNotPanic(t *testing.T) {
+	target := netip.MustParseAddrPort("8.8.8.8:53")
+	ctx, cancel := context.WithCancel(context.Background())
+	pc := &packetConn{
+		ctx:    ctx,
+		cancel: cancel,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg, 1),
+	}
+
+	// Sequence: unknown context id -> empty payload -> valid payload (while readCh is full & ctx cancels) -> malformed varint
+	packets := [][]byte{
+		{0x01, 'x'}, // unknown context id (drops via releaseBuf)
+		{0x00},      // empty payload (drops via releaseBuf)
+		{0xC0},      // truncated 8-byte varint (parse error -> releaseBuf + dropFlow)
+	}
+	var idx atomic.Int32
+	str := &mockDatagramStream{
+		recvFn: func(ctx context.Context) ([]byte, error) {
+			i := int(idx.Add(1) - 1)
+			if i < len(packets) {
+				return packets[i], nil
+			}
+			return nil, context.Canceled
+		},
+	}
+	flow := &udpFlow{
+		target:  target,
+		udpAddr: net.UDPAddrFromAddrPort(target),
+		str:     str,
+		release: nil, // explicitly nil as when stream does not implement ReleaseDatagram
+	}
+
+	pc.mu.Lock()
+	pc.flows[target] = flow
+	pc.flowWG.Add(1)
+	pc.mu.Unlock()
+
+	// Must not panic on any of the three release paths.
+	pc.flowReadLoop(flow)
+	_ = pc.Close()
+
+	// Also test the ctx.Done() select branch with nil release when readCh is full.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	pc2 := &packetConn{
+		ctx:    ctx2,
+		cancel: cancel2,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg), // unbuffered, no reader
+	}
+	entered := make(chan struct{})
+	str2 := &mockDatagramStream{
+		recvFn: func(ctx context.Context) ([]byte, error) {
+			select {
+			case <-entered:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			default:
+				close(entered)
+				return []byte{0x00, 'o', 'k'}, nil
+			}
+		},
+	}
+	flow2 := &udpFlow{
+		target:  target,
+		udpAddr: net.UDPAddrFromAddrPort(target),
+		str:     str2,
+		release: nil,
+	}
+	pc2.mu.Lock()
+	pc2.flows[target] = flow2
+	pc2.flowWG.Add(1)
+	pc2.mu.Unlock()
+	go pc2.flowReadLoop(flow2)
+	<-entered
+	time.Sleep(10 * time.Millisecond)
+	_ = pc2.Close()
+}
+
+func TestWriteToAddrPortTimeoutNoDataRaceOrStaleResult(t *testing.T) {
+	target := netip.MustParseAddrPort("1.1.1.1:53")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstErr := errors.New("stale-abandoned-error")
+
+	var callNum atomic.Int32
+	str := &mockDatagramStream{
+		recvFn: func(ctx context.Context) ([]byte, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		sendFn: func(b []byte) error {
+			if callNum.Add(1) == 1 {
+				close(firstStarted)
+				<-releaseFirst
+				// Read b after timeout to catch any data race with pc.wbuf reuse/nil.
+				_ = len(b)
+				return firstErr
+			}
+			return nil
+		},
+	}
+
+	pc := &packetConn{
+		ctx:    ctx,
+		cancel: cancel,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg, 4),
+	}
+	flow1 := &udpFlow{target: target, udpAddr: net.UDPAddrFromAddrPort(target), str: str}
+	pc.flows[target] = flow1
+
+	_ = pc.SetWriteDeadline(time.Now().Add(25 * time.Millisecond))
+	_, err := pc.WriteToAddrPort([]byte("slow-first"), target)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("first WriteToAddrPort err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	<-firstStarted
+
+	// Reinstall a flow (since timeout dropped flow1) and release the abandoned goroutine.
+	flow2 := &udpFlow{target: target, udpAddr: net.UDPAddrFromAddrPort(target), str: str}
+	pc.mu.Lock()
+	pc.flows[target] = flow2
+	pc.mu.Unlock()
+	close(releaseFirst)
+	time.Sleep(15 * time.Millisecond)
+
+	// Next write with a generous deadline must NOT receive firstErr.
+	_ = pc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if n, err := pc.WriteToAddrPort([]byte("second-ok"), target); err != nil || n != len("second-ok") {
+		t.Fatalf("second WriteToAddrPort = (%d, %v), want (%d, nil)", n, err, len("second-ok"))
+	}
+}
+
+type trackingPacketConn struct {
+	net.PacketConn
+	closed atomic.Bool
+	once   sync.Once
+}
+
+func (c *trackingPacketConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.closed.Store(true)
+		err = c.PacketConn.Close()
+	})
+	return err
+}
+
+func TestClientCloseReleasesCustomPacketConnUnderlay(t *testing.T) {
+	proxyAddr := startH3Proxy(t)
+	var tracked *trackingPacketConn
+	client, err := NewClient(proxyAddr, "masque.test", true, WithPacketConnDialer(func(ctx context.Context, addr string) (net.PacketConn, error) {
+		raw, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+		if err != nil {
+			return nil, err
+		}
+		tracked = &trackingPacketConn{PacketConn: raw}
+		return tracked, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := client.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	_ = conn.Close()
+
+	if tracked == nil {
+		t.Fatal("custom PacketConn dialer was not invoked")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("client.Close did not close the custom PacketConn underlay")
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/daeuniverse/quic-go"
@@ -272,6 +273,12 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	stopServerCancel := context.AfterFunc(s.ctx, cancel)
+	defer stopServerCancel()
+	stopWake := context.AfterFunc(ctx, func() {
+		_ = up.SetReadDeadline(time.Now())
+	})
+	defer stopWake()
 	// When the relay is done, finish the stream in both directions. Without
 	// this a client that only resets its send side would leave the stream
 	// open here for good, permanently occupying a slot in
@@ -286,6 +293,9 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 	if r, ok := str.(interface{ ReleaseDatagram([]byte) }); ok {
 		release = r.ReleaseDatagram
 	}
+
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
 
 	// Client -> target: HTTP datagrams carry a context id (0) prefix.
 	go func() {
@@ -307,33 +317,35 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 		}
 	}()
 
-	// Target -> client. The socket read is bounded so Close can unblock it;
-	// idleTimeout is enforced by tracking the last activity time.
-	lastActive := time.Now()
-	buf := make([]byte, 65536)
+	// Target -> client. The socket read is woken immediately via stopWake when
+	// the client stream or server shuts down, and bounded by udpPollInterval so
+	// idleTimeout is enforced cleanly.
+	buf := make([]byte, 1+65536)
+	buf[0] = 0 // RFC 9298 context ID 0
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := up.SetReadDeadline(time.Now().Add(udpPollInterval)); err != nil {
 			return
 		}
-		n, err := up.Read(buf)
+		n, err := up.Read(buf[1:])
 		if n > 0 {
-			lastActive = time.Now()
-			dgram := append(quicvarint.Append(nil, 0), buf[:n]...)
-			if err := str.SendDatagram(dgram); err != nil {
+			lastActive.Store(time.Now().UnixNano())
+			if err := str.SendDatagram(buf[:1+n]); err != nil {
 				return
 			}
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				select {
-				case <-s.ctx.Done():
+				if ctx.Err() != nil {
 					return
-				default:
 				}
-				if time.Since(lastActive) > s.conf.IdleTimeout {
+				if time.Since(time.Unix(0, lastActive.Load())) > s.conf.IdleTimeout {
 					return
 				}
 				continue

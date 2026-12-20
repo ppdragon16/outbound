@@ -133,6 +133,12 @@ func (f *udpFlow) destroy() {
 	f.str.CancelWrite(0)
 }
 
+func (f *udpFlow) releaseBuf(b []byte) {
+	if f.release != nil {
+		f.release(b)
+	}
+}
+
 // openFlow establishes a CONNECT-UDP tunnel toward raddr.
 func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, error) {
 	str, rsp, err := c.openConnectStream(ctx, "CONNECT-UDP", func() *http.Request {
@@ -154,6 +160,7 @@ func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, 
 		return nil, err
 	}
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+		str.CancelRead(0)
 		str.CancelWrite(0)
 		return nil, fmt.Errorf("masque: CONNECT-UDP rejected: %s", rsp.Status)
 	}
@@ -174,6 +181,7 @@ type packetConn struct {
 	mu     sync.Mutex
 	flows  map[netip.AddrPort]*udpFlow
 	closed bool
+	flowWG sync.WaitGroup
 
 	readCh chan datagramMsg
 	ctx    context.Context
@@ -215,6 +223,9 @@ func (pc *packetConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 }
 
 func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
+	if pc.ctx.Err() != nil {
+		return 0, nil, errMasqueClosed
+	}
 	var timeout <-chan time.Time
 	if d := pc.readDeadline.Load(); d != 0 {
 		deadline := time.Unix(0, d)
@@ -225,6 +236,7 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 			pc.rtimer.Reset(time.Until(deadline))
 		}
 		timeout = pc.rtimer.C
+		defer stopAndDrain(pc.rtimer)
 	}
 	select {
 	case d, ok := <-pc.readCh:
@@ -239,8 +251,8 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 	case <-timeout:
 		return 0, nil, os.ErrDeadlineExceeded
 	case <-pc.ctx.Done():
-		// Cancel does not close readCh, so wake the reader here instead of
-		// leaving it blocked on a dead conn.
+		// Close cancels ctx rather than closing readCh (concurrent flowReadLoop
+		// senders would panic on a closed channel), so wake the reader here.
 		return 0, nil, errMasqueClosed
 	}
 }
@@ -278,6 +290,7 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if len(p) > maxDatagramSize {
 		return 0, fmt.Errorf("masque: datagram exceeds %d bytes", maxDatagramSize)
 	}
+	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	pc.writeMu.Lock()
 	defer pc.writeMu.Unlock()
 
@@ -291,6 +304,7 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	pc.wbuf = append(pc.wbuf, p...)
 
 	var timeout <-chan time.Time
+	var res chan error
 	if d := pc.writeDeadline.Load(); d != 0 {
 		deadline := time.Unix(0, d)
 		if pc.wtimer == nil {
@@ -300,15 +314,16 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 			pc.wtimer.Reset(time.Until(deadline))
 		}
 		timeout = pc.wtimer.C
+		defer stopAndDrain(pc.wtimer)
 		if pc.wres == nil {
 			pc.wres = make(chan error, 1)
 		}
-		// Drop the result of an earlier abandoned write, if any.
-		select {
-		case <-pc.wres:
-		default:
-		}
-		go func() { pc.wres <- flow.str.SendDatagram(pc.wbuf) }()
+		res = pc.wres
+		// Pass wbuf and res by value so abandoning on timeout (which nils
+		// pc.wbuf and pc.wres) never races with or receives stale errors from
+		// the in-flight sender goroutine.
+		buf := pc.wbuf
+		go func(buf []byte, res chan<- error) { res <- flow.str.SendDatagram(buf) }(buf, res)
 	}
 
 	// Send without a deadline inline; with one, race the send against the
@@ -319,19 +334,24 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 		sendErr = flow.str.SendDatagram(pc.wbuf)
 	} else {
 		select {
-		case err := <-pc.wres:
+		case err := <-res:
 			sendErr = err
 		case <-timeout:
 			sendErr = os.ErrDeadlineExceeded
-			// The abandoned sender still references wbuf; force the next
-			// write onto a fresh buffer instead of racing it.
+			// The abandoned sender still owns buf and res; force the next
+			// write onto fresh allocations instead of racing them.
 			pc.wbuf = nil
+			pc.wres = nil
+		case <-pc.ctx.Done():
+			sendErr = errMasqueClosed
+			pc.wbuf = nil
+			pc.wres = nil
 		}
 	}
 	if sendErr == nil {
 		return len(p), nil
 	}
-	pc.dropFlow(addr)
+	pc.dropFlow(flow)
 	var tooLarge *quic.DatagramTooLargeError
 	if errors.As(sendErr, &tooLarge) {
 		// The budget is min(peer's max_datagram_frame_size, the current
@@ -341,7 +361,7 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 		// setting) instead of guessing.
 		return 0, fmt.Errorf("masque: datagram of %d bytes exceeds the tunnel budget of %d bytes (budget grows as QUIC path MTU discovery completes; measure the path before raising the link's mtu=)", len(p), tooLarge.MaxDataLen-2)
 	}
-	if errors.Is(sendErr, os.ErrDeadlineExceeded) {
+	if errors.Is(sendErr, os.ErrDeadlineExceeded) || errors.Is(sendErr, errMasqueClosed) {
 		return 0, sendErr
 	}
 	return 0, fmt.Errorf("masque: send datagram: %w", sendErr)
@@ -383,6 +403,7 @@ func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
 		return existing, nil
 	}
 	pc.flows[raddr] = flow
+	pc.flowWG.Add(1)
 	pc.mu.Unlock()
 
 	go pc.flowReadLoop(flow)
@@ -391,21 +412,22 @@ func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
 
 // flowReadLoop pumps HTTP datagrams from one CONNECT-UDP stream.
 func (pc *packetConn) flowReadLoop(flow *udpFlow) {
+	defer pc.flowWG.Done()
 	for {
 		buf, err := flow.str.ReceiveDatagram(pc.ctx)
 		if err != nil {
-			pc.dropFlow(flow.target)
+			pc.dropFlow(flow)
 			return
 		}
 		contextID, consumed, err := quicvarint.Parse(buf)
 		if err != nil {
-			flow.release(buf)
-			pc.dropFlow(flow.target)
+			flow.releaseBuf(buf)
+			pc.dropFlow(flow)
 			return
 		}
 		if contextID != 0 || len(buf) == consumed {
 			// Unknown context (RFC 9298: drop, not fail) or empty payload.
-			flow.release(buf)
+			flow.releaseBuf(buf)
 			continue
 		}
 		// Hand the pooled buffer to the reader, who releases it after copying
@@ -414,16 +436,20 @@ func (pc *packetConn) flowReadLoop(flow *udpFlow) {
 		select {
 		case pc.readCh <- msg:
 		case <-pc.ctx.Done():
-			flow.release(buf)
+			flow.releaseBuf(buf)
 			return
 		}
 	}
 }
 
-func (pc *packetConn) dropFlow(key netip.AddrPort) {
+func (pc *packetConn) dropFlow(flow *udpFlow) {
 	pc.mu.Lock()
-	flow, ok := pc.flows[key]
-	delete(pc.flows, key)
+	cur, ok := pc.flows[flow.target]
+	if ok && cur == flow {
+		delete(pc.flows, flow.target)
+	} else {
+		ok = false
+	}
 	pc.mu.Unlock()
 	if ok {
 		flow.destroy()
@@ -469,12 +495,27 @@ func (pc *packetConn) Close() error {
 	}
 	pc.flows = make(map[netip.AddrPort]*udpFlow)
 	pc.mu.Unlock()
+
+	// Cancel ctx first so any flowReadLoop blocked on readCh or ReceiveDatagram
+	// exits without ever hitting a closed channel.
+	pc.cancel()
 	for _, f := range flows {
 		f.destroy()
 	}
-	pc.cancel()
-	close(pc.readCh)
-	return nil
+	pc.flowWG.Wait()
+
+	// All producers have exited: drain any remaining buffered datagrams and
+	// return their pooled http3 buffers.
+	for {
+		select {
+		case msg := <-pc.readCh:
+			if msg.release != nil {
+				msg.release(msg.data)
+			}
+		default:
+			return nil
+		}
+	}
 }
 
 var errMasqueClosed = errors.New("masque: packet conn closed")

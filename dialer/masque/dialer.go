@@ -29,8 +29,9 @@ type Dialer struct {
 	strict            bool
 	bandwidth         uint64
 
-	mu  sync.Mutex
-	ins *masque.Client
+	mu     sync.Mutex
+	ins    *masque.Client
+	closed bool
 }
 
 // NewDialer returns a MASQUE dialer. sni is the TLS SNI (empty = proxy
@@ -62,10 +63,16 @@ func NewDialer(parent netproxy.Dialer, addr, sni string, allowInsecure, preferV2
 func (d *Dialer) client() (*masque.Client, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, net.ErrClosed
+	}
 	if d.ins != nil {
 		return d.ins, nil
 	}
 	opts := []masque.Option{masque.WithQuicV2(d.preferV2)}
+	if d.ParentDialer != nil {
+		opts = append(opts, masque.WithPacketConnDialer(d.ParentDialer.ListenPacket))
+	}
 	if d.zeroRTT {
 		opts = append(opts, masque.WithZeroRTT())
 	}
@@ -117,4 +124,43 @@ func (d *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketCo
 		return nil, err
 	}
 	return client.ListenPacket(ctx)
+}
+
+// Disconnect closes the shared MASQUE client (QUIC/H3 connection and underlay
+// UDP socket) and forwards Disconnect to the parent dialer if present.
+func (d *Dialer) Disconnect() error {
+	d.mu.Lock()
+	d.closed = true
+	ins := d.ins
+	d.ins = nil
+	d.mu.Unlock()
+
+	var err error
+	if ins != nil {
+		err = ins.Close()
+	}
+	if d.ParentDialer != nil {
+		if perr := d.ParentDialer.Disconnect(); err == nil {
+			err = perr
+		}
+	}
+	return err
+}
+
+// Alive reports whether this dialer and its parent (if any) are still usable.
+func (d *Dialer) Alive() bool {
+	d.mu.Lock()
+	closed := d.closed
+	ins := d.ins
+	d.mu.Unlock()
+	if closed {
+		return false
+	}
+	if ins != nil && !ins.Alive() {
+		return false
+	}
+	if d.ParentDialer != nil {
+		return d.ParentDialer.Alive()
+	}
+	return true
 }

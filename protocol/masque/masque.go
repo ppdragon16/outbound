@@ -97,9 +97,10 @@ type Client struct {
 	// qconn is the QUIC connection behind conn, kept so a connection that
 	// died (idle timeout, server restart, path change) can be detected and
 	// replaced instead of being handed out for every later dial.
-	qconn  quic.Connection
-	closed bool
-	alive  atomic.Bool
+	qconn         quic.Connection
+	closeUnderlay func()
+	closed        bool
+	alive         atomic.Bool
 }
 
 // dialQuicConfig returns a per-connection quic.Config clone with a fresh
@@ -252,12 +253,13 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		if c.qconn == nil || c.qconn.Context().Err() == nil {
 			return c.conn, nil
 		}
-		// The cached connection is gone: drop it and dial a fresh one. Keeping
-		// it would fail every subsequent dial.
-		c.conn, c.qconn = nil, nil
+		// The cached connection is gone: drop it and release its transport/socket
+		// before dialing a fresh one. Keeping it would fail every subsequent dial.
+		c.releaseConnLocked()
 	}
 	var qconn quic.Connection
 	var quicConf *quic.Config
+	var closeUnderlay func()
 	if c.dialUDP != nil {
 		pconn, err := c.dialUDP(ctx, c.addr)
 		if err != nil {
@@ -265,7 +267,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		}
 		udpAddr, err := direct.ResolveUDPAddr(c.addr)
 		if err != nil {
-			pconn.Close()
+			_ = pconn.Close()
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}
 		quicConf = c.dialQuicConfig(udpAddr)
@@ -276,9 +278,15 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 			qconn, err = qt.Dial(ctx, udpAddr, c.tlsConf, quicConf)
 		}
 		if err != nil {
-			pconn.Close()
+			_ = qt.Close()
+			_ = pconn.Close()
 			return nil, fmt.Errorf("masque: dial quic: %w", err)
 		}
+		closeUnderlay = sync.OnceFunc(func() {
+			_ = qt.Close()
+			_ = pconn.Close()
+		})
+		context.AfterFunc(qconn.Context(), closeUnderlay)
 	} else {
 		// Resolve the proxy ourselves instead of leaving it to quic.DialAddr,
 		// so the lookup uses the dae mark and the configured fallback resolver
@@ -305,7 +313,19 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 	}
 	c.conn = transport.NewClientConn(qconn)
 	c.qconn = qconn
+	c.closeUnderlay = closeUnderlay
 	return c.conn, nil
+}
+
+// releaseConnLocked clears the cached H3/QUIC connection and tears down any
+// caller-supplied underlay transport/socket. Must be called with c.mu held.
+func (c *Client) releaseConnLocked() {
+	c.conn = nil
+	c.qconn = nil
+	if c.closeUnderlay != nil {
+		c.closeUnderlay()
+		c.closeUnderlay = nil
+	}
 }
 
 // dropDeadConn clears the cached connection when its QUIC connection is gone
@@ -317,7 +337,7 @@ func (c *Client) dropDeadConn() bool {
 	if c.qconn == nil || c.qconn.Context().Err() == nil {
 		return false
 	}
-	c.conn, c.qconn = nil, nil
+	c.releaseConnLocked()
 	return true
 }
 
@@ -368,11 +388,13 @@ func (c *Client) tryConnectStream(ctx context.Context, op string, req func() *ht
 		return nil, nil, err
 	}
 	if err := str.SendRequestHeader(req()); err != nil {
+		str.CancelRead(0)
 		str.CancelWrite(0)
 		return nil, nil, fmt.Errorf("masque: send %s: %w", op, err)
 	}
 	rsp, err := str.ReadResponse()
 	if err != nil {
+		str.CancelRead(0)
 		str.CancelWrite(0)
 		return nil, nil, fmt.Errorf("masque: read %s response: %w", op, err)
 	}
@@ -396,7 +418,7 @@ func (c *Client) abandonEarlyData(err error) bool {
 	c.zeroRTT = false
 	if c.conn != nil {
 		_ = c.conn.CloseWithError(0, "0-RTT rejected")
-		c.conn, c.qconn = nil, nil
+		c.releaseConnLocked()
 	}
 	return true
 }
@@ -423,6 +445,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			return nil, err
 		}
 		if err := str.SendRequestHeader(req()); err != nil {
+			str.CancelRead(0)
 			str.CancelWrite(0)
 			return nil, fmt.Errorf("masque: send CONNECT: %w", err)
 		}
@@ -438,6 +461,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+		str.CancelRead(0)
 		str.CancelWrite(0)
 		return nil, fmt.Errorf("masque: CONNECT rejected: %s", rsp.Status)
 	}
@@ -467,7 +491,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	}, nil
 }
 
-// Close tears down the shared H3 connection (if any).
+// Close tears down the shared H3 connection and its underlay transport/socket.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -476,10 +500,12 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	c.alive.Store(false)
+	var err error
 	if c.conn != nil {
-		return c.conn.CloseWithError(0, "client closed")
+		err = c.conn.CloseWithError(0, "client closed")
 	}
-	return nil
+	c.releaseConnLocked()
+	return err
 }
 
 // Alive reports whether the client is usable.
