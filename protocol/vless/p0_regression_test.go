@@ -1,0 +1,159 @@
+package vless
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/vmess"
+)
+
+type memConn struct {
+	r *bytes.Buffer
+	w *bytes.Buffer
+}
+
+func (c *memConn) Read(p []byte) (int, error)         { return c.r.Read(p) }
+func (c *memConn) Write(p []byte) (int, error)        { return c.w.Write(p) }
+func (c *memConn) Close() error                       { return nil }
+func (c *memConn) LocalAddr() net.Addr                { return nil }
+func (c *memConn) RemoteAddr() net.Addr               { return nil }
+func (c *memConn) SetDeadline(time.Time) error        { return nil }
+func (c *memConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *memConn) SetWriteDeadline(time.Time) error   { return nil }
+
+// TestNewConnXUDPSkipsLocalDNSResolution verifies XUDP (flow == XRV) does not
+// perform local DNS resolution for the target hostname.
+func TestNewConnXUDPSkipsLocalDNSResolution(t *testing.T) {
+	mc := &memConn{r: bytes.NewBuffer(nil), w: bytes.NewBuffer(nil)}
+	c, err := NewConn(mc, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeDomain,
+				Hostname: "nonexistent.invalid",
+				Port:     53,
+			},
+			Network: "udp",
+		},
+		Flow: XRV,
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn for XUDP failed (attempted local DNS?): %v", err)
+	}
+	_ = c.Close()
+}
+
+// TestConnUDPReadRespectsFrameBoundary verifies non-XRV UDP Conn.Read reads
+// exactly one length-prefixed datagram per call and drains oversized frames.
+func TestConnUDPReadRespectsFrameBoundary(t *testing.T) {
+	var wire bytes.Buffer
+	// Response header: version=0, addonsLen=0
+	wire.Write([]byte{0x00, 0x00})
+	// Two back-to-back length-prefixed UDP packets.
+	for _, pkt := range [][]byte{[]byte("pkt-one"), []byte("packet-two-longer")} {
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(pkt)))
+		wire.Write(hdr[:])
+		wire.Write(pkt)
+	}
+
+	mc := &memConn{r: &wire, w: bytes.NewBuffer(nil)}
+	c, err := NewConn(mc, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     53,
+			},
+			Network: "udp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	defer c.Close()
+
+	buf := make([]byte, 64)
+	n, err := c.Read(buf)
+	if err != nil || string(buf[:n]) != "pkt-one" {
+		t.Fatalf("first Read = (%q, %v), want (%q, nil)", buf[:n], err, "pkt-one")
+	}
+
+	// Undersized buffer drops the datagram cleanly and keeps stream aligned.
+	n, err = c.Read(make([]byte, 4))
+	if n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("short Read = (%d, %v), want (0, ErrShortBuffer)", n, err)
+	}
+	var dropped *netproxy.ErrDatagramDropped
+	if !errors.As(err, &dropped) {
+		t.Fatalf("short Read err = %v, want ErrDatagramDropped", err)
+	}
+	if _, err := c.Read(buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("trailing Read = %v, want io.EOF (oversized frame drained)", err)
+	}
+}
+
+// TestConnOnceReadFailurePersists verifies that a failed ReadRespHeader does
+// not allow subsequent Read calls to bypass the error and return raw bytes.
+func TestConnOnceReadFailurePersists(t *testing.T) {
+	// Invalid VLESS response version (1 != 0) followed by raw bytes.
+	mc := &memConn{r: bytes.NewBuffer([]byte{0x01, 0x00, 'R', 'A', 'W'}), w: bytes.NewBuffer(nil)}
+	c, err := NewConn(mc, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     443,
+			},
+			Network: "tcp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	defer c.Close()
+
+	buf := make([]byte, 16)
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("first Read succeeded on bad response version, want error")
+	}
+	if n, err := c.Read(buf); err == nil || n != 0 {
+		t.Fatalf("second Read = (%d, %v), want persistent error", n, err)
+	}
+}
+
+// TestConnCloseStopsInitialFlushTimerNoRace verifies Close stops the 100ms
+// initial flush timer cleanly without racing NewConn's return value.
+func TestConnCloseStopsInitialFlushTimerNoRace(t *testing.T) {
+	mc := &memConn{r: bytes.NewBuffer(nil), w: bytes.NewBuffer(nil)}
+	c, err := NewConn(mc, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     443,
+			},
+			Network: "tcp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if mc.w.Len() != 0 {
+		t.Fatalf("closed conn wrote %d bytes from stale flush timer", mc.w.Len())
+	}
+}

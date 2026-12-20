@@ -3,6 +3,7 @@ package vless
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 
@@ -65,6 +66,9 @@ func (c *Conn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *Conn) WriteToAddrPort(p []byte, _ netip.AddrPort) (n int, err error) {
+	if len(p) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 	// Coalesce the 2-byte length prefix and the payload into one pooled

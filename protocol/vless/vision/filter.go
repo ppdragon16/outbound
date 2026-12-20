@@ -26,6 +26,8 @@ const (
 )
 
 func (vc *Conn) FilterTLS(buffer []byte) (index int) {
+	vc.filterMu.Lock()
+	defer vc.filterMu.Unlock()
 	if vc.packetsToFilter <= 0 {
 		return 0
 	}
@@ -44,7 +46,10 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 					vc.isTLS12orAbove = true
 					if lenP-index >= 79 && vc.remainingServerHello >= 79 {
 						sessionIDLen := int(buffer[index+43])
-						vc.cipher = binary.BigEndian.Uint16(buffer[index+43+sessionIDLen+1:])
+						cipherOff := index + 43 + sessionIDLen + 1
+						if cipherOff+2 <= lenP {
+							vc.cipher = binary.BigEndian.Uint16(buffer[cipherOff:])
+						}
 					}
 				}
 			}

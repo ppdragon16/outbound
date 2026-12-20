@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -37,10 +38,13 @@ type Conn struct {
 	cmdKey              []byte
 	cachedProxyAddrIpIP netip.AddrPort
 
-	writeMutex sync.Mutex
-	readMutex  sync.Mutex
-	onceWrite  bool
-	onceRead   sync.Once
+	writeMutex  sync.Mutex
+	readMutex   sync.Mutex
+	onceWrite   bool
+	onceRead    sync.Once
+	readInitErr error
+	flushTimer  *time.Timer
+	closed      bool
 
 	addonsBytes []byte
 	readWrapper netproxy.ReadWrapper
@@ -61,6 +65,18 @@ func (c *Conn) CloseWrite() error {
 	return nil
 }
 
+// Close stops any pending initial-flush timer and closes the underlying conn.
+func (c *Conn) Close() error {
+	c.writeMutex.Lock()
+	c.closed = true
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
+	c.writeMutex.Unlock()
+	return c.Conn.Close()
+}
+
 func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err error) {
 
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
@@ -72,20 +88,12 @@ func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err erro
 		cmdKey:   key,
 	}
 	c.readWrapper = netproxy.ReadWrapper{ReadFunc: c.read}
-	if metadata.Network == "udp" {
+	if metadata.Network == "udp" && metadata.Flow != XRV {
 		proxyAddrIp, err := common.ResolveUDPAddr(net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
 		if err != nil {
 			return nil, err
 		}
 		c.cachedProxyAddrIpIP = proxyAddrIp.AddrPort()
-	}
-	if metadata.Network == "tcp" && metadata.IsClient {
-		time.AfterFunc(100*time.Millisecond, func() {
-			// avoid the situation where the server sends messages first
-			if _, err = c.Write(nil); err != nil {
-				return
-			}
-		})
 	}
 	if metadata.Flow != "" {
 		c.addonsBytes, err = proto.Marshal(&Addons{
@@ -94,6 +102,14 @@ func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err erro
 		if err != nil {
 			return nil, err
 		}
+	}
+	if metadata.Network == "tcp" && metadata.IsClient {
+		c.writeMutex.Lock()
+		c.flushTimer = time.AfterFunc(100*time.Millisecond, func() {
+			// avoid the situation where the server sends messages first
+			_, _ = c.Write(nil)
+		})
+		c.writeMutex.Unlock()
 	}
 	return c, nil
 }
@@ -139,7 +155,17 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	// logrus.Println("VLESS CONN WRITE", hex.EncodeToString(b))
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+		if len(b) > math.MaxUint16 {
+			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+		}
 		// logrus.Println("!!!", "UDP, write")
 		bLen := pool.GetBuffer(2)
 		defer pool.PutBuffer(bLen)
@@ -175,10 +201,6 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	defer c.readMutex.Unlock()
 
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		// logrus.Println("!!!", "UDP, read")
-		// defer func() {
-		// 	logrus.Println("READ", n, err)
-		// }()
 		bLen := pool.GetBuffer(2)
 		defer pool.PutBuffer(bLen)
 		if _, err = io.ReadFull(&c.readWrapper, bLen); err != nil {
@@ -186,8 +208,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		}
 		length := int(binary.BigEndian.Uint16(bLen))
 		if len(b) < length {
-			return 0, fmt.Errorf("buf size is not enough")
+			if _, discardErr := io.CopyN(io.Discard, &c.readWrapper, int64(length)); discardErr != nil {
+				return 0, discardErr
+			}
+			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 		}
+		return io.ReadFull(&c.readWrapper, b[:length])
 	}
 
 	return c.read(b)
@@ -196,17 +222,13 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 func (c *Conn) read(b []byte) (n int, err error) {
 	c.onceRead.Do(func() {
 		if c.metadata.IsClient {
-			if err = c.ReadRespHeader(); err != nil {
-				return
-			}
+			c.readInitErr = c.ReadRespHeader()
 		} else {
-			if err = c.ReadReqHeader(); err != nil {
-				return
-			}
+			c.readInitErr = c.ReadReqHeader()
 		}
 	})
-	if err != nil {
-		return 0, err
+	if c.readInitErr != nil {
+		return 0, c.readInitErr
 	}
 	return c.Conn.Read(b)
 }

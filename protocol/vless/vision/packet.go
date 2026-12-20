@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 
@@ -74,46 +75,60 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // |   Length Data     |     Payload      |
 // +-------------------+-------------------+
 func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
-	// Read frame length (2 bytes)
+	// Loop rather than recurse: a stream of KeepAlive or option-less frames
+	// would otherwise grow the stack unboundedly.
 	var frameLengthBytes [2]byte
-	if _, err = io.ReadFull(c.Conn, frameLengthBytes[:]); err != nil {
-		return 0, netip.AddrPort{}, err
-	}
-	frameLength := binary.BigEndian.Uint16(frameLengthBytes[:])
-
-	// Read frame header (4 bytes)
 	var frameHeaderBytes [4]byte
-	if _, err = io.ReadFull(c.Conn, frameHeaderBytes[:]); err != nil {
-		return 0, netip.AddrPort{}, err
-	}
+	for {
+		addr = netip.AddrPort{}
 
-	switch frameHeaderBytes[2] {
-	case 0x01:
-		return 0, netip.AddrPort{}, fmt.Errorf("unexpected frame new")
-	case 0x02:
-		// Keep
-		if frameLength > 4 {
-			addrData := pool.GetBuffer(int(frameLength - 4))
-			if _, err = io.ReadFull(c.Conn, addrData); err != nil {
-				pool.PutBuffer(addrData)
-				return 0, netip.AddrPort{}, err
-			}
-			addr, err = ReadPacketAddr(addrData)
-			pool.PutBuffer(addrData)
-			if err != nil {
-				return 0, netip.AddrPort{}, err
-			}
+		// Read frame length (2 bytes)
+		if _, err = io.ReadFull(c.Conn, frameLengthBytes[:]); err != nil {
+			return 0, netip.AddrPort{}, err
 		}
-	case 0x03:
-		return 0, netip.AddrPort{}, io.EOF
-	case 0x04:
-		// KeepAlive
-	default:
-		return 0, netip.AddrPort{}, fmt.Errorf("unsupported frame header: %x", frameHeaderBytes[2])
-	}
+		frameLength := binary.BigEndian.Uint16(frameLengthBytes[:])
+		if frameLength < 4 {
+			return 0, netip.AddrPort{}, fmt.Errorf("invalid vision packet frame length: %d", frameLength)
+		}
 
-	if frameHeaderBytes[3]&1 != 1 {
-		return c.ReadFromAddrPort(p)
+		// Read frame header (4 bytes)
+		if _, err = io.ReadFull(c.Conn, frameHeaderBytes[:]); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
+
+		switch frameHeaderBytes[2] {
+		case 0x01:
+			return 0, netip.AddrPort{}, fmt.Errorf("unexpected frame new")
+		case 0x02:
+			// Keep
+			if frameLength > 4 {
+				addrData := pool.GetBuffer(int(frameLength - 4))
+				if _, err = io.ReadFull(c.Conn, addrData); err != nil {
+					pool.PutBuffer(addrData)
+					return 0, netip.AddrPort{}, err
+				}
+				addr, err = ReadPacketAddr(addrData)
+				pool.PutBuffer(addrData)
+				if err != nil {
+					return 0, netip.AddrPort{}, err
+				}
+			}
+		case 0x03:
+			return 0, netip.AddrPort{}, io.EOF
+		case 0x04:
+			// KeepAlive: drain any trailing metadata bytes so framing stays aligned.
+			if frameLength > 4 {
+				if _, err = io.CopyN(io.Discard, c.Conn, int64(frameLength-4)); err != nil {
+					return 0, netip.AddrPort{}, err
+				}
+			}
+		default:
+			return 0, netip.AddrPort{}, fmt.Errorf("unsupported frame header: %x", frameHeaderBytes[2])
+		}
+
+		if frameHeaderBytes[3]&1 == 1 {
+			break
+		}
 	}
 
 	// Read length and payload
@@ -167,6 +182,11 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
 	dataLen := len(p)
+	if dataLen > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	pc.muWrite.Lock()
+	defer pc.muWrite.Unlock()
 	prefix, err := pc.prefixPacketFromAddrPort(ap)
 	if err != nil {
 		return 0, err
@@ -211,8 +231,8 @@ func (pc *PacketConn) prefixPacketFromAddrPort(address netip.AddrPort) ([]byte, 
 }
 
 func IPAddrToPacketAddrLength(addr netip.AddrPort) int {
-	nip, ok := netip.AddrFromSlice(addr.Addr().AsSlice())
-	if !ok {
+	nip := addr.Addr().Unmap()
+	if !nip.IsValid() {
 		return 0
 	}
 
@@ -224,8 +244,8 @@ func IPAddrToPacketAddrLength(addr netip.AddrPort) int {
 }
 
 func PutPacketAddr(src []byte, addr netip.AddrPort) error {
-	nip, ok := netip.AddrFromSlice(addr.Addr().AsSlice())
-	if !ok {
+	nip := addr.Addr().Unmap()
+	if !nip.IsValid() {
 		return errors.New("invalid IP")
 	}
 
@@ -243,14 +263,26 @@ func PutPacketAddr(src []byte, addr netip.AddrPort) error {
 }
 
 func ReadPacketAddr(p []byte) (addr netip.AddrPort, err error) {
+	if len(p) < 4 {
+		return netip.AddrPort{}, fmt.Errorf("packet address too short: %d", len(p))
+	}
 	p = p[1:]
 	port := binary.BigEndian.Uint16(p[0:2])
 	ipType := p[2]
 	ip := p[3:]
-	if ipType == 1 {
+	switch ipType {
+	case 1:
+		if len(ip) < 4 {
+			return netip.AddrPort{}, fmt.Errorf("truncated IPv4 packet address: %d bytes", len(ip))
+		}
 		ip = ip[:4]
-	} else {
+	case 3:
+		if len(ip) < 16 {
+			return netip.AddrPort{}, fmt.Errorf("truncated IPv6 packet address: %d bytes", len(ip))
+		}
 		ip = ip[:16]
+	default:
+		return netip.AddrPort{}, fmt.Errorf("unsupported packet address type: %d", ipType)
 	}
 	ipAddr, ok := netip.AddrFromSlice(ip)
 	if !ok {

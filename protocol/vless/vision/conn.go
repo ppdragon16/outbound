@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"reflect"
 	"sync"
@@ -106,8 +107,9 @@ type Conn struct {
 	toWriteDirect              bool
 	toReadDirect               bool
 
-	muWrite sync.Mutex
-	muRead  sync.Mutex
+	filterMu sync.Mutex // guards packetsToFilter, isTLS, isTLS12orAbove, enableXTLS, cipher, remainingServerHello
+	muWrite  sync.Mutex
+	muRead   sync.Mutex
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
@@ -164,49 +166,78 @@ func isTCPConnUnixConn(conn any) bool {
 // getUnderlayTCPConnUnixConn gets the underlay TCPConn and UnixConn.
 // Use it carefully!
 func getUnderlayTCPConnUnixConn(conn any) (any, bool) {
-	// log.Printf("Type: %T", conn)
+	if conn == nil {
+		return nil, false
+	}
 	val := reflect.ValueOf(conn)
 	for {
+		if !val.IsValid() || !val.CanInterface() {
+			return conn, false
+		}
 		if isTCPConnUnixConn(val.Interface()) {
-			// log.Printf("Type: %T", val.Interface())
 			return val.Interface(), true
 		}
 		val = reflect.Indirect(val)
-		if val = val.FieldByName("Conn"); val.IsZero() {
-			// log.Printf("Unexpected type: %T", val.Interface())
+		if !val.IsValid() || val.Kind() != reflect.Struct {
 			return conn, false
 		}
+		field := val.FieldByName("Conn")
+		if !field.IsValid() || field.IsZero() || !field.CanInterface() {
+			return conn, false
+		}
+		val = field
 	}
+}
+
+func (vc *Conn) isDirectRead() bool {
+	vc.muRead.Lock()
+	direct := vc.reader != nil && vc.reader.directRead
+	vc.muRead.Unlock()
+	return direct
 }
 
 // WriteTo implements io.WriterTo.
 func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
-	if !vc.reader.directRead {
+	if !vc.isDirectRead() {
 		b := pool.GetBuffer(4096)
 		for {
-			_n, err := vc.Read(b)
-			if err != nil {
-				pool.PutBuffer(b)
-				return n, err
+			_n, rerr := vc.Read(b)
+			if _n > 0 {
+				nw, werr := w.Write(b[:_n])
+				n += int64(nw)
+				if werr != nil {
+					pool.PutBuffer(b)
+					return n, werr
+				}
 			}
-			if _, err = w.Write(b[:_n]); err != nil {
+			if rerr != nil {
 				pool.PutBuffer(b)
-				return n, err
+				if errors.Is(rerr, io.EOF) {
+					return n, nil
+				}
+				return n, rerr
 			}
-			n += int64(_n)
-			if vc.reader.directRead {
+			if vc.isDirectRead() {
 				pool.PutBuffer(b)
 				break
 			}
 		}
 	}
 	// It is safe to get the TCPConn here, because directRead == true.
-	conn, _ := getUnderlayTCPConnUnixConn(vc.Conn)
-	// w is *sniffing.ConnSniffer.
-	// It is safe to get the TCPConn here, because we are downloading something and sniffing is over.
-	w_, _ := getUnderlayTCPConnUnixConn(w)
-	_n, err := conn.(io.WriterTo).WriteTo(w_.(io.Writer))
-	// log.Println("Read", n, _n)
+	conn, ok := getUnderlayTCPConnUnixConn(vc.Conn)
+	if ok {
+		if wt, ok := conn.(io.WriterTo); ok {
+			w_, _ := getUnderlayTCPConnUnixConn(w)
+			dst := w
+			if unwrapped, ok := w_.(io.Writer); ok {
+				dst = unwrapped
+			}
+			_n, err := wt.WriteTo(dst)
+			n += _n
+			return n, err
+		}
+	}
+	_n, err := io.Copy(w, vc.Conn)
 	n += _n
 	return n, err
 }
@@ -277,7 +308,6 @@ func (vc *Conn) read(b []byte) (int, error) {
 					"refusing to corrupt the stream")
 			}
 			n := 0
-			needReturn := false
 			if vc.input != nil {
 				if vc.input.Len() > 0 {
 					_n, err := vc.input.Read(b)
@@ -287,7 +317,6 @@ func (vc *Conn) read(b []byte) (int, error) {
 					n += _n
 				}
 				if vc.input.Len() == 0 {
-					needReturn = true
 					vc.input = nil
 				} else { // buffer is full
 					return len(b), nil
@@ -301,7 +330,6 @@ func (vc *Conn) read(b []byte) (int, error) {
 					}
 					n += _n
 				}
-				needReturn = true
 				if vc.rawInput.Len() == 0 {
 					vc.rawInput = nil
 				}
@@ -310,7 +338,7 @@ func (vc *Conn) read(b []byte) (int, error) {
 				vc.toReadDirect = true
 				vc.reader.directRead = true
 			}
-			if needReturn {
+			if n > 0 {
 				return n, nil
 			}
 			// Nothing buffered to hand back: continue with a direct read.
@@ -372,7 +400,7 @@ func (vc *Conn) write(p []byte) (err error) {
 		longPadding := len(p) == 0
 		if len(p) != 0 {
 			vc.FilterTLS(p)
-			longPadding = vc.isTLS
+			longPadding = vc.filterSnapshot().isTLS
 		}
 		if err = writePadding(vc.writer, p, commandPaddingContinue, vc.userUUID, longPadding); err != nil {
 			return err
@@ -403,10 +431,11 @@ func (vc *Conn) write(p []byte) (err error) {
 		if p2 != nil {
 			vc.FilterTLS(p2)
 		}
-		if !vc.isTLS {
+		fs := vc.filterSnapshot()
+		if !fs.isTLS {
 			// disable XTLS
 			vc.writeFilterApplicationData = false
-			vc.packetsToFilter = 0
+			vc.stopFilter()
 			if err = writePadding(vc.writer, p, commandPaddingEnd, nil, false); err != nil {
 				return err
 			}
@@ -417,25 +446,25 @@ func (vc *Conn) write(p []byte) (err error) {
 		}
 
 		endCommand := commandPaddingEnd
-		if vc.enableXTLS {
+		if fs.enableXTLS {
 			endCommand = commandPaddingDirect
 		}
 		startsWithAppData := func(b []byte) bool {
 			return len(b) >= 6 && bytes.Equal(b[:3], tlsApplicationDataStart)
 		}
-		finishEarlyForLegacyTLS := !vc.isTLS12orAbove && vc.packetsToFilter <= 1
+		finishEarlyForLegacyTLS := !fs.isTLS12orAbove && fs.packetsToFilter <= 1
 
 		if p2 == nil {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				vc.toWriteDirect = vc.enableXTLS
+				vc.toWriteDirect = fs.enableXTLS
 				vc.writeFilterApplicationData = false
 				err = writePadding(vc.writer, p, endCommand, nil, true)
 			case finishEarlyForLegacyTLS:
 				vc.writeFilterApplicationData = false
-				err = writePadding(vc.writer, p, commandPaddingEnd, nil, vc.isTLS)
+				err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS)
 			default:
-				err = writePadding(vc.writer, p, commandPaddingContinue, nil, vc.isTLS)
+				err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS)
 			}
 			if vc.toWriteDirect {
 				vc.writer.writeDirect = true
@@ -443,7 +472,7 @@ func (vc *Conn) write(p []byte) (err error) {
 		} else {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				vc.toWriteDirect = vc.enableXTLS
+				vc.toWriteDirect = fs.enableXTLS
 				vc.writeFilterApplicationData = false
 				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, true); err != nil {
 					return err
@@ -451,15 +480,15 @@ func (vc *Conn) write(p []byte) (err error) {
 				err = writePadding(vc.writer, p2, endCommand, nil, startsWithAppData(p2))
 			case finishEarlyForLegacyTLS:
 				vc.writeFilterApplicationData = false
-				if err = writePadding(vc.writer, p, commandPaddingEnd, nil, vc.isTLS); err != nil {
+				if err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS); err != nil {
 					return err
 				}
 				_, err = iout.WriteFull(vc.writer, p2)
 			default:
-				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, vc.isTLS); err != nil {
+				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS); err != nil {
 					return err
 				}
-				err = writePadding(vc.writer, p2, commandPaddingContinue, nil, vc.isTLS)
+				err = writePadding(vc.writer, p2, commandPaddingContinue, nil, fs.isTLS)
 			}
 			if vc.toWriteDirect {
 				vc.writer.writeDirect = true
@@ -477,6 +506,19 @@ func (vc *Conn) write(p []byte) (err error) {
 // frame instead of iout.MultiWrite splitting frames <= 4096 bytes into three
 // records. (Port of kdae 0fb28f7.)
 func writePadding(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
+	// The Vision frame header encodes contentLen as uint16. Chunk any oversized
+	// write into <= MaxUint16 frames so contentLen can never wrap on the wire.
+	for len(p) > math.MaxUint16 {
+		if err := writePaddingFrame(w, p[:math.MaxUint16], commandPaddingContinue, userUUID, longPadding); err != nil {
+			return err
+		}
+		userUUID = nil
+		p = p[math.MaxUint16:]
+	}
+	return writePaddingFrame(w, p, command, userUUID, longPadding)
+}
+
+func writePaddingFrame(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
 	prefix, suffix := ApplyPaddingFromPool(p, command, userUUID, longPadding)
 	defer pool.PutBuffer(prefix)
 	defer pool.PutBuffer(suffix)
@@ -520,10 +562,18 @@ type filterSnapshot struct {
 
 // filterSnapshot returns a consistent view of the filter state for reporting.
 func (vc *Conn) filterSnapshot() filterSnapshot {
+	vc.filterMu.Lock()
+	defer vc.filterMu.Unlock()
 	return filterSnapshot{
 		packetsToFilter: vc.packetsToFilter,
 		isTLS:           vc.isTLS,
 		isTLS12orAbove:  vc.isTLS12orAbove,
 		enableXTLS:      vc.enableXTLS,
 	}
+}
+
+func (vc *Conn) stopFilter() {
+	vc.filterMu.Lock()
+	vc.packetsToFilter = 0
+	vc.filterMu.Unlock()
 }
