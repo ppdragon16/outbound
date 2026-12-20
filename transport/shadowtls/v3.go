@@ -131,7 +131,7 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				return 0, err
 			}
-			sendAlert(c.Conn)
+			c.sendAlert()
 			return 0, err
 		}
 		switch frame[0] {
@@ -145,13 +145,13 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 				c.hmacIgnore = nil
 			}
 			if !verifyApplicationData(frame, c.hmacVerify, true) {
-				sendAlert(c.Conn)
+				c.sendAlert()
 				return 0, errors.New("shadow-tls: application data verification failed")
 			}
 			c.pending = frame[tlsHMACHeaderSize:]
 			return c.readPending(p), nil
 		default:
-			sendAlert(c.Conn)
+			c.sendAlert()
 			return 0, fmt.Errorf("shadow-tls: unexpected TLS record type: %d", frame[0])
 		}
 	}
@@ -188,6 +188,12 @@ func (c *verifiedConn) readPending(p []byte) int {
 	n := copy(p, c.pending)
 	c.pending = c.pending[n:]
 	return n
+}
+
+func (c *verifiedConn) sendAlert() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	sendAlert(c.Conn)
 }
 
 func (c *verifiedConn) Write(p []byte) (int, error) {
