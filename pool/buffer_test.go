@@ -14,11 +14,20 @@ import (
 
 func classIndex(size int) int { return sizeToClass(size) }
 
-// resetClass empties a class pool (L1 magazine, L2 ring, and byte credits) and
-// shrinks its ring back to the initial size, so tests start from a clean slate.
-func resetClass(i int) {
+// resetOneClass empties a single class pool (L1 shards, L2 ring, counters, and
+// byte credits) and shrinks its ring back to the initial size.
+func resetOneClass(i int) {
 	p := &classPools[i]
-	for p.l1.Get() != nil {
+	for s := range numL1Shards {
+		sh := &p.l1[s]
+		sh.mu.Lock()
+		for k := range sh.ptrs {
+			sh.ptrs[k] = nil
+		}
+		sh.n = 0
+		sh.lastSec = 0
+		sh.credit = 0
+		sh.mu.Unlock()
 	}
 	p.mu.Lock()
 	p.ptrs = nil
@@ -34,15 +43,17 @@ func resetClass(i int) {
 		p.shards[s].puts.Store(0)
 	}
 	p.mu.Unlock()
-	// Reset global retainedBytes and any credits held by other classes so
-	// budget assertions start from zero.
-	for j := range classPools {
-		if j == i {
-			continue
-		}
-		classPools[j].mu.Lock()
-		classPools[j].credit = 0
-		classPools[j].mu.Unlock()
+}
+
+// resetClass empties all class pools and resets global retainedBytes so every
+// test starts from a clean, deterministic budget slate.
+func resetClass(_ int) {
+	resetAllClasses()
+}
+
+func resetAllClasses() {
+	for i := range classPools {
+		resetOneClass(i)
 	}
 	retainedBytes.Store(0)
 }
@@ -1138,5 +1149,185 @@ func TestAbandonBufferSettlesAccounting(t *testing.T) {
 	PoolStats(&snap)
 	if got := snap[statsSlot[i]].Abandoned; got != before {
 		t.Fatalf("Abandoned = %d after a non-poolable cap, want %d", got, before)
+	}
+}
+
+// TestL1SurvivesRepeatedGC verifies buffers parked in L1 shards are immune to
+// GC clearing (preventing L1-empty -> L2-pop -> GC oscillation under tight
+// GOMEMLIMIT) and are still properly demoted by the TTL sweeper when idle.
+func TestL1SurvivesRepeatedGC(t *testing.T) {
+	const class = 2048
+	const count = 10 // fits comfortably inside L1 without spilling to L2
+	i := classIndex(class)
+	resetAllClasses()
+	defer resetAllClasses()
+	drainFallback(i)
+
+	// Populate L1 via public PutBuffer.
+	for range count {
+		PutBuffer(make([]byte, class))
+	}
+
+	// Trigger repeated GC cycles: L1 shards must retain every buffer.
+	for range 10 {
+		runtime.GC()
+	}
+
+	stats, budget := AllClassStats()
+	cs := stats[i]
+	if cs.Occupancy != count || cs.L1Occupancy != count || cs.L2Occupancy != 0 {
+		t.Fatalf("after 10x GC: L1=%d L2=%d total=%d, want L1=%d L2=0 total=%d",
+			cs.L1Occupancy, cs.L2Occupancy, cs.Occupancy, count, count)
+	}
+	if budget.ActualBytes != int64(count*class) {
+		t.Fatalf("ActualBytes = %d, want %d", budget.ActualBytes, count*class)
+	}
+
+	// Retrieve all count buffers: every single one must be a RingHit with 0 Alloc.
+	beforeAlloc := cs.Alloc
+	beforeRingHit := cs.RingHit
+	got := make([][]byte, count)
+	for k := range count {
+		got[k] = GetBuffer(class)
+	}
+	stats, _ = AllClassStats()
+	cs = stats[i]
+	if cs.Alloc != beforeAlloc {
+		t.Fatalf("Alloc increased by %d after GC, want 0", cs.Alloc-beforeAlloc)
+	}
+	if cs.RingHit != beforeRingHit+count {
+		t.Fatalf("RingHit delta = %d, want %d", cs.RingHit-beforeRingHit, count)
+	}
+
+	// Put them back and verify the TTL sweeper demotes idle L1 buffers and
+	// releases all retainedBytes back to 0.
+	for _, b := range got {
+		PutBuffer(b)
+	}
+	classPools[i].sweepExpired(i, time.Now().Add(2*bucketTTL))
+	stats, budget = AllClassStats()
+	if stats[i].Occupancy != 0 {
+		t.Fatalf("after L1 TTL sweep: Occupancy = %d, want 0", stats[i].Occupancy)
+	}
+	if budget.ReservedBytes != 0 || budget.ActualBytes != 0 {
+		t.Fatalf("after L1 TTL sweep: Reserved=%d Actual=%d, want 0/0",
+			budget.ReservedBytes, budget.ActualBytes)
+	}
+}
+
+// TestAllClassStatsAndBudgetInvariant verifies exact half-step class reporting
+// and the strict accounting invariant: ActualBytes + sum(CreditBytes) == ReservedBytes.
+func TestAllClassStatsAndBudgetInvariant(t *testing.T) {
+	resetAllClasses()
+	defer resetAllClasses()
+
+	// Exercise half-step classes plus standard classes, spilling past L1 into L2.
+	testSizes := []int{2048, 6144, 12288, 20480, 24576, 40960, 49152, 73728}
+	const perClass = 20
+	for _, sz := range testSizes {
+		for range perClass {
+			PutBuffer(make([]byte, sz))
+		}
+	}
+
+	stats, budget := AllClassStats()
+	if len(stats) != numClasses {
+		t.Fatalf("len(AllClassStats) = %d, want %d", len(stats), numClasses)
+	}
+	var sumActual, sumCredits int64
+	seen := make(map[int]ClassStats, len(testSizes))
+	for _, cs := range stats {
+		if cs.Occupancy != cs.L1Occupancy+cs.L2Occupancy {
+			t.Fatalf("class %dB: Occupancy=%d != L1(%d)+L2(%d)",
+				cs.Size, cs.Occupancy, cs.L1Occupancy, cs.L2Occupancy)
+		}
+		sumActual += int64(cs.Occupancy) * int64(cs.Size)
+		sumCredits += cs.CreditBytes
+		seen[cs.Size] = cs
+	}
+	for _, sz := range testSizes {
+		cs, ok := seen[sz]
+		if !ok {
+			t.Fatalf("missing exact half-step class %dB in AllClassStats", sz)
+		}
+		if cs.Occupancy != perClass {
+			t.Fatalf("class %dB: Occupancy=%d (L1=%d L2=%d), want %d",
+				sz, cs.Occupancy, cs.L1Occupancy, cs.L2Occupancy, perClass)
+		}
+	}
+	if budget.ActualBytes != sumActual {
+		t.Fatalf("budget.ActualBytes=%d != sumActual=%d", budget.ActualBytes, sumActual)
+	}
+	if budget.ReservedBytes != sumActual+sumCredits {
+		t.Fatalf("accounting mismatch: ReservedBytes=%d != Actual(%d)+Credits(%d)=%d",
+			budget.ReservedBytes, sumActual, sumCredits, sumActual+sumCredits)
+	}
+}
+
+// TestCreditReclaimUnderTightBudget verifies that idle local credits cached in
+// small classes are reclaimed when a hot class needs budget, preventing
+// premature overflow to L3.
+func TestCreditReclaimUnderTightBudget(t *testing.T) {
+	resetAllClasses()
+	defer resetAllClasses()
+
+	origBudget := poolBudgetTotal
+	// 512 KiB tight budget: small classes will reserve local credits, leaving
+	// plenty of real bytes for 32 KiB buffers only if idle credits are reclaimed.
+	poolBudgetTotal = 512 << 10
+	defer func() {
+		poolBudgetTotal = origBudget
+		resetAllClasses()
+	}()
+
+	// Touch 8 small classes (1 buffer each -> ~8 KiB actual, more in local credits).
+	smallSizes := []int{32, 64, 128, 256, 512, 1024, 2048, 4096}
+	var smallBytes int64
+	for _, sz := range smallSizes {
+		PutBuffer(make([]byte, sz))
+		smallBytes += int64(sz)
+	}
+
+	// Fill 32 KiB class to the maximum that physically fits in the remaining budget.
+	const bigClass = 32768
+	maxBig := int((poolBudgetTotal - smallBytes) / bigClass)
+	for range maxBig {
+		PutBuffer(make([]byte, bigClass))
+	}
+
+	stats, budget := AllClassStats()
+	bigStats := stats[classIndex(bigClass)]
+	if bigStats.Occupancy != maxBig {
+		t.Fatalf("32K class retained %d buffers under tight budget, want %d (Reserved=%d Actual=%d Total=%d)",
+			bigStats.Occupancy, maxBig, budget.ReservedBytes, budget.ActualBytes, budget.TotalBytes)
+	}
+	if budget.ReservedBytes > budget.TotalBytes {
+		t.Fatalf("ReservedBytes (%d) exceeded TotalBytes (%d)", budget.ReservedBytes, budget.TotalBytes)
+	}
+	var sumCredits int64
+	for _, cs := range stats {
+		sumCredits += cs.CreditBytes
+	}
+	if budget.ReservedBytes != budget.ActualBytes+sumCredits {
+		t.Fatalf("accounting mismatch after reclaim: Reserved=%d != Actual(%d)+Credits(%d)",
+			budget.ReservedBytes, budget.ActualBytes, sumCredits)
+	}
+}
+
+// TestGetPutZeroAllocs verifies steady-state GetBuffer+PutBuffer allocates
+// zero heap objects (even under -race where sync.Pool drops 25% of Puts).
+func TestGetPutZeroAllocs(t *testing.T) {
+	resetAllClasses()
+	defer resetAllClasses()
+	// Prime one buffer so the pool has a live buffer to recycle.
+	PutBuffer(GetBuffer(2048))
+
+	allocs := testing.AllocsPerRun(100, func() {
+		b := GetBuffer(2048)
+		b[0] = 42
+		PutBuffer(b)
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state GetBuffer+PutBuffer allocs = %.2f, want 0", allocs)
 	}
 }
