@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/daeuniverse/outbound/pkg/coalesce"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
 
 func init() {
@@ -134,14 +136,29 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
+		// Validate target address before checking out or dialing a session so
+		// a bad addr never leaks an idle session.
+		if _, err := socks.ParseAddr(addr); err != nil {
+			return nil, err
+		}
 		s, err := d.getSession(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if d.sessionAsConn {
-			return s.newDirectConn(addr)
+			conn, err := s.newDirectConn(addr)
+			if err != nil {
+				s.Close()
+				return nil, err
+			}
+			return conn, nil
 		}
-		return s.newStream(addr)
+		st, err := s.newStream(addr)
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		return st, nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, addr)
 		if err != nil {
@@ -157,6 +174,17 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	// Validate address before checking out a session so invalid inputs cannot
+	// leak a pooled session or open an orphaned stream.
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := netip.ParseAddrPort(addr); err != nil {
+		return nil, err
+	}
+	target := net.JoinHostPort("sp.v2.udp-over-tcp.arpa", port)
+
 	// UDP always runs on the classic stream path: packet streams rely on
 	// the run() dispatch loop for fan-in. In session-as-conn mode the
 	// pool sessions have no run loop, so UDP gets a dedicated stream-path
@@ -168,21 +196,18 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		if err != nil {
 			return nil, err
 		}
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		return s.newPacketStream(net.JoinHostPort("sp.v2.udp-over-tcp.arpa", port), addr)
+		return s.newPacketStream(target, addr)
 	}
 	s, err := d.getSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, port, err := net.SplitHostPort(addr)
+	ps, err := s.newPacketStream(target, addr)
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
-	return s.newPacketStream(net.JoinHostPort("sp.v2.udp-over-tcp.arpa", port), addr)
+	return ps, nil
 }
 
 // getStreamSession returns the dialer's dedicated UDP session, creating it
@@ -299,14 +324,19 @@ func (d *Dialer) createSessionWithRun(ctx context.Context) (*session, error) {
 		return nil, err
 	}
 	go func() {
-		for range s.closeStreamChan {
+		for {
+			select {
+			case <-s.closeStreamChan:
+			case <-s.doneCh:
+				// The session is dead. manageSession would drop it from
+				// d.sessions here; do the same so a replaced UDP session does
+				// not linger in the map.
+				d.mu.Lock()
+				delete(d.sessions, s.seq)
+				d.mu.Unlock()
+				return
+			}
 		}
-		// The chan close means the session is dead. manageSession would
-		// drop it from d.sessions here; do the same so a replaced UDP
-		// session does not linger in the map.
-		d.mu.Lock()
-		delete(d.sessions, s.seq)
-		d.mu.Unlock()
 	}()
 	go s.run()
 	s.startHeartbeat()
@@ -429,27 +459,33 @@ func (d *Dialer) replenish() {
 
 // manageSession returns the session to the idle pool each time a stream
 // closes, and removes it from the pool when the session dies (signaled by
-// closeStreamChan being closed). The for-range loop correctly handles
-// session reuse across multiple streams.
+// doneCh being closed). The loop correctly handles session reuse across
+// multiple streams without risking AB-BA deadlocks with removeStream/Disconnect.
 func (d *Dialer) manageSession(s *session, seq uint64) {
-	for range s.closeStreamChan {
-		if s.closed.Load() {
-			break
+	for {
+		select {
+		case <-s.closeStreamChan:
+			if s.closed.Load() {
+				goto dead
+			}
+			if d.minIdleSession <= 0 {
+				// Idle pool disabled: close the session as soon as it goes
+				// idle instead of pooling it.
+				s.Close()
+				goto dead
+			}
+			d.mu.Lock()
+			if d.ctx.Err() == nil && !s.closed.Load() {
+				s.idleSince = time.Now()
+				d.idleSessions[seq] = s
+			}
+			d.mu.Unlock()
+		case <-s.doneCh:
+			goto dead
 		}
-		if d.minIdleSession <= 0 {
-			// Idle pool disabled: close the session as soon as it goes
-			// idle instead of pooling it. Close trips s.closed and shuts
-			// closeStreamChan, so the loop exits and the cleanup below
-			// runs.
-			s.Close()
-			break
-		}
-		d.mu.Lock()
-		s.idleSince = time.Now()
-		d.idleSessions[seq] = s
-		d.mu.Unlock()
 	}
-	// closeStreamChan was closed → session is dead, clean up.
+dead:
+	// doneCh was closed → session is dead, clean up.
 	d.mu.Lock()
 	delete(d.idleSessions, seq)
 	delete(d.sessions, seq)
@@ -546,15 +582,24 @@ func (d *Dialer) Disconnect() error {
 	// (e.g. via update-sub): AbortConns closes the streams, but the session's
 	// idleSessions insertion happens on the manageSession goroutine, so it can
 	// race with this loop.
+	// Snapshot all live sessions under d.mu, then close outside the lock so
+	// Disconnect can never invert locks against manageSession / removeStream.
 	d.mu.Lock()
+	toClose := make([]*session, 0, len(d.sessions))
 	for seq, s := range d.sessions {
-		s.Close()
+		toClose = append(toClose, s)
 		delete(d.sessions, seq)
 	}
-	for seq := range d.idleSessions {
-		delete(d.idleSessions, seq)
-	}
+	clear(d.idleSessions)
 	d.mu.Unlock()
+
+	d.udpMu.Lock()
+	d.udpSession = nil
+	d.udpMu.Unlock()
+
+	for _, s := range toClose {
+		s.Close()
+	}
 
 	return d.StatelessDialer.Disconnect()
 }

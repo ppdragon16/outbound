@@ -29,8 +29,9 @@ type session struct {
 	// the caller's write return.
 	flusher interface{ Flush() error }
 
-	streams    map[uint32]*stream
-	streamLock sync.RWMutex
+	streams       map[uint32]*stream
+	activeStreams atomic.Int32
+	streamLock    sync.RWMutex
 
 	padding     *atomic.Pointer[paddingFactory]
 	sendPadding bool
@@ -41,6 +42,7 @@ type session struct {
 	sid             atomic.Uint32
 	closed          atomic.Bool
 	closeStreamChan chan uint32
+	doneCh          chan struct{}
 
 	heartbeatInterval time.Duration
 	idleSince         time.Time
@@ -59,7 +61,8 @@ func newSession(conn net.Conn, seq uint64) *session {
 		streams:         map[uint32]*stream{},
 		padding:         padding,
 		seq:             seq,
-		closeStreamChan: make(chan uint32),
+		closeStreamChan: make(chan uint32, 1),
+		doneCh:          make(chan struct{}),
 		sendPadding:     true,
 	}
 	return s
@@ -112,18 +115,23 @@ func (s *session) newStream(addr string) (*stream, error) {
 
 	stream := newStream(s, sid)
 	s.streamLock.Lock()
+	if s.closed.Load() {
+		s.streamLock.Unlock()
+		return nil, net.ErrClosed
+	}
 	s.streams[sid] = stream
+	s.activeStreams.Add(1)
 	s.streamLock.Unlock()
 
 	return stream, nil
 }
 
 func (s *session) newPacketStream(addr, packetAddr string) (*packetStream, error) {
-	stream, err := s.newStream(addr)
+	ap, err := netip.ParseAddrPort(packetAddr)
 	if err != nil {
 		return nil, err
 	}
-	ap, err := netip.ParseAddrPort(packetAddr)
+	stream, err := s.newStream(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -134,13 +142,12 @@ func (s *session) newPacketStream(addr, packetAddr string) (*packetStream, error
 }
 
 func (s *session) removeStream(sid uint32) {
-	// Hold streamLock across the close check + send so Close cannot
-	// observe the lock release and close the channel before we send.
-	// Close also holds streamLock while it closes closeStreamChan.
 	s.streamLock.Lock()
-	defer s.streamLock.Unlock()
-
-	delete(s.streams, sid)
+	if _, ok := s.streams[sid]; ok {
+		delete(s.streams, sid)
+		s.activeStreams.Add(-1)
+	}
+	s.streamLock.Unlock()
 
 	// Clear any deadlines the stream set on the underlying connection.
 	_ = s.conn.SetDeadline(time.Time{})
@@ -148,11 +155,13 @@ func (s *session) removeStream(sid uint32) {
 	if s.closed.Load() {
 		return
 	}
-	// Blocking send: a dropped notification would leave the session idle but
-	// untracked (never added to idleSessions), so cleanupIdleSessions would
-	// never reap it. manageSession is always draining, so this never blocks
-	// for long.
-	s.closeStreamChan <- sid
+	// Never hold streamLock across this send: manageSession acquires d.mu
+	// while consuming closeStreamChan, and Close() unblocks us via doneCh
+	// without closing closeStreamChan.
+	select {
+	case s.closeStreamChan <- sid:
+	case <-s.doneCh:
+	}
 }
 
 func (s *session) run() error {
@@ -318,22 +327,20 @@ func (s *session) startHeartbeat() {
 
 // ActiveStreams returns the number of currently open streams on this session.
 func (s *session) ActiveStreams() int {
-	s.streamLock.RLock()
-	defer s.streamLock.RUnlock()
-	return len(s.streams)
+	return int(s.activeStreams.Load())
 }
 
 func (s *session) Close() error {
 	if s.closed.CompareAndSwap(false, true) {
+		// Unblock any manageSession / removeStream goroutines before taking
+		// streamLock so teardown cannot deadlock.
+		close(s.doneCh)
 		s.streamLock.Lock()
 		for i := range s.streams {
 			s.streams[i].terminate()
 		}
 		s.streams = make(map[uint32]*stream)
-		// Hold streamLock while closing the channel: removeStream
-		// holds the same lock across its closed-check + send, so this
-		// cannot interleave between its check and send.
-		close(s.closeStreamChan)
+		s.activeStreams.Store(0)
 		s.streamLock.Unlock()
 		// No coalescer Flush here: the underlying path may be dead, and a
 		// deadline-less Flush would block the raw socket Write until the

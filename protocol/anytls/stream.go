@@ -3,6 +3,7 @@ package anytls
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -10,17 +11,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
 
-const chunkRingSize = 16
+const (
+	chunkRingSize    = 16
+	maxChunkRingSize = 512
+)
 
-// chunkRing is a fixed-size ring buffer of pool-backed []byte chunks.
+// chunkRing is a bounded growable ring buffer of pool-backed []byte chunks.
 //
-// Full is detected by buf[tail] != nil (slot already occupied);
-// empty by buf[head] == nil (no data). Consumed slots are explicitly
-// nilled so that the pool buffers they reference remain GC-visible.
+// Full is detected by cnt == len(buf); empty by cnt == 0. Consumed slots are
+// explicitly nilled so that the pool buffers they reference remain GC-visible.
 //
 // off tracks the byte offset within buf[head] — the next Read will
 // start from buf[head][off] rather than the chunk boundary.
@@ -36,8 +40,18 @@ func (r *chunkRing) push(chunk []byte) bool {
 	if r.buf == nil {
 		r.buf = make([][]byte, chunkRingSize)
 	}
-	if r.isFull() {
-		return false
+	if r.cnt == len(r.buf) {
+		if len(r.buf) >= maxChunkRingSize {
+			return false
+		}
+		newCap := min(len(r.buf)*2, maxChunkRingSize)
+		next := make([][]byte, newCap)
+		for i := range r.cnt {
+			next[i] = r.buf[(r.head+i)%len(r.buf)]
+		}
+		r.buf = next
+		r.head = 0
+		r.tail = r.cnt
 	}
 	r.buf[r.tail] = chunk
 	r.tail = (r.tail + 1) % len(r.buf)
@@ -53,8 +67,25 @@ func (r *chunkRing) pop() []byte {
 	return chunk
 }
 
-func (r *chunkRing) isFull() bool  { return r.buf[r.tail] != nil }
-func (r *chunkRing) isEmpty() bool { return r.buf[r.head] == nil }
+func (r *chunkRing) isFull() bool  { return r.cnt >= maxChunkRingSize }
+func (r *chunkRing) isEmpty() bool { return r.cnt == 0 }
+
+// peekUint16 reads the next 2 big-endian bytes without consuming or releasing
+// any chunk from the ring. Caller must ensure r.available() >= 2.
+func (r *chunkRing) peekUint16() uint16 {
+	pos := r.head
+	off := r.off
+	var b [2]byte
+	for i := range 2 {
+		for off >= len(r.buf[pos]) {
+			pos = (pos + 1) % len(r.buf)
+			off = 0
+		}
+		b[i] = r.buf[pos][off]
+		off++
+	}
+	return binary.BigEndian.Uint16(b[:])
+}
 
 // available returns the number of readable bytes across all queued chunks,
 // accounting for the offset within the first chunk.
@@ -155,7 +186,7 @@ func (c *stream) Read(b []byte) (n int, err error) {
 	defer c.readMu.Unlock()
 
 	for c.readRing.isEmpty() && !c.readEOF && c.readErr == nil {
-		if !c.readDeadline.IsZero() && time.Now().After(c.readDeadline) {
+		if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
 		c.readCond.Wait()
@@ -299,7 +330,7 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 	if c.readDeadlineTimer == nil {
 		c.readDeadlineTimer = time.AfterFunc(time.Until(t), func() {
 			c.readMu.Lock()
-			c.readCond.Signal()
+			c.readCond.Broadcast()
 			c.readMu.Unlock()
 		})
 	} else {
@@ -340,12 +371,9 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	defer ps.readMu.Unlock()
 
 	// Wait for the 2-byte length prefix.
-	for {
-		if ps.readRing.available() >= 2 {
-			break
-		}
-		if ps.readEOF || ps.readErr != nil {
-			break
+	for ps.readRing.available() < 2 && !ps.readEOF && ps.readErr == nil {
+		if !ps.readDeadline.IsZero() && !time.Now().Before(ps.readDeadline) {
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		}
 		ps.readCond.Wait()
 	}
@@ -356,45 +384,33 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 		return 0, netip.AddrPort{}, io.EOF
 	}
 
-	// Snapshot ring state so we can roll back the length-prefix read
-	// if the caller's buffer is too small (ErrShortBuffer).
-	savedHead := ps.readRing.head
-	savedCnt := ps.readRing.cnt
-	savedOff := ps.readRing.off
-
-	var lenBuf [2]byte
-	ps.readRing.read(lenBuf[:])
-	length := binary.BigEndian.Uint16(lenBuf[:])
-
-	// Check buffer size before consuming the payload. If the buffer is
-	// too small, restore the length prefix into the ring so the caller
-	// can retry with a larger buffer without corrupting the frame stream.
-	if len(p) < int(length) {
-		ps.readRing.head = savedHead
-		ps.readRing.cnt = savedCnt
-		ps.readRing.off = savedOff
+	// Peek the 2-byte length prefix without popping or returning chunks to the
+	// pool, so neither ErrShortBuffer nor a mid-datagram readDeadline timeout
+	// can corrupt the ring or desynchronize framing.
+	length := int(ps.readRing.peekUint16())
+	if len(p) < length {
 		return 0, netip.AddrPort{}, io.ErrShortBuffer
 	}
 
-	// Wait for the full payload.
-	for {
-		if ps.readRing.available() >= int(length) {
-			break
-		}
-		if ps.readEOF || ps.readErr != nil {
-			break
+	// Wait for the full framed datagram (2-byte length prefix + payload).
+	need := 2 + length
+	for ps.readRing.available() < need && !ps.readEOF && ps.readErr == nil {
+		if !ps.readDeadline.IsZero() && !time.Now().Before(ps.readDeadline) {
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		}
 		ps.readCond.Wait()
 	}
 	if ps.readErr != nil {
 		return 0, netip.AddrPort{}, ps.readErr
 	}
-	if ps.readRing.available() < int(length) {
+	if ps.readRing.available() < need {
 		return 0, netip.AddrPort{}, io.ErrUnexpectedEOF
 	}
 
+	var lenBuf [2]byte
+	ps.readRing.read(lenBuf[:])
 	n := ps.readRing.read(p[:length])
-	ps.readCond.Signal() // wake a blocked pushData (ring may have been full)
+	ps.readCond.Broadcast() // wake a blocked pushData (ring may have been full)
 	return n, ps.addr, nil
 }
 
@@ -418,6 +434,9 @@ func (ps *packetStream) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
+	if len(p) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 	if ps.closed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -425,7 +444,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	defer ps.writeMu.Unlock()
 
 	if !ps.udpWriteAddr {
-		addr := ap.Addr()
+		addr := ap.Addr().Unmap()
 		var tgtAddrLen int
 		if addr.Is4() {
 			tgtAddrLen = 7 // ATYP(1) + IPv4(4) + Port(2)
