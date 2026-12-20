@@ -109,6 +109,7 @@ type quicStreamPacketConn struct {
 
 	muTimer       sync.Mutex
 	deadlineTimer *time.Timer
+	deadlineAt    time.Time
 }
 
 // growScratch ensures the conn-private serialization buffer holds at least
@@ -136,6 +137,7 @@ func (q *quicStreamPacketConn) Close() error {
 
 func (q *quicStreamPacketConn) close() (err error) {
 	q.muTimer.Lock()
+	q.deadlineAt = time.Time{}
 	if q.deadlineTimer != nil {
 		q.deadlineTimer.Stop()
 		q.deadlineTimer = nil
@@ -193,38 +195,60 @@ func (q *quicStreamPacketConn) close() (err error) {
 	return
 }
 
+func (q *quicStreamPacketConn) onDeadlineExpired() {
+	q.muTimer.Lock()
+	dl := q.deadlineAt
+	if dl.IsZero() || q.closed.Load() {
+		q.muTimer.Unlock()
+		return
+	}
+	if rem := time.Until(dl); rem > 0 {
+		// Either a newer SetDeadline pushed the deadline forward after this
+		// callback fired, or the timer woke slightly early; keep it armed.
+		if q.deadlineTimer != nil {
+			q.deadlineTimer.Reset(rem)
+		}
+		q.muTimer.Unlock()
+		return
+	}
+	q.deadlineAt = time.Time{}
+	// Release muTimer before Close: close() takes muTimer again to stop
+	// the deadline timer, so calling Close while holding it deadlocks.
+	q.muTimer.Unlock()
+	_ = q.Close()
+}
+
 func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 	q.muTimer.Lock()
-	defer q.muTimer.Unlock()
-	// Always re-arm with a fresh timer instead of Reset: Reset cannot
-	// retract a callback that already fired and is waiting on muTimer.
+	if q.closed.Load() {
+		q.muTimer.Unlock()
+		return nil
+	}
 	if q.deadlineTimer != nil {
 		q.deadlineTimer.Stop()
-		q.deadlineTimer = nil
 	}
 	// A zero time clears the deadline (net.PacketConn contract); arming a
 	// timer with time.Until(time.Time{}) would fire immediately and close the
 	// active UDP session.
 	if t.IsZero() {
+		q.deadlineAt = time.Time{}
+		q.muTimer.Unlock()
 		return nil
 	}
 	dur := time.Until(t)
-	var timer *time.Timer
-	timer = time.AfterFunc(dur, func() {
-		q.muTimer.Lock()
-		if q.deadlineTimer != timer {
-			// Superseded by a newer deadline armed after this callback
-			// fired; the fresh timer owns the teardown now.
-			q.muTimer.Unlock()
-			return
-		}
-		q.deadlineTimer = nil
-		// Release muTimer before Close: close() takes muTimer again to stop
-		// the deadline timer, so calling Close while holding it deadlocks.
+	if dur <= 0 {
+		q.deadlineAt = time.Time{}
 		q.muTimer.Unlock()
-		q.Close()
-	})
-	q.deadlineTimer = timer
+		_ = q.Close()
+		return nil
+	}
+	q.deadlineAt = t
+	if q.deadlineTimer == nil {
+		q.deadlineTimer = time.AfterFunc(dur, q.onDeadlineExpired)
+	} else {
+		q.deadlineTimer.Reset(dur)
+	}
+	q.muTimer.Unlock()
 	return nil
 }
 

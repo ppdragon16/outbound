@@ -158,14 +158,14 @@ func (u *udpConn) feedDefrag(m *protocol.UDPMessage, p []byte) (int, bool) {
 		if u.deFraggers == nil {
 			u.deFraggers = make(map[uint16]*frag.Defragger, 2)
 		}
-		d = frag.GetDefragger(u.sm.releaseQuicBuf)
+		d = frag.GetDefragger(u.sm.releaseFn())
 		d.ExpiresAt = now.Add(defraggerTimeout)
 		u.deFraggers[m.PacketID] = d
 	} else if now.After(d.ExpiresAt) {
 		// Previous reassembly was abandoned (a fragment was lost); replace
 		// the stale Defragger, releasing its retained buffers.
 		d.Put()
-		d = frag.GetDefragger(u.sm.releaseQuicBuf)
+		d = frag.GetDefragger(u.sm.releaseFn())
 		d.ExpiresAt = now.Add(defraggerTimeout)
 		u.deFraggers[m.PacketID] = d
 	}
@@ -349,6 +349,10 @@ type udpSessionManager struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// releaseQuicBufFn caches the Defragger release closure once per manager
+	// so feedDefrag avoids allocating a method value per fragmented packet.
+	releaseQuicBufFn func([]byte)
 }
 
 func newUDPSessionManager(conn quic.Connection) *udpSessionManager {
@@ -358,6 +362,7 @@ func newUDPSessionManager(conn quic.Connection) *udpSessionManager {
 		ctx:    ctx,
 		cancel: cancel,
 	}
+	m.releaseQuicBufFn = m.releaseQuicBuf
 	// Single receive goroutine on purpose. The per-session Defragger is
 	// single-slot (one PacketID at a time) and assumes fragments arrive in
 	// wire order: a parallel demux reorders datagram delivery, which (a) makes
@@ -384,6 +389,13 @@ func (m *udpSessionManager) run() error {
 // quic-go datagram storage and must go back to quic-go's pool.
 func (m *udpSessionManager) releaseQuicBuf(b []byte) {
 	m.conn.ReleaseDatagram(b)
+}
+
+func (m *udpSessionManager) releaseFn() func([]byte) {
+	if m.releaseQuicBufFn != nil {
+		return m.releaseQuicBufFn
+	}
+	return m.releaseQuicBuf
 }
 
 func (m *udpSessionManager) Close() {

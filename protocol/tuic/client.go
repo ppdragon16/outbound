@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -308,15 +309,18 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 				reader.Reset(nil)
 				uniStreamReaderPool.Put(reader)
 			}()
-			var commandHead *CommandHead
-			commandHead, err = ReadCommandHead(reader)
-			if err != nil {
+			var headBuf [2]byte
+			if _, err = io.ReadFull(reader, headBuf[:]); err != nil {
 				return err
+			}
+			commandHead := CommandHead{
+				VER:  headBuf[0],
+				TYPE: CommandType(headBuf[1]),
 			}
 			switch commandHead.TYPE {
 			case PacketType:
 				var packet *Packet
-				packet, err = ReadPacketWithHead(commandHead, reader)
+				packet, err = ReadPacketWithHead(&commandHead, reader)
 				if err != nil {
 					return
 				}

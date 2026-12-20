@@ -320,42 +320,50 @@ func NewPacket(ASSOC_ID uint16, PKT_ID uint16, FRGA_TOTAL uint8, FRAG_ID uint8, 
 }
 
 func ReadPacketWithHead(head *CommandHead, reader BufferedReader) (c *Packet, err error) {
-	var _c Packet
-	_c.CommandHead = *head
-	if _c.CommandHead.TYPE != PacketType {
-		err = fmt.Errorf("error command type: %s", _c.CommandHead.TYPE)
+	if head.TYPE != PacketType {
+		return nil, fmt.Errorf("error command type: %s", head.TYPE)
+	}
+	var hdr [8]byte
+	if _, err = io.ReadFull(reader, hdr[:]); err != nil {
 		return nil, err
 	}
-	err = binary.Read(reader, binary.BigEndian, &_c.ASSOC_ID)
+	assocID := binary.BigEndian.Uint16(hdr[0:2])
+	pktID := binary.BigEndian.Uint16(hdr[2:4])
+	fragTotal := hdr[4]
+	fragID := hdr[5]
+	size := binary.BigEndian.Uint16(hdr[6:8])
+
+	addr, err := ReadAddress(reader)
 	if err != nil {
 		return nil, err
 	}
-	err = binary.Read(reader, binary.BigEndian, &_c.PKT_ID)
-	if err != nil {
-		return nil, err
+
+	var data []byte
+	if size > 0 {
+		data = pool.GetBuffer(int(size))
+		if _, err = io.ReadFull(reader, data); err != nil {
+			pool.PutBuffer(data)
+			if addr != nil {
+				addr.reset()
+				addressPool.Put(addr)
+			}
+			return nil, err
+		}
 	}
-	err = binary.Read(reader, binary.BigEndian, &_c.FRAG_TOTAL)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Read(reader, binary.BigEndian, &_c.FRAG_ID)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Read(reader, binary.BigEndian, &_c.SIZE)
-	if err != nil {
-		return nil, err
-	}
-	_c.ADDR, err = ReadAddress(reader)
-	if err != nil {
-		return nil, err
-	}
-	_c.DATA = make([]byte, _c.SIZE)
-	_, err = io.ReadFull(reader, _c.DATA)
-	if err != nil {
-		return nil, err
-	}
-	return &_c, nil
+
+	p := getPacket()
+	p.CommandHead = *head
+	p.ASSOC_ID = assocID
+	p.PKT_ID = pktID
+	p.FRAG_TOTAL = fragTotal
+	p.FRAG_ID = fragID
+	p.SIZE = size
+	p.ADDR = addr
+	p.DATA = data
+	p.dataFromPool = size > 0
+	p.datagramBuf = nil
+	p.releaseBufFn = nil
+	return p, nil
 }
 
 func ReadPacket(reader BufferedReader) (c *Packet, err error) {
@@ -567,46 +575,57 @@ func NewAddressAddrPort(addrPort netip.AddrPort) *Address {
 }
 
 func ReadAddress(reader BufferedReader) (c *Address, err error) {
-	var _c Address
-	_c.TYPE, err = reader.ReadByte()
+	a := getAddress()
+	a.TYPE, err = reader.ReadByte()
 	if err != nil {
-		return
+		addressPool.Put(a)
+		return nil, err
 	}
-	switch _c.TYPE {
+	switch a.TYPE {
 	case AtypIPv4:
-		_c.ADDR = make([]byte, net.IPv4len)
-		_, err = io.ReadFull(reader, _c.ADDR)
-		if err != nil {
-			return
+		a.ADDR = a.buf[:net.IPv4len]
+		if _, err = io.ReadFull(reader, a.ADDR); err != nil {
+			a.reset()
+			addressPool.Put(a)
+			return nil, err
 		}
 	case AtypIPv6:
-		_c.ADDR = make([]byte, net.IPv6len)
-		_, err = io.ReadFull(reader, _c.ADDR)
-		if err != nil {
-			return
+		a.ADDR = a.buf[:net.IPv6len]
+		if _, err = io.ReadFull(reader, a.ADDR); err != nil {
+			a.reset()
+			addressPool.Put(a)
+			return nil, err
 		}
 	case AtypDomainName:
 		var addrLen byte
 		addrLen, err = reader.ReadByte()
 		if err != nil {
-			return
+			a.reset()
+			addressPool.Put(a)
+			return nil, err
 		}
-		_c.ADDR = make([]byte, addrLen+1)
-		_c.ADDR[0] = addrLen
-		_, err = io.ReadFull(reader, _c.ADDR[1:])
-		if err != nil {
-			return
+		a.ADDR = make([]byte, int(addrLen)+1)
+		a.ADDR[0] = addrLen
+		if _, err = io.ReadFull(reader, a.ADDR[1:]); err != nil {
+			a.reset()
+			addressPool.Put(a)
+			return nil, err
 		}
+	case AtypNone:
+		return a, nil
+	default:
+		a.reset()
+		addressPool.Put(a)
+		return nil, fmt.Errorf("tuic: unknown address type: %#x", a.TYPE)
 	}
-
-	if _c.TYPE == AtypNone {
-		return
+	var portBuf [2]byte
+	if _, err = io.ReadFull(reader, portBuf[:]); err != nil {
+		a.reset()
+		addressPool.Put(a)
+		return nil, err
 	}
-	err = binary.Read(reader, binary.BigEndian, &_c.PORT)
-	if err != nil {
-		return
-	}
-	return &_c, nil
+	a.PORT = binary.BigEndian.Uint16(portBuf[:])
+	return a, nil
 }
 
 func (c Address) WriteTo(writer BufferedWriter) (err error) {

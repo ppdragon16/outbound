@@ -244,6 +244,56 @@ func (st *stream) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
+var _ io.WriterTo = (*stream)(nil)
+
+// WriteTo implements io.WriterTo, popping pooled chunks under readMu and
+// writing + returning each buffer to the pool outside the lock (eliminating
+// the extra 32 KiB copy in io.Copy).
+func (st *stream) WriteTo(w io.Writer) (written int64, err error) {
+	for {
+		if st.closed.Load() {
+			return written, net.ErrClosed
+		}
+		st.readMu.Lock()
+		for st.ringCount == 0 && !st.readEOF && st.readErr == nil {
+			if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() >= dl {
+				st.readMu.Unlock()
+				return written, &errTimeout{}
+			}
+			st.readCond.Wait()
+		}
+		if st.readErr != nil {
+			st.drainQueue()
+			err = st.readErr
+			st.readMu.Unlock()
+			return written, err
+		}
+		if st.readEOF && st.ringCount == 0 {
+			st.readMu.Unlock()
+			return written, nil
+		}
+
+		node := st.ring[st.ringHead]
+		st.ring[st.ringHead] = bufChunk{}
+		st.ringHead = (st.ringHead + 1) & (len(st.ring) - 1)
+		st.ringCount--
+		rem := len(node.buf) - node.off
+		st.queued -= rem
+		st.readCond.Signal()
+		st.readMu.Unlock()
+
+		nw, werr := w.Write(node.buf[node.off:])
+		written += int64(nw)
+		pool.PutBuffer(node.buf)
+		if werr != nil {
+			return written, werr
+		}
+		if nw != rem {
+			return written, io.ErrShortWrite
+		}
+	}
+}
+
 func (st *stream) Write(b []byte) (n int, err error) {
 	if st.closed.Load() {
 		return 0, net.ErrClosed

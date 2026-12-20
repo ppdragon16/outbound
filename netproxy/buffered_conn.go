@@ -60,16 +60,25 @@ func (c *BufferedConn) WriteTo(w io.Writer) (int64, error) {
 	return total + n, err
 }
 
+// bufferedCloseWriteConn composes *BufferedConn with CloseWriter so callers
+// retain both CloseWrite half-close support and (*BufferedConn).WriteTo (and
+// thus Linux splice(2) for *net.TCPConn).
+type bufferedCloseWriteConn struct {
+	*BufferedConn
+	CloseWriter
+}
+
 // NewBufferedConn returns conn reading through r.
 //
 // A conn that supports a half-close keeps that capability: the wrapper composes
-// CloseWriteConn rather than defining CloseWrite itself. A wrapper that answers
-// CloseWrite for an inner conn that cannot half-close would make the relay
-// believe the peer received its FIN, so the capability must stay fail-closed.
+// bufferedCloseWriteConn rather than defining CloseWrite on BufferedConn itself.
+// A wrapper that answers CloseWrite for an inner conn that cannot half-close
+// would make the relay believe the peer received its FIN, so the capability must
+// stay fail-closed.
 func NewBufferedConn(conn net.Conn, r *bufio.Reader) net.Conn {
 	bc := &BufferedConn{Conn: conn, r: r}
 	if cw, ok := conn.(CloseWriter); ok {
-		return &CloseWriteConn{Conn: bc, CloseWriter: cw}
+		return &bufferedCloseWriteConn{BufferedConn: bc, CloseWriter: cw}
 	}
 	return bc
 }

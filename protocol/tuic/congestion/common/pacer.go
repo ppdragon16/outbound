@@ -39,19 +39,20 @@ func (p *Pacer) SentPacket(sendTime time.Time, size congestion.ByteCount) {
 }
 
 func (p *Pacer) Budget(now time.Time) congestion.ByteCount {
+	bw := p.getBandwidth()
 	if p.lastSentTime.IsZero() {
-		return p.maxBurstSize()
+		return p.maxBurstSize(bw)
 	}
-	budget := p.budgetAtLastSent + (p.getBandwidth()*congestion.ByteCount(now.Sub(p.lastSentTime).Nanoseconds()))/1e9
+	budget := p.budgetAtLastSent + (bw*congestion.ByteCount(now.Sub(p.lastSentTime).Nanoseconds()))/1e9
 	if budget < 0 { // protect against overflows
 		budget = congestion.ByteCount(1<<62 - 1)
 	}
-	return minByteCount(p.maxBurstSize(), budget)
+	return minByteCount(p.maxBurstSize(bw), budget)
 }
 
-func (p *Pacer) maxBurstSize() congestion.ByteCount {
+func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
 	return maxByteCount(
-		congestion.ByteCount((congestion.MinPacingDelay+time.Millisecond).Nanoseconds())*p.getBandwidth()/1e9,
+		congestion.ByteCount((congestion.MinPacingDelay+time.Millisecond).Nanoseconds())*bw/1e9,
 		maxBurstPackets*p.maxDatagramSize,
 	)
 }

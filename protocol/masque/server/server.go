@@ -324,22 +324,35 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 
 	// Target -> client. The socket read is woken immediately via stopWake when
 	// the client stream or server shuts down, and bounded by udpPollInterval so
-	// idleTimeout is enforced cleanly.
-	buf := pool.GetBuffer(1 + 65536)
+	// idleTimeout is enforced cleanly. Size buf to 65536 (64 KiB pool class,
+	// avoiding spilling into 72 KiB): buf[1:] (65535 bytes) still holds every
+	// possible UDP payload.
+	buf := pool.GetBuffer(65536)
 	defer pool.PutBuffer(buf)
 	buf[0] = 0 // RFC 9298 context ID 0
+	now := time.Now()
+	deadline := now.Add(udpPollInterval)
+	if err := up.SetReadDeadline(deadline); err != nil {
+		return
+	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := up.SetReadDeadline(time.Now().Add(udpPollInterval)); err != nil {
-			return
-		}
 		n, err := up.Read(buf[1:])
 		if n > 0 {
-			lastActive.Store(time.Now().UnixNano())
+			now = time.Now()
+			lastActive.Store(now.UnixNano())
 			if err := str.SendDatagram(buf[:1+n]); err != nil {
 				return
+			}
+			// Refresh the read deadline at most once per udpPollInterval/2
+			// instead of calling SetReadDeadline on every single UDP packet.
+			if deadline.Sub(now) <= udpPollInterval/2 {
+				deadline = now.Add(udpPollInterval)
+				if err := up.SetReadDeadline(deadline); err != nil {
+					return
+				}
 			}
 		}
 		if err != nil {
@@ -347,7 +360,12 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 				if ctx.Err() != nil {
 					return
 				}
-				if time.Since(time.Unix(0, lastActive.Load())) > s.conf.IdleTimeout {
+				now = time.Now()
+				if now.Sub(time.Unix(0, lastActive.Load())) > s.conf.IdleTimeout {
+					return
+				}
+				deadline = now.Add(udpPollInterval)
+				if err := up.SetReadDeadline(deadline); err != nil {
 					return
 				}
 				continue

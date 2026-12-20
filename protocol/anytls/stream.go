@@ -29,11 +29,12 @@ const (
 // off tracks the byte offset within buf[head] — the next Read will
 // start from buf[head][off] rather than the chunk boundary.
 type chunkRing struct {
-	buf  [][]byte
-	head int // index of first valid chunk
-	tail int // index of next write position
-	cnt  int // number of queued chunks
-	off  int // byte offset within buf[head]
+	buf   [][]byte
+	head  int // index of first valid chunk
+	tail  int // index of next write position
+	cnt   int // number of queued chunks
+	off   int // byte offset within buf[head]
+	avail int // total unread bytes across all queued chunks (O(1))
 }
 
 func (r *chunkRing) push(chunk []byte) bool {
@@ -46,24 +47,28 @@ func (r *chunkRing) push(chunk []byte) bool {
 		}
 		newCap := min(len(r.buf)*2, maxChunkRingSize)
 		next := make([][]byte, newCap)
+		mask := len(r.buf) - 1
 		for i := range r.cnt {
-			next[i] = r.buf[(r.head+i)%len(r.buf)]
+			next[i] = r.buf[(r.head+i)&mask]
 		}
 		r.buf = next
 		r.head = 0
 		r.tail = r.cnt
 	}
 	r.buf[r.tail] = chunk
-	r.tail = (r.tail + 1) % len(r.buf)
+	r.tail = (r.tail + 1) & (len(r.buf) - 1)
 	r.cnt++
+	r.avail += len(chunk)
 	return true
 }
 
 func (r *chunkRing) pop() []byte {
 	chunk := r.buf[r.head]
 	r.buf[r.head] = nil
-	r.head = (r.head + 1) % len(r.buf)
+	r.head = (r.head + 1) & (len(r.buf) - 1)
 	r.cnt--
+	r.avail -= len(chunk) - r.off
+	r.off = 0
 	return chunk
 }
 
@@ -73,12 +78,13 @@ func (r *chunkRing) isEmpty() bool { return r.cnt == 0 }
 // peekUint16 reads the next 2 big-endian bytes without consuming or releasing
 // any chunk from the ring. Caller must ensure r.available() >= 2.
 func (r *chunkRing) peekUint16() uint16 {
+	mask := len(r.buf) - 1
 	pos := r.head
 	off := r.off
 	var b [2]byte
 	for i := range 2 {
 		for off >= len(r.buf[pos]) {
-			pos = (pos + 1) % len(r.buf)
+			pos = (pos + 1) & mask
 			off = 0
 		}
 		b[i] = r.buf[pos][off]
@@ -87,18 +93,9 @@ func (r *chunkRing) peekUint16() uint16 {
 	return binary.BigEndian.Uint16(b[:])
 }
 
-// available returns the number of readable bytes across all queued chunks,
-// accounting for the offset within the first chunk.
+// available returns the number of readable bytes across all queued chunks in O(1).
 func (r *chunkRing) available() int {
-	if r.isEmpty() {
-		return 0
-	}
-	total := 0
-	for i, pos := 0, r.head; i < r.cnt; i++ {
-		total += len(r.buf[pos])
-		pos = (pos + 1) % len(r.buf)
-	}
-	return total - r.off
+	return r.avail
 }
 
 // readCollect copies up to len(p) bytes from the ring into p, consuming them.
@@ -112,9 +109,9 @@ func (r *chunkRing) readCollect(p []byte, recycled *[][]byte) int {
 		n := copy(p[total:], chunk)
 		total += n
 		r.off += n
+		r.avail -= n
 		if r.off >= len(r.buf[r.head]) {
 			*recycled = append(*recycled, r.pop())
-			r.off = 0
 		}
 	}
 	return total
@@ -224,6 +221,49 @@ func (c *stream) Read(b []byte) (n int, err error) {
 		pool.PutBuffer(buf)
 	}
 	return n, nil
+}
+
+var _ io.WriterTo = (*stream)(nil)
+
+// WriteTo implements io.WriterTo, popping pooled chunks under readMu and
+// writing + returning each buffer to the pool outside the lock (eliminating
+// the intermediate io.Copy buffer copy).
+func (c *stream) WriteTo(w io.Writer) (written int64, err error) {
+	for {
+		c.readMu.Lock()
+		for c.readRing.isEmpty() && !c.readEOF && c.readErr == nil {
+			if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
+				c.readMu.Unlock()
+				return written, os.ErrDeadlineExceeded
+			}
+			c.readCond.Wait()
+		}
+		if c.readErr != nil {
+			err = c.readErr
+			c.readMu.Unlock()
+			return written, err
+		}
+		if c.readEOF && c.readRing.isEmpty() {
+			c.readMu.Unlock()
+			return written, nil
+		}
+
+		off := c.readRing.off
+		chunk := c.readRing.pop()
+		c.readCond.Signal() // wake a blocked pushData
+		c.readMu.Unlock()
+
+		payload := chunk[off:]
+		nw, werr := w.Write(payload)
+		written += int64(nw)
+		pool.PutBuffer(chunk)
+		if werr != nil {
+			return written, werr
+		}
+		if nw != len(payload) {
+			return written, io.ErrShortWrite
+		}
+	}
 }
 
 // pushData takes ownership of chunk (a pool buffer) and delivers it to the stream.

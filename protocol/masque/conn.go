@@ -226,6 +226,19 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 	if pc.ctx.Err() != nil {
 		return 0, nil, errMasqueClosed
 	}
+	// Fast path: deliver an already-queued datagram without arming/stopping rtimer.
+	select {
+	case d, ok := <-pc.readCh:
+		if !ok {
+			return 0, nil, errMasqueClosed
+		}
+		n := copy(p, d.payload)
+		if d.release != nil {
+			d.release(d.data)
+		}
+		return n, d.addr, nil
+	default:
+	}
 	var timeout <-chan time.Time
 	if d := pc.readDeadline.Load(); d != 0 {
 		deadline := time.Unix(0, d)
@@ -243,10 +256,10 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 		if !ok {
 			return 0, nil, errMasqueClosed
 		}
-		if d.release != nil {
-			defer d.release(d.data)
-		}
 		n := copy(p, d.payload)
+		if d.release != nil {
+			d.release(d.data)
+		}
 		return n, d.addr, nil
 	case <-timeout:
 		return 0, nil, os.ErrDeadlineExceeded

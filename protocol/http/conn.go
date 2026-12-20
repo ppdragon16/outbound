@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -28,9 +29,14 @@ import (
 // conn's first write. A variable so tests can shrink it.
 var httpConnectHandshakeTimeout = netproxy.DialTimeout
 
+var httpReqLineRe = regexp.MustCompile(`^\S+ \S+ HTTP/[\d.]+$`)
+
 type Conn struct {
 	nextDialer netproxy.Dialer
 	conn       net.Conn
+	// established publishes the established net.Conn once handshake + initial
+	// write complete, making post-handshake Read/Write lock-free.
+	established atomic.Pointer[net.Conn]
 
 	proxy        *HttpProxy
 	magicNetwork string
@@ -41,7 +47,7 @@ type Conn struct {
 	muShake             sync.Mutex
 	muFinishShakeFuncs  sync.Mutex
 	finishShakeFuncs    []func(conn net.Conn)
-	closed              bool
+	closed              atomic.Bool
 
 	isH2 bool
 }
@@ -49,7 +55,7 @@ type Conn struct {
 func (c *Conn) SetDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	select {
@@ -75,7 +81,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	select {
@@ -101,7 +107,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	select {
@@ -138,12 +144,16 @@ func NewConn(nextDialer netproxy.Dialer, proxy *HttpProxy, addr string, network 
 
 // publishConn atomically publishes the established connection, replays and
 // clears queued pre-handshake deadline setters, and releases waiting readers.
+// When publishFast is true, it also stores conn in c.established for lock-free
+// post-handshake Read/Write; callers that still need to emit the initial
+// payload under muShake pass publishFast=false and store c.established right
+// after that write finishes.
 // If Close ran concurrently while the handshake was in flight, publishConn
 // closes conn immediately and returns net.ErrClosed.
-func (c *Conn) publishConn(conn net.Conn, isH2 bool) error {
+func (c *Conn) publishConn(conn net.Conn, isH2, publishFast bool) error {
 	c.muFinishShakeFuncs.Lock()
 	defer c.muFinishShakeFuncs.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		c.finishShakeFuncs = nil
 		c.cancelShakeFinished()
 		if conn != nil {
@@ -157,21 +167,34 @@ func (c *Conn) publishConn(conn net.Conn, isH2 bool) error {
 		f(conn)
 	}
 	c.finishShakeFuncs = nil
+	if publishFast {
+		c.established.Store(&conn)
+	}
 	c.cancelShakeFinished()
 	return nil
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
+	if p := c.established.Load(); p != nil {
+		if c.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		return (*p).Write(b)
+	}
+
 	c.muShake.Lock()
 	defer c.muShake.Unlock()
 
-	c.muFinishShakeFuncs.Lock()
-	closed := c.closed
-	existingConn := c.conn
-	c.muFinishShakeFuncs.Unlock()
-	if closed {
+	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	if p := c.established.Load(); p != nil {
+		return (*p).Write(b)
+	}
+
+	c.muFinishShakeFuncs.Lock()
+	existingConn := c.conn
+	c.muFinishShakeFuncs.Unlock()
 
 	select {
 	case <-c.ctxShakeFinished.Done():
@@ -183,7 +206,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		// Handshake
 		defer c.cancelShakeFinished()
 		_, firstLine, _ := bufio.ScanLines(b, true)
-		isHttpReq := regexp.MustCompile(`^\S+ \S+ HTTP/[\d.]+$`).Match(firstLine)
+		isHttpReq := httpReqLineRe.Match(firstLine)
 
 		var req *http.Request
 		if isHttpReq && !c.proxy.https {
@@ -266,7 +289,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				// caller-installed pre-handshake deadlines.
 				_ = rawConn.SetDeadline(time.Time{})
 				deadlineCleared = true
-				if err := c.publishConn(rawConn, false); err != nil {
+				if err := c.publishConn(rawConn, false, true); err != nil {
 					return 0, err
 				}
 				return len(b), nil
@@ -296,10 +319,15 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				_ = rawConn.SetDeadline(time.Time{})
 				deadlineCleared = true
 				buffered := netproxy.NewBufferedConn(rawConn, br)
-				if err := c.publishConn(buffered, false); err != nil {
+				// Publish for Read/Close/deadlines now, but defer c.established
+				// until after buffered.Write(b) completes so concurrent Writes
+				// stay serialized behind muShake until the initial payload lands.
+				if err := c.publishConn(buffered, false, false); err != nil {
 					return 0, err
 				}
-				return buffered.Write(b)
+				n, werr := buffered.Write(b)
+				c.established.Store(&buffered)
+				return n, werr
 			}
 		}
 
@@ -393,7 +421,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, err
 			}
-			if err := c.publishConn(proxyConn, true); err != nil {
+			if err := c.publishConn(proxyConn, true, true); err != nil {
 				return 0, err
 			}
 			return n, nil
@@ -411,10 +439,16 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *Conn) Read(b []byte) (n int, err error) {
+	if p := c.established.Load(); p != nil {
+		return (*p).Read(b)
+	}
 	<-c.ctxShakeFinished.Done()
+	if p := c.established.Load(); p != nil {
+		return (*p).Read(b)
+	}
 	c.muFinishShakeFuncs.Lock()
 	conn := c.conn
-	closed := c.closed
+	closed := c.closed.Load()
 	c.muFinishShakeFuncs.Unlock()
 	if conn == nil {
 		if closed {
@@ -427,11 +461,11 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 
 func (c *Conn) Close() error {
 	c.muFinishShakeFuncs.Lock()
-	if c.closed {
+	if c.closed.Load() {
 		c.muFinishShakeFuncs.Unlock()
 		return nil
 	}
-	c.closed = true
+	c.closed.Store(true)
 	conn := c.conn
 	c.finishShakeFuncs = nil
 	c.muFinishShakeFuncs.Unlock()

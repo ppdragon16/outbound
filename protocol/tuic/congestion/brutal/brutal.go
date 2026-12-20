@@ -55,6 +55,13 @@ type BrutalSender struct {
 	jitterFactor float64
 	jitterUntil  time.Time
 
+	// cached pacing rate, recomputed only when ackRate/rateLimit changes or
+	// now passes jitterUntil (avoids per-packet time.Now() + float64 div).
+	cachedRate      congestion.ByteCount
+	cachedAckRate   float64
+	cachedRateLimit congestion.ByteCount
+	hasPacerNow     bool
+
 	debug                 bool
 	lastAckPrintTimestamp int64
 }
@@ -86,7 +93,11 @@ func newBrutalSender(bps uint64, debug bool, jitterPct float64, jitterWindow tim
 		jitterFactor:    1,
 		debug:           debug,
 	}
+	bs.recomputeRate()
 	bs.pacer = common.NewPacer(func() congestion.ByteCount {
+		if bs.hasPacerNow {
+			return bs.cachedRate
+		}
 		return bs.targetRate()
 	})
 	return bs
@@ -136,6 +147,7 @@ func envRateLimit() congestion.ByteCount {
 // restores the derived cap.
 func (b *BrutalSender) SetRateLimit(limit congestion.ByteCount) {
 	b.rateLimit = limit
+	b.recomputeRate()
 }
 
 // rateCeiling is the maximum rate brutal is allowed to pace at: the configured
@@ -149,22 +161,41 @@ func (b *BrutalSender) rateCeiling() congestion.ByteCount {
 	return congestion.ByteCount(float64(b.bps) / minAckRate)
 }
 
-// targetRate returns the rate to pace at right now: the configured bandwidth,
-// compensated for loss, randomised by ±jitterPct and clamped to the ceiling.
-func (b *BrutalSender) targetRate() congestion.ByteCount {
-	if b.jitterPct > 0 {
-		now := b.now()
-		if now.After(b.jitterUntil) {
-			b.jitterUntil = now.Add(b.jitterWindow)
-			// symmetric around 1, so the average rate is unchanged
-			b.jitterFactor = 1 + b.jitterPct*(2*b.rng.Float64()-1)
-		}
-	}
+func (b *BrutalSender) recomputeRate() congestion.ByteCount {
 	rate := congestion.ByteCount(float64(b.bps) / b.ackRate * b.jitterFactor)
 	if ceiling := b.rateCeiling(); rate > ceiling {
 		rate = ceiling
 	}
+	b.cachedRate = rate
+	b.cachedAckRate = b.ackRate
+	b.cachedRateLimit = b.rateLimit
 	return rate
+}
+
+func (b *BrutalSender) refreshRateAt(now time.Time) congestion.ByteCount {
+	dirty := b.cachedRate == 0 || b.ackRate != b.cachedAckRate || b.rateLimit != b.cachedRateLimit
+	if b.jitterPct > 0 && now.After(b.jitterUntil) {
+		b.jitterUntil = now.Add(b.jitterWindow)
+		// symmetric around 1, so the average rate is unchanged
+		b.jitterFactor = 1 + b.jitterPct*(2*b.rng.Float64()-1)
+		dirty = true
+	}
+	if dirty {
+		return b.recomputeRate()
+	}
+	return b.cachedRate
+}
+
+// targetRate returns the rate to pace at right now: the configured bandwidth,
+// compensated for loss, randomised by ±jitterPct and clamped to the ceiling.
+func (b *BrutalSender) targetRate() congestion.ByteCount {
+	if b.jitterPct > 0 {
+		return b.refreshRateAt(b.now())
+	}
+	if b.cachedRate == 0 || b.ackRate != b.cachedAckRate || b.rateLimit != b.cachedRateLimit {
+		return b.recomputeRate()
+	}
+	return b.cachedRate
 }
 
 func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
@@ -172,11 +203,21 @@ func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider)
 }
 
 func (b *BrutalSender) TimeUntilSend(bytesInFlight congestion.ByteCount) time.Time {
+	if b.cachedRate != 0 && b.ackRate == b.cachedAckRate && b.rateLimit == b.cachedRateLimit {
+		b.hasPacerNow = true
+		t := b.pacer.TimeUntilSend()
+		b.hasPacerNow = false
+		return t
+	}
 	return b.pacer.TimeUntilSend()
 }
 
 func (b *BrutalSender) HasPacingBudget(now time.Time) bool {
-	return b.pacer.Budget(now) >= b.maxDatagramSize
+	b.refreshRateAt(now)
+	b.hasPacerNow = true
+	ok := b.pacer.Budget(now) >= b.maxDatagramSize
+	b.hasPacerNow = false
+	return ok
 }
 
 func (b *BrutalSender) CanSend(bytesInFlight congestion.ByteCount) bool {
@@ -198,7 +239,10 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 func (b *BrutalSender) OnPacketSent(sentTime time.Time, bytesInFlight congestion.ByteCount,
 	packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool,
 ) {
+	b.refreshRateAt(sentTime)
+	b.hasPacerNow = true
 	b.pacer.SentPacket(sentTime, bytes)
+	b.hasPacerNow = false
 }
 
 func (b *BrutalSender) OnPacketAcked(number congestion.PacketNumber, ackedBytes congestion.ByteCount,
@@ -248,6 +292,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 	}
 	if ackCount+lossCount < minSampleCount {
 		b.ackRate = 1
+		b.recomputeRate()
 		if b.canPrintAckRate(currentTimestamp) {
 			b.lastAckPrintTimestamp = currentTimestamp
 			b.debugPrint("Not enough samples (total=%d, ack=%d, loss=%d, rtt=%d)",
@@ -258,6 +303,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 	rate := float64(ackCount) / float64(ackCount+lossCount)
 	if rate < minAckRate {
 		b.ackRate = minAckRate
+		b.recomputeRate()
 		if b.canPrintAckRate(currentTimestamp) {
 			b.lastAckPrintTimestamp = currentTimestamp
 			b.debugPrint("ACK rate too low: %.2f, clamped to %.2f (total=%d, ack=%d, loss=%d, rtt=%d)",
@@ -266,6 +312,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 		return
 	}
 	b.ackRate = rate
+	b.recomputeRate()
 	if b.canPrintAckRate(currentTimestamp) {
 		b.lastAckPrintTimestamp = currentTimestamp
 		b.debugPrint("ACK rate: %.2f (total=%d, ack=%d, loss=%d, rtt=%d)",

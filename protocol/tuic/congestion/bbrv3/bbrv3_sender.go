@@ -355,19 +355,19 @@ func (b *bbr3Sender) enterDrain() {
 	b.drainStartRoundVal = b.roundCount
 }
 
-func (b *bbr3Sender) enterProbeBW() {
+func (b *bbr3Sender) enterProbeBW(now time.Time) {
 	// EnterProbeBW (draft L2840-2842).
 	b.cwndGain = defaultCwndGain
-	b.startProbeBWDown()
+	b.startProbeBWDown(now)
 }
 
-func (b *bbr3Sender) startProbeBWDown() {
+func (b *bbr3Sender) startProbeBWDown(now time.Time) {
 	// StartProbeBW_DOWN (draft L2861-2868); DOWN pacing gain 0.90 with
 	// DefaultCwndGain (§5.3.3.1 L2415, §5.6.1 table L4212-4217).
 	b.resetCongestionSignals()
 	b.probeUpAckedPerInc = infByteCount
 	b.pickProbeWait()
-	b.cycleStamp = b.clock.Now()
+	b.cycleStamp = now
 	b.ackPhase = acksProbeStopping
 	b.startRound()
 	b.pacingGain = probeDownPacingGain
@@ -413,7 +413,7 @@ func (b *bbr3Sender) startProbeBWUp(rs *rateSample) {
 // updateProbeBWCyclePhase implements UpdateProbeBWCyclePhase (draft
 // L2918-2947). Returns true if AdaptLongTermModel already performed a state
 // transition.
-func (b *bbr3Sender) updateProbeBWCyclePhase(rs *rateSample) bool {
+func (b *bbr3Sender) updateProbeBWCyclePhase(rs *rateSample, now time.Time) bool {
 	if !b.fullBwReached {
 		return false // only steady-state behavior here
 	}
@@ -425,14 +425,14 @@ func (b *bbr3Sender) updateProbeBWCyclePhase(rs *rateSample) bool {
 	}
 	switch b.state {
 	case stateProbeBWDown:
-		if b.isTimeToProbeBW() {
+		if b.isTimeToProbeBW(now) {
 			return true // already transitioned to REFILL
 		}
 		if b.isTimeToCruise() {
 			b.startProbeBWCruise()
 		}
 	case stateProbeBWCruise:
-		if b.isTimeToProbeBW() {
+		if b.isTimeToProbeBW(now) {
 			return true // transitioned to REFILL
 		}
 	case stateProbeBWRefill:
@@ -444,7 +444,7 @@ func (b *bbr3Sender) updateProbeBWCyclePhase(rs *rateSample) bool {
 	case stateProbeBWUp:
 		if b.isTimeToGoDown(rs) {
 			b.prevProbeTooHigh = false // no high loss (yet)
-			b.startProbeBWDown()
+			b.startProbeBWDown(now)
 		}
 	}
 	return false
@@ -495,8 +495,8 @@ func (b *bbr3Sender) isTimeToGoDown(rs *rateSample) bool {
 }
 
 // isTimeToProbeBW implements IsTimeToProbeBW (draft L2806-2811).
-func (b *bbr3Sender) isTimeToProbeBW() bool {
-	if b.hasElapsedInPhase(b.bwProbeWait) || b.isRenoCoexistenceProbeTime() {
+func (b *bbr3Sender) isTimeToProbeBW(now time.Time) bool {
+	if b.hasElapsedInPhase(now, b.bwProbeWait) || b.isRenoCoexistenceProbeTime() {
 		b.startProbeBWRefill()
 		return true
 	}
@@ -524,9 +524,9 @@ func (b *bbr3Sender) targetInflight() congestion.ByteCount {
 	return minByteCount2(b.bdp(), b.cwnd)
 }
 
-func (b *bbr3Sender) hasElapsedInPhase(interval time.Duration) bool {
+func (b *bbr3Sender) hasElapsedInPhase(now time.Time, interval time.Duration) bool {
 	// HasElapsedInPhase (draft L2991-2992).
-	return b.clock.Now().After(b.cycleStamp.Add(interval))
+	return now.After(b.cycleStamp.Add(interval))
 }
 
 // inflightWithHeadroom implements InflightWithHeadroom (draft L2998-3003).
@@ -646,19 +646,24 @@ func (b *bbr3Sender) OnCongestionEventEx(
 		rs.priorDelivered = sample.lastPacketSendState.totalBytesAcked
 	}
 
+	now := eventTime
+	if now.IsZero() {
+		now = b.clock.Now()
+	}
+
 	// Per-loss steps (draft §5.2.4 / §5.5.10.2 HandleLostPacket).
-	b.handleLostPackets(lostPackets, sample.lostSendStates)
+	b.handleLostPackets(lostPackets, sample.lostSendStates, now)
 
 	// UpdateModelAndState (draft L2138-2149), in draft order.
 	b.updateLatestDeliverySignals(rs)
 	b.updateCongestionSignals(rs)
-	b.updateACKAggregation(rs)
+	b.updateACKAggregation(rs, now)
 	b.checkFullBWReached(rs)
 	b.checkStartupDone(rs)
-	b.checkDrainDone()
-	b.updateProbeBWCyclePhase(rs)
-	b.updateMinRTT(rs)
-	b.checkProbeRTT(rs)
+	b.checkDrainDone(now)
+	b.updateProbeBWCyclePhase(rs, now)
+	b.updateMinRTT(rs, now)
+	b.checkProbeRTT(rs, now)
 	b.advanceLatestDeliverySignals(rs)
 	b.boundBWForModel()
 
@@ -682,7 +687,7 @@ func (b *bbr3Sender) OnCongestionEventEx(
 
 // handleLostPackets implements NoteLoss + HandleLostPacket (draft
 // L3932-3947) for the packets declared lost in this ACK event.
-func (b *bbr3Sender) handleLostPackets(lostPackets []congestion.LostPacketInfo, lostSendStates []sendTimeState) {
+func (b *bbr3Sender) handleLostPackets(lostPackets []congestion.LostPacketInfo, lostSendStates []sendTimeState, now time.Time) {
 	if len(lostPackets) == 0 {
 		return
 	}
@@ -724,7 +729,7 @@ func (b *bbr3Sender) handleLostPackets(lostPackets []congestion.LostPacketInfo, 
 			continue
 		}
 		rs.txInFlight = b.inflightAtLoss(st, rs)
-		b.handleInflightTooHigh(rs)
+		b.handleInflightTooHigh(rs, now)
 		break // only react once per bw probe (is_bw_probe_sample=false)
 	}
 }
@@ -737,7 +742,7 @@ func (b *bbr3Sender) isInflightTooHigh(rs *rateSample) bool {
 }
 
 // handleInflightTooHigh implements HandleInflightTooHigh (draft L3876-3884).
-func (b *bbr3Sender) handleInflightTooHigh(rs *rateSample) {
+func (b *bbr3Sender) handleInflightTooHigh(rs *rateSample, now time.Time) {
 	b.prevProbeTooHigh = true
 	b.isBwProbeSample = false // only react once per bw probe
 	if !rs.isAppLimited {
@@ -746,7 +751,7 @@ func (b *bbr3Sender) handleInflightTooHigh(rs *rateSample) {
 	}
 	if b.state == stateProbeBWUp {
 		// undo_state bookkeeping skipped (no spurious-recovery hook).
-		b.startProbeBWDown()
+		b.startProbeBWDown(now)
 	}
 }
 
@@ -862,16 +867,16 @@ func (b *bbr3Sender) boundBWForModel() {
 }
 
 // updateACKAggregation implements UpdateACKAggregation (draft L3813-3834).
-func (b *bbr3Sender) updateACKAggregation(rs *rateSample) {
+func (b *bbr3Sender) updateACKAggregation(rs *rateSample, now time.Time) {
 	if !rs.valid {
 		return
 	}
-	interval := b.clock.Now().Sub(b.extraAckedStart)
+	interval := now.Sub(b.extraAckedStart)
 	expectedDelivered := bytesFromBandwidthAndTimeDelta(b.bw, interval)
 	// Reset interval if ACK rate is below expected rate (draft L3817-3821).
 	if b.extraAckedBytes <= expectedDelivered {
 		b.extraAckedBytes = 0
-		b.extraAckedStart = b.clock.Now()
+		b.extraAckedStart = now
 		expectedDelivered = 0
 	}
 	b.extraAckedBytes += rs.newlyAcked
@@ -947,19 +952,18 @@ func (b *bbr3Sender) checkStartupHighLoss() {
 
 // checkDrainDone implements CheckDrainDone (draft L2368-2372). Inflight()
 // uses the bounded BBR.bw, not the raw max_bw filter value.
-func (b *bbr3Sender) checkDrainDone() {
+func (b *bbr3Sender) checkDrainDone(now time.Time) {
 	if b.state == stateDrain &&
 		(b.bytesInFlight <= b.inflightAtBW(b.bw, 1.0) ||
 			b.roundCount > b.drainStartRoundVal+3) {
-		b.enterProbeBW()
+		b.enterProbeBW(now)
 	}
 }
 
 // ------------------------------------------------------------ ProbeRTT etc.
 
 // updateMinRTT implements UpdateMinRTT (draft L3197-3211).
-func (b *bbr3Sender) updateMinRTT(rs *rateSample) {
-	now := b.clock.Now()
+func (b *bbr3Sender) updateMinRTT(rs *rateSample, now time.Time) {
 	b.probeRttExpired = now.After(b.probeRttMinStamp.Add(probeRTTInterval))
 	if rs.rtt != infRTT && (rs.rtt < b.probeRttMinDelay || b.probeRttExpired) {
 		b.probeRttMinDelay = rs.rtt
@@ -977,8 +981,7 @@ func (b *bbr3Sender) updateMinRTT(rs *rateSample) {
 }
 
 // checkProbeRTT implements CheckProbeRTT (draft L3253-3265).
-func (b *bbr3Sender) checkProbeRTT(rs *rateSample) {
-	now := b.clock.Now()
+func (b *bbr3Sender) checkProbeRTT(rs *rateSample, now time.Time) {
 	if b.state != stateProbeRTT && b.probeRttExpired && !b.idleRestart {
 		b.enterProbeRTT()
 		b.saveCwnd()
@@ -1028,15 +1031,15 @@ func (b *bbr3Sender) checkProbeRTTDone(now time.Time) {
 		// schedule next ProbeRTT:
 		b.probeRttMinStamp = now
 		b.restoreCwnd()
-		b.exitProbeRTT()
+		b.exitProbeRTT(now)
 	}
 }
 
 // exitProbeRTT implements ExitProbeRTT (draft L3322-3328).
-func (b *bbr3Sender) exitProbeRTT() {
+func (b *bbr3Sender) exitProbeRTT(now time.Time) {
 	b.resetShortTermModel()
 	if b.fullBwReached {
-		b.startProbeBWDown()
+		b.startProbeBWDown(now)
 		b.startProbeBWCruise()
 	} else {
 		b.enterStartup()

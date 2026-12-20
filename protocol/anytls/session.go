@@ -168,12 +168,15 @@ func (s *session) run() error {
 	}()
 	defer s.Close()
 
+	r := iout.NewAdaptiveReader(s.conn)
+	defer r.Release()
+
 	var header rawHeader
 	for {
 		if s.Closed() {
 			return net.ErrClosed
 		}
-		if _, err := io.ReadFull(s.conn, header[:]); err != nil {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
 			return err
 		}
 		sid := header.StreamID()
@@ -189,7 +192,7 @@ func (s *session) run() error {
 		}
 		switch cmd {
 		case cmdWaste:
-			if _, err := io.CopyN(io.Discard, s.conn, int64(length)); err != nil {
+			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
 				return err
 			}
 		case cmdPSH:
@@ -199,7 +202,7 @@ func (s *session) run() error {
 				continue
 			}
 			buf := pool.GetBuffer(length)
-			if _, err := io.ReadFull(s.conn, buf); err != nil {
+			if _, err := io.ReadFull(r, buf); err != nil {
 				pool.PutBuffer(buf)
 				return err
 			}
@@ -214,7 +217,7 @@ func (s *session) run() error {
 			stream.pushData(buf)
 		case cmdAlert:
 			buf := pool.GetBuffer(length)
-			if _, err := io.ReadFull(s.conn, buf); err != nil {
+			if _, err := io.ReadFull(r, buf); err != nil {
 				pool.PutBuffer(buf)
 				return err
 			}
@@ -230,7 +233,7 @@ func (s *session) run() error {
 		case cmdUpdatePaddingScheme:
 			if length > 0 {
 				buf := pool.GetBuffer(length)
-				if _, err := io.ReadFull(s.conn, buf); err != nil {
+				if _, err := io.ReadFull(r, buf); err != nil {
 					pool.PutBuffer(buf)
 					return err
 				}
@@ -242,7 +245,7 @@ func (s *session) run() error {
 		case cmdSYNACK:
 			if length > 0 {
 				buf := pool.GetBuffer(length)
-				if _, err := io.ReadFull(s.conn, buf); err != nil {
+				if _, err := io.ReadFull(r, buf); err != nil {
 					pool.PutBuffer(buf)
 					return err
 				}
@@ -257,7 +260,7 @@ func (s *session) run() error {
 		case cmdServerSettings:
 			if length > 0 {
 				buffer := pool.GetBuffer(length)
-				if _, err := io.ReadFull(s.conn, buffer); err != nil {
+				if _, err := io.ReadFull(r, buffer); err != nil {
 					pool.PutBuffer(buffer)
 					return err
 				}

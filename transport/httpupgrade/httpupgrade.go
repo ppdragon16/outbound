@@ -134,12 +134,12 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		}
 
 		// http.ReadResponse reads through this reader, and the reader fills its
-		// whole 32 KiB window per read: a server that speaks first, or plain
+		// whole 4 KiB window per read: a server that speaks first, or plain
 		// TCP coalescing, leaves payload buffered here while the raw conn is
 		// already drained. Returning the raw conn would drop those bytes and
 		// desynchronize the upgraded session, so the reader stays in the read
 		// path. (This is what the removed TODO called unreliable.)
-		br := bufio.NewReaderSize(conn, 32<<10)
+		br := bufio.NewReaderSize(conn, 4<<10)
 		resp, err := http.ReadResponse(br, req)
 		if err != nil {
 			_ = conn.Close()

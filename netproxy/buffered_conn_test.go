@@ -87,3 +87,30 @@ func TestBufferedConnCapabilityStaysFailClosed(t *testing.T) {
 		t.Fatalf("inner CloseWrite called %d times, want 1", inner.closeCall)
 	}
 }
+
+// TestBufferedCloseWriteConnPreservesWriterTo verifies wrapping a CloseWriter
+// conn keeps io.WriterTo (enabling splice(2) for *net.TCPConn).
+func TestBufferedCloseWriteConnPreservesWriterTo(t *testing.T) {
+	inner := &closeWriteConn{r: bytes.NewReader([]byte("HANDSHAKEpayload-rest"))}
+	br := bufio.NewReaderSize(inner, 16)
+	hs := make([]byte, len("HANDSHAKE"))
+	if _, err := io.ReadFull(br, hs); err != nil {
+		t.Fatalf("handshake read: %v", err)
+	}
+	wrapped := NewBufferedConn(inner, br)
+	if _, ok := wrapped.(CloseWriter); !ok {
+		t.Fatal("wrapped conn lost CloseWriter")
+	}
+	wt, ok := wrapped.(io.WriterTo)
+	if !ok {
+		t.Fatal("wrapped CloseWriter conn lost io.WriterTo")
+	}
+	var dst bytes.Buffer
+	n, err := wt.WriteTo(&dst)
+	if err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	if want := "payload-rest"; dst.String() != want || n != int64(len(want)) {
+		t.Fatalf("WriteTo wrote %q (%d bytes), want %q", dst.String(), n, want)
+	}
+}

@@ -190,16 +190,18 @@ func getUnderlayTCPConnUnixConn(conn any) (any, bool) {
 	}
 }
 
-func (vc *Conn) isDirectRead() bool {
+func (vc *Conn) readMode() (toDirect, directRead bool) {
 	vc.muRead.Lock()
-	direct := vc.reader != nil && vc.reader.directRead
+	toDirect = vc.toReadDirect
+	directRead = vc.reader != nil && vc.reader.directRead
 	vc.muRead.Unlock()
-	return direct
+	return toDirect, directRead
 }
 
 // WriteTo implements io.WriterTo.
 func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
-	if !vc.isDirectRead() {
+	toDirect, directRead := vc.readMode()
+	if !toDirect {
 		b := pool.GetBuffer(4096)
 		for {
 			_n, rerr := vc.Read(b)
@@ -218,11 +220,22 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 				}
 				return n, rerr
 			}
-			if vc.isDirectRead() {
+			toDirect, directRead = vc.readMode()
+			if toDirect {
 				pool.PutBuffer(b)
 				break
 			}
 		}
+	}
+	if !directRead {
+		// commandPaddingEnd: padding is finished while traffic stays on
+		// overlayConn, so exit the 4 KiB loop and copy with a pooled 32 KiB
+		// buffer (still honoring WriterTo/ReaderFrom via io.CopyBuffer).
+		buf := pool.GetBuffer(32 << 10)
+		defer pool.PutBuffer(buf)
+		_n, err := io.CopyBuffer(w, vc.overlayConn, buf)
+		n += _n
+		return n, err
 	}
 	// It is safe to get the TCPConn here, because directRead == true.
 	conn, ok := getUnderlayTCPConnUnixConn(vc.Conn)

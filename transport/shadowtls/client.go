@@ -57,6 +57,12 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 
 	stream := newStreamWrapper(conn, cfg.Password)
 	uconn := utls.UClient(stream, tlsConfig, *clientHelloID)
+	handshakeOK := false
+	defer func() {
+		if !handshakeOK {
+			_ = uconn.Close()
+		}
+	}()
 	// BuildHandshakeState (not the ...WithoutSession variant): only the full
 	// build sets clientHelloBuildStatus = BuildByUtls. Without it, the
 	// handshake transparently rebuilds the ClientHello and the injected
@@ -92,5 +98,6 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	hmacReset(hmacAdd, serverRandom, 'C')
 	hmacVerify := hmac.New(sha1.New, []byte(cfg.Password))
 	hmacReset(hmacVerify, serverRandom, 'S')
+	handshakeOK = true
 	return newVerifiedConn(conn, hmacAdd, hmacVerify, handshakeHMAC), nil
 }
