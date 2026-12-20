@@ -25,10 +25,11 @@ const (
 	// StatsSnapshot for API compatibility with callers that index by 1<<i.
 	num = 17
 
-	// numClasses is the total number of internal size classes: 13 power-of-2
-	// classes up to 4 KiB plus 11 classes above 4 KiB (including half-steps
-	// 6K, 12K, 20K, 24K, 40K, 48K, 72K).
-	numClasses = 24
+	// numClasses is the total number of internal size classes: 11 power-of-2
+	// classes up to 1 KiB, the 1.5 KiB (1536B) QUIC/Ethernet-MTU class, 2K/4K,
+	// plus 11 classes above 4 KiB (including half-steps 6K, 12K, 20K, 24K,
+	// 40K, 48K, 72K).
+	numClasses = 25
 	maxsize    = 73728 // 72 KiB
 
 	// poolBudgetDivisor converts the memory the runtime may use into the
@@ -85,42 +86,48 @@ const (
 
 // classSizes maps internal class index [0..numClasses-1] to exact buffer capacity.
 // Notice 576 is intentionally absent (512 < 576 < 1024) so external pools with
-// cap=576 never collide with PutBuffer.
+// cap=576 never collide with PutBuffer. 1536B (1.5 KiB) sits between 1 KiB and
+// 2 KiB so Ethernet-MTU and QUIC STREAM frames (~1200..1452B) save 25% memory.
 var classSizes = [numClasses]int{
-	1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, // 0..12
-	6144,  // 13: 6 KiB
-	8192,  // 14: 8 KiB
-	12288, // 15: 12 KiB
-	16384, // 16: 16 KiB
-	20480, // 17: 20 KiB
-	24576, // 18: 24 KiB
-	32768, // 19: 32 KiB
-	40960, // 20: 40 KiB
-	49152, // 21: 48 KiB
-	65536, // 22: 64 KiB
-	73728, // 23: 72 KiB
+	1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, // 0..10
+	1536,  // 11: 1.5 KiB
+	2048,  // 12: 2 KiB
+	4096,  // 13: 4 KiB
+	6144,  // 14: 6 KiB
+	8192,  // 15: 8 KiB
+	12288, // 16: 12 KiB
+	16384, // 17: 16 KiB
+	20480, // 18: 20 KiB
+	24576, // 19: 24 KiB
+	32768, // 20: 32 KiB
+	40960, // 21: 40 KiB
+	49152, // 22: 48 KiB
+	65536, // 23: 64 KiB
+	73728, // 24: 72 KiB
 }
 
-// bigClassLUT maps (size-1)>>11 for 4096 < size <= 73728 to class index [13..23].
+// bigClassLUT maps (size-1)>>11 for 4096 < size <= 73728 to class index [14..24].
 // Fits in a single 64-byte cache line.
 var bigClassLUT = [36]uint8{
-	0, 0, // 0..4096 handled by bits.Len32 fast path
-	13,         // 4097..6144  -> 6K
-	14,         // 6145..8192  -> 8K
-	15, 15,     // 8193..12288 -> 12K
-	16, 16,     // 12289..16384 -> 16K
-	17, 17,     // 16385..20480 -> 20K
-	18, 18,     // 20481..24576 -> 24K
-	19, 19, 19, 19, // 24577..32768 -> 32K
-	20, 20, 20, 20, // 32769..40960 -> 40K
-	21, 21, 21, 21, // 40961..49152 -> 48K
-	22, 22, 22, 22, 22, 22, 22, 22, // 49153..65536 -> 64K
-	23, 23, 23, 23, // 65537..73728 -> 72K
+	0, 0, // 0..4096 handled by fast path
+	14,         // 4097..6144  -> 6K
+	15,         // 6145..8192  -> 8K
+	16, 16,     // 8193..12288 -> 12K
+	17, 17,     // 12289..16384 -> 16K
+	18, 18,     // 16385..20480 -> 20K
+	19, 19,     // 20481..24576 -> 24K
+	20, 20, 20, 20, // 24577..32768 -> 32K
+	21, 21, 21, 21, // 32769..40960 -> 40K
+	22, 22, 22, 22, // 40961..49152 -> 48K
+	23, 23, 23, 23, 23, 23, 23, 23, // 49153..65536 -> 64K
+	24, 24, 24, 24, // 65537..73728 -> 72K
 }
 
 // statsSlot maps internal class index [0..numClasses-1] to StatsSnapshot slot [0..16].
 var statsSlot = [numClasses]uint8{
-	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+	11, 11, // 1.5K, 2K -> 2K slot (1<<11)
+	12,     // 4K -> 4K slot (1<<12)
 	13, 13, // 6K, 8K -> 8K slot (1<<13)
 	14, 14, // 12K, 16K -> 16K slot (1<<14)
 	15, 15, 15, // 20K, 24K, 32K -> 32K slot (1<<15)
@@ -130,7 +137,9 @@ var statsSlot = [numClasses]uint8{
 // isPrimarySlot reports whether internal class i is the exact power-of-2 class
 // for its StatsSnapshot slot.
 var isPrimarySlot = [numClasses]bool{
-	true, true, true, true, true, true, true, true, true, true, true, true, true,
+	true, true, true, true, true, true, true, true, true, true, true,
+	false, true, // 1.5K, 2K
+	true,        // 4K
 	false, true, // 6K, 8K
 	false, true, // 12K, 16K
 	false, false, true, // 20K, 24K, 32K
@@ -139,8 +148,17 @@ var isPrimarySlot = [numClasses]bool{
 
 // sizeToClass returns the internal class index for 1 <= size <= maxsize.
 func sizeToClass(size int) int {
-	if size <= 4096 {
+	if size <= 1024 {
 		return bits.Len32(uint32(size - 1))
+	}
+	if size <= 4096 {
+		if size <= 1536 {
+			return 11
+		}
+		if size <= 2048 {
+			return 12
+		}
+		return 13
 	}
 	return int(bigClassLUT[(size-1)>>11])
 }
@@ -151,11 +169,23 @@ func exactClassIndex(c int) int {
 	if c < 1 || c > maxsize {
 		return -1
 	}
-	if c <= 4096 {
+	if c <= 1024 {
 		if c&(c-1) != 0 {
 			return -1
 		}
 		return bits.Len32(uint32(c - 1))
+	}
+	if c <= 4096 {
+		switch c {
+		case 1536:
+			return 11
+		case 2048:
+			return 12
+		case 4096:
+			return 13
+		default:
+			return -1
+		}
 	}
 	i := int(bigClassLUT[(c-1)>>11])
 	if classSizes[i] != c {

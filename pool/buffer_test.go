@@ -205,12 +205,12 @@ func TestClassPoolPutReusesExpiredHead(t *testing.T) {
 // TestGetBufferClassSized verifies a non-power-of-2 request still gets a
 // class-sized buffer that PutBuffer pools back.
 func TestGetBufferClassSized(t *testing.T) {
-	i := classIndex(2048)
+	i := classIndex(1536)
 	resetClass(i)
 
 	b := GetBuffer(1500)
-	if cap(b) != 2048 {
-		t.Fatalf("GetBuffer(1500) cap = %d, want 2048 (class size)", cap(b))
+	if cap(b) != 1536 {
+		t.Fatalf("GetBuffer(1500) cap = %d, want 1536 (1.5 KiB class size)", cap(b))
 	}
 	var snapBefore StatsSnapshot
 	PoolStats(&snapBefore)
@@ -218,7 +218,11 @@ func TestGetBufferClassSized(t *testing.T) {
 	var snapAfter StatsSnapshot
 	PoolStats(&snapAfter)
 	if snapAfter[statsSlot[i]].Puts != snapBefore[statsSlot[i]].Puts+1 {
-		t.Fatal("GetBuffer(1500) buffer was not pooled into the 2048 bucket")
+		t.Fatal("GetBuffer(1500) buffer was not pooled into the 1536/2048 bucket")
+	}
+	stats, _ := AllClassStats()
+	if stats[i].Size != 1536 || stats[i].Occupancy != 1 {
+		t.Fatalf("1536B class stats = %+v, want Size=1536 Occupancy=1", stats[i])
 	}
 	resetClass(i)
 }
@@ -762,6 +766,15 @@ func TestHalfStepSizeClasses(t *testing.T) {
 		req     int
 		wantCap int
 	}{
+		{1024, 1024},
+		{1025, 1536},
+		{1250, 1536}, // typical QUIC STREAM frame payload
+		{1452, 1536}, // max QUIC UDP payload
+		{1500, 1536}, // Ethernet MTU
+		{1536, 1536},
+		{1537, 2048},
+		{2048, 2048},
+		{2049, 4096},
 		{4096, 4096},
 		{4097, 6144},
 		{6144, 6144},
