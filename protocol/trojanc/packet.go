@@ -112,6 +112,9 @@ func (c *PacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, fmt.Errorf("trojan: invalid destination address")
+	}
 	isV4 := addr.Is4()
 
 	// 1. Calculate header size accurately

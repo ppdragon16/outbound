@@ -135,10 +135,12 @@ func NewWs(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	wsPath, wsQuery, _ := strings.Cut(s.Path, "?")
 	wsUrl := url.URL{
-		Scheme: s.Scheme,
-		Host:   s.Host,
-		Path:   s.Path,
+		Scheme:   s.Scheme,
+		Host:     s.Host,
+		Path:     wsPath,
+		RawQuery: wsQuery,
 	}
 	ws := &Ws{
 		StatelessDialer: protocol.StatelessDialer{

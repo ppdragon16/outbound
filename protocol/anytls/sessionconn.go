@@ -100,6 +100,14 @@ type sessionConn struct {
 	// Single-reader invariant: exactly one goroutine (dae's r2l relay)
 	// calls Read; the mutex only serializes that reader against Close.
 	readMu sync.Mutex
+	// ctrlMu is a leaf mutex serializing Close's dead transition and deadline
+	// eviction against concurrent SetReadDeadline, SetWriteDeadline, and
+	// CloseWrite deadline updates so none of them can touch c.conn after the
+	// session is returned to the idle pool.
+	ctrlMu sync.Mutex
+	// finMu serializes sendFin() between CloseWrite and Close so an in-flight
+	// CloseWrite finishes before Close returns the session to the idle pool.
+	finMu  sync.Mutex
 	closed bool
 
 	// halfClosedDeadline is the read-deadline ceiling armed by CloseWrite,
@@ -356,12 +364,16 @@ func (c *sessionConn) Write(b []byte) (int, error) {
 func (c *sessionConn) Close() error {
 	var firstErr error
 	c.closeOnce.Do(func() {
-		// Evict a Read parked mid-frame on the TCP stream BEFORE taking
-		// readMu: Read holds that mutex across its blocking conn reads, so
-		// locking first would stall Close until the read's idle timeout
-		// expires. The deadline makes the in-flight Read return at once,
-		// releasing the lock microseconds later. (Do not reorder.)
+		// Mark dead and evict any parked Read under ctrlMu BEFORE taking
+		// readMu: Read holds readMu across its blocking conn reads, so
+		// locking readMu first would stall Close until the read's idle
+		// timeout expires. Holding ctrlMu across dead=true + SetReadDeadline
+		// guarantees no concurrent Set*Deadline or CloseWrite can race after
+		// eviction or mutate c.conn once the session returns to the pool.
+		c.ctrlMu.Lock()
+		c.dead.Store(true)
 		_ = c.conn.SetReadDeadline(time.Now())
+		c.ctrlMu.Unlock()
 
 		c.readMu.Lock()
 		defer c.readMu.Unlock()
@@ -369,7 +381,11 @@ func (c *sessionConn) Close() error {
 		// state is safe to inspect. Post-Close Reads are rejected by the
 		// closed flag; dead is kept in lockstep for paths that check it.
 		c.closed = true
-		c.dead.Store(true)
+
+		// Wait for any in-flight CloseWrite sendFin() to finish before
+		// deciding whether the session is clean enough to return to the pool.
+		c.finMu.Lock()
+		defer c.finMu.Unlock()
 
 		// Two states leave the stream off a frame boundary and make the
 		// session unfit for the idle pool:
@@ -451,17 +467,27 @@ func (c *sessionConn) sendFin() error {
 // so Close marks the session dead rather than pooling it; the pool
 // replenisher absorbs that cost.
 func (c *sessionConn) CloseWrite() error {
+	c.finMu.Lock()
+	if c.dead.Load() {
+		c.finMu.Unlock()
+		return net.ErrClosed
+	}
+	err := c.sendFin()
+	if err != nil {
+		c.writeHadError.Store(true)
+	}
+	c.finMu.Unlock()
+	if err != nil {
+		return err
+	}
+	c.ctrlMu.Lock()
+	defer c.ctrlMu.Unlock()
 	if c.dead.Load() {
 		return net.ErrClosed
 	}
-	if err := c.sendFin(); err != nil {
-		return err
-	}
 	d := time.Now().Add(halfCloseGrace)
 	c.halfClosedDeadline.Store(d.UnixNano())
-	if !c.dead.Load() {
-		_ = c.conn.SetReadDeadline(d)
-	}
+	_ = c.conn.SetReadDeadline(d)
 	return nil
 }
 
@@ -483,6 +509,8 @@ func (c *sessionConn) RemoteAddr() net.Addr {
 }
 
 func (c *sessionConn) SetReadDeadline(t time.Time) error {
+	c.ctrlMu.Lock()
+	defer c.ctrlMu.Unlock()
 	if c.dead.Load() {
 		return net.ErrClosed
 	}
@@ -501,6 +529,8 @@ func (c *sessionConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *sessionConn) SetWriteDeadline(t time.Time) error {
+	c.ctrlMu.Lock()
+	defer c.ctrlMu.Unlock()
 	if c.dead.Load() {
 		return net.ErrClosed
 	}

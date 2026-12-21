@@ -163,6 +163,9 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		if err != nil {
 			return 0, err
 		}
+		var saltCopy [32]byte
+		saltSaved := saltCopy[:c.cipherConf.SaltLen]
+		copy(saltSaved, salt)
 		c.cipherRead, err = CreateCipher(c.uPSK, salt, c.cipherConf)
 		if err != nil {
 			return 0, oops.Wrapf(err, "fail to initiate cipher")
@@ -195,7 +198,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 		// TODO: 不应该使用 bloom filter
 		if c.bloom != nil {
-			if c.bloom.ExistOrAdd(salt) {
+			if c.bloom.ExistOrAdd(saltSaved) {
 				return 0, protocol.ErrReplayAttack
 			}
 		}

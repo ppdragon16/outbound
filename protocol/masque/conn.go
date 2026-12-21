@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -293,7 +294,7 @@ func (pc *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // WriteToAddrPort is the allocation-free form of WriteTo.
 func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error) {
 	if len(p) > maxDatagramSize {
-		return 0, fmt.Errorf("masque: datagram exceeds %d bytes", maxDatagramSize)
+		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram exceeds %d bytes: %w", maxDatagramSize, io.ErrShortBuffer))
 	}
 	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	pc.writeMu.Lock()
@@ -366,17 +367,17 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if sendErr == nil {
 		return len(p), nil
 	}
-	pc.dropFlow(flow)
 	var tooLarge *quic.DatagramTooLargeError
 	if errors.As(sendErr, &tooLarge) {
-		// The budget is min(peer's max_datagram_frame_size, the current
-		// path MTU estimate); the latter grows as QUIC path MTU discovery
-		// completes. Report it so the operator can see the path's real
-		// capability (and whether the link's mtu= parameter is worth
-		// setting) instead of guessing.
-		return 0, fmt.Errorf("masque: datagram of %d bytes exceeds the tunnel budget of %d bytes (budget grows as QUIC path MTU discovery completes; measure the path before raising the link's mtu=)", len(p), tooLarge.MaxDataLen-2)
+		// Transient oversized datagram before PMTUD converges: drop only this
+		// packet without tearing down the healthy CONNECT-UDP flow.
+		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram of %d bytes exceeds the tunnel budget of %d bytes (budget grows as QUIC path MTU discovery completes; measure the path before raising the link's mtu=): %w", len(p), tooLarge.MaxDataLen-2, io.ErrShortBuffer))
 	}
-	if errors.Is(sendErr, os.ErrDeadlineExceeded) || errors.Is(sendErr, errMasqueClosed) {
+	if errors.Is(sendErr, os.ErrDeadlineExceeded) {
+		return 0, sendErr
+	}
+	pc.dropFlow(flow)
+	if errors.Is(sendErr, errMasqueClosed) {
 		return 0, sendErr
 	}
 	return 0, fmt.Errorf("masque: send datagram: %w", sendErr)

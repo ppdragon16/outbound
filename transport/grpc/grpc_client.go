@@ -273,6 +273,13 @@ func (c *ClientConn) Write(p []byte) (n int, err error) {
 }
 
 func (c *ClientConn) Close() error {
+	// Cancel c.ctx BEFORE acquiring deadlineMu so any concurrent Set*Deadline
+	// observes c.ctx.Err() != nil and cannot arm a new timer after cleanup.
+	select {
+	case <-c.ctx.Done():
+	default:
+		c.cancel()
+	}
 	c.deadlineMu.Lock()
 	if c.readDeadline != nil {
 		c.readDeadline.Stop()
@@ -283,11 +290,6 @@ func (c *ClientConn) Close() error {
 		c.writeDeadline = nil
 	}
 	c.deadlineMu.Unlock()
-	select {
-	case <-c.ctx.Done():
-	default:
-		c.cancel()
-	}
 	c.closer()
 	c.muReading.Lock()
 	if c.buf != nil {

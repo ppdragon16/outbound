@@ -92,8 +92,9 @@ type Client struct {
 	// paths whose MTU cannot carry it. See WithMTU.
 	initialPacketSize int
 
-	mu   sync.Mutex
-	conn *http3.ClientConn
+	mu     sync.Mutex
+	dialMu sync.Mutex
+	conn   *http3.ClientConn
 	// qconn is the QUIC connection behind conn, kept so a connection that
 	// died (idle timeout, server restart, path change) can be detected and
 	// replaced instead of being handed out for every later dial.
@@ -242,21 +243,41 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	return c, nil
 }
 
-// ensureConn lazily establishes the shared H3 connection.
+// ensureConn lazily establishes the shared H3 connection without holding c.mu
+// across blocking network/QUIC dial operations so Close() never stalls.
 func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if c.conn != nil && (c.qconn == nil || c.qconn.Context().Err() == nil) {
+		conn := c.conn
+		c.mu.Unlock()
+		return conn, nil
+	}
+	c.mu.Unlock()
+
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return nil, net.ErrClosed
 	}
 	if c.conn != nil {
 		if c.qconn == nil || c.qconn.Context().Err() == nil {
-			return c.conn, nil
+			conn := c.conn
+			c.mu.Unlock()
+			return conn, nil
 		}
 		// The cached connection is gone: drop it and release its transport/socket
 		// before dialing a fresh one. Keeping it would fail every subsequent dial.
 		c.releaseConnLocked()
 	}
+	c.mu.Unlock()
+
 	var qconn quic.Connection
 	var quicConf *quic.Config
 	var closeUnderlay func()
@@ -311,10 +332,22 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		QUICConfig:      quicConf,
 		EnableDatagrams: true,
 	}
-	c.conn = transport.NewClientConn(qconn)
+	h3conn := transport.NewClientConn(qconn)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = h3conn.CloseWithError(0, "client closed")
+		if closeUnderlay != nil {
+			closeUnderlay()
+		}
+		return nil, net.ErrClosed
+	}
+	c.conn = h3conn
 	c.qconn = qconn
 	c.closeUnderlay = closeUnderlay
-	return c.conn, nil
+	c.mu.Unlock()
+	return h3conn, nil
 }
 
 // releaseConnLocked clears the cached H3/QUIC connection and tears down any
@@ -466,10 +499,22 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		if err != nil {
 			return nil, err
 		}
-		if err := str.SendRequestHeader(req()); err != nil {
+		stop := context.AfterFunc(ctx, func() {
 			str.CancelRead(0)
 			str.CancelWrite(0)
+		})
+		err = str.SendRequestHeader(req())
+		canceled := !stop()
+		if err != nil {
+			str.CancelRead(0)
+			str.CancelWrite(0)
+			if canceled && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("masque: send CONNECT: %w", err)
+		}
+		if canceled {
+			return nil, ctx.Err()
 		}
 		return &tcpConn{
 			RequestStream: str,

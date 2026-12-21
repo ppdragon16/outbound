@@ -126,6 +126,11 @@ func (s *Smux) Connect() (err error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.closed.Store(false)
 	s.mu.Unlock()
+	if s.Dialer != nil {
+		if err = s.Dialer.Connect(); err != nil {
+			return err
+		}
+	}
 	// Pre-warm spare sessions in the background.
 	s.maybeReplenish()
 	return nil
@@ -145,15 +150,19 @@ func (s *Smux) Disconnect() error {
 		delete(s.idleTimers, ps)
 	}
 	s.idleTimerMu.Unlock()
-	for _, ps := range s.sessions {
-		ps.Close()
-	}
+	sessions := s.sessions
 	s.sessions = nil
 	// Wake any waiter parked in getSession so it observes closed and returns.
 	if s.dialCond != nil {
 		s.dialCond.Broadcast()
 	}
 	s.mu.Unlock()
+	for _, ps := range sessions {
+		ps.Close()
+	}
+	if s.Dialer != nil {
+		return s.Dialer.Disconnect()
+	}
 	return nil
 }
 

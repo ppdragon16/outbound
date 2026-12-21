@@ -83,6 +83,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 				tlsConfig := tls.TLSConfig{
 					Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 					Sni:            s.Plugin.Opts.Host,
+					Alpn:           "http/1.1",
 					AllowInsecure:  option.AllowInsecure,
 					PassthroughUdp: true,
 				}
@@ -90,10 +91,14 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 					return nil, err
 				}
 			}
+			wsPath := s.Plugin.Opts.Path
+			if wsPath == "" {
+				wsPath = "/"
+			}
 			wsConfig := ws.WsConfig{
 				Scheme:         "ws",
 				Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-				Path:           "/",
+				Path:           wsPath,
 				Hostname:       s.Plugin.Opts.Host,
 				PassthroughUdp: true,
 			}

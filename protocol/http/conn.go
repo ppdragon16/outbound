@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -228,9 +229,14 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		plainHTTPForward := isHttpReq && !c.proxy.https
 
 		var req *http.Request
+		var plainTrailing []byte
 		if plainHTTPForward {
-			// HTTP Request
-			req, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(probe)))
+			// HTTP Request: parse only the header block and retain any bytes
+			// coalesced after \r\n\r\n (partial POST/PUT body, chunked prefix,
+			// pipelined request, or Upgrade payload) verbatim so split-body
+			// requests are streamed instead of failing req.WriteProxy.
+			br := bufio.NewReader(bytes.NewReader(probe))
+			req, err = http.ReadRequest(br)
 			if err != nil {
 				if errors.Is(err, io.ErrUnexpectedEOF) {
 					// Buffer partial headers and wait for more data without
@@ -243,6 +249,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				c.plainReqBuf = nil
 				return 0, err
+			}
+			if rem := br.Buffered(); rem > 0 {
+				plainTrailing = make([]byte, rem)
+				_, _ = io.ReadFull(br, plainTrailing)
 			}
 			c.plainReqBuf = nil
 
@@ -303,12 +313,25 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 					_ = rawConn.SetDeadline(time.Time{})
 				}
 			}()
-			err = req.WriteProxy(rawConn)
-			if err != nil {
-				return 0, err
-			}
-
 			if plainHTTPForward {
+				var hdrBuf bytes.Buffer
+				fmt.Fprintf(&hdrBuf, "%s %s %s\r\n", req.Method, req.URL.String(), req.Proto)
+				if req.Host != "" {
+					fmt.Fprintf(&hdrBuf, "Host: %s\r\n", req.Host)
+				}
+				if len(req.TransferEncoding) > 0 {
+					fmt.Fprintf(&hdrBuf, "Transfer-Encoding: %s\r\n", strings.Join(req.TransferEncoding, ", "))
+				} else if req.ContentLength > 0 && req.Header.Get("Content-Length") == "" {
+					fmt.Fprintf(&hdrBuf, "Content-Length: %d\r\n", req.ContentLength)
+				}
+				_ = req.Header.Write(&hdrBuf)
+				hdrBuf.WriteString("\r\n")
+				if len(plainTrailing) > 0 {
+					hdrBuf.Write(plainTrailing)
+				}
+				if _, err = rawConn.Write(hdrBuf.Bytes()); err != nil {
+					return 0, err
+				}
 				// Clear the handshake deadline before publishConn replays any
 				// caller-installed pre-handshake deadlines.
 				_ = rawConn.SetDeadline(time.Time{})
@@ -318,6 +341,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				return len(b), nil
 			} else {
+				err = req.WriteProxy(rawConn)
+				if err != nil {
+					return 0, err
+				}
 				// We should read tcp connection here, and we will be guaranteed higher priority by chShakeFinished.
 				//
 				// The reader stays in the read path: http.ReadResponse fills
@@ -356,7 +383,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		}
 
 		// Thanks to v2fly/v2ray-core.
-		connectHttp2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, req *http.Request) (conn *http2Conn, n int, err error) {
+		connectHttp2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, req *http.Request, payload []byte) (conn *http2Conn, n int, err error) {
 			pr, pw := io.Pipe()
 			req.Body = pr
 
@@ -366,14 +393,15 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			done := make(chan struct{}, 1)
 
 			go func() {
-				_, pErr = pw.Write(b)
+				_, pErr = pw.Write(payload)
 				done <- struct{}{}
 			}()
 
 			resp, err := h2clientConn.RoundTrip(req) // nolint: bodyclose
 			if err != nil {
-				// Release the body writer so the goroutine above unblocks.
+				// Release the body writer and wait for it to finish before returning.
 				_ = pw.CloseWithError(err)
+				<-done
 				return nil, 0, err
 			}
 
@@ -389,7 +417,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				_ = resp.Body.Close()
 				return nil, 0, fmt.Errorf("proxy responded with non 200 code: %v", resp.Status)
 			}
-			return newHTTP2Conn(rawConn, pw, resp.Body), len(b), nil
+			return newHTTP2Conn(rawConn, pw, resp.Body), len(payload), nil
 		}
 
 		// connectHttp2Bounded bounds the h2 CONNECT setup. A cancelable context
@@ -404,12 +432,15 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				n    int
 				err  error
 			}
+			// Copy caller's slice before spawning so an early timeout return
+			// never races with the caller reusing b.
+			payload := append([]byte(nil), b...)
 			reqCtx, reqCancel := context.WithCancel(context.Background())
 			req = req.WithContext(reqCtx)
 			ch := make(chan result)
 			done := make(chan struct{})
 			go func() {
-				conn, n, err := connectHttp2(rawConn, h2clientConn, req)
+				conn, n, err := connectHttp2(rawConn, h2clientConn, req, payload)
 				if conn != nil {
 					conn.cancel = reqCancel
 				}

@@ -63,6 +63,11 @@ func PutPacketAddr(src []byte, addr *net.UDPAddr) error {
 
 func PutPacketAddrFromAddrPort(src []byte, ap netip.AddrPort) {
 	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		src[0] = 2
+		clear(src[1:19])
+		return
+	}
 	if addr.Is4() {
 		src[0] = 1
 		ip4 := addr.As4()

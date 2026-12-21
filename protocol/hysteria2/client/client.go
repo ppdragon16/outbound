@@ -85,6 +85,9 @@ func (c *Client) OpenStream(ctx context.Context) (*utils.QStream, error) {
 }
 
 func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.Time) (net.Conn, error) {
+	if !dialDeadline.IsZero() {
+		_ = stream.SetDeadline(dialDeadline)
+	}
 	// Send request
 	err := protocol.WriteTCPRequest(stream, addr)
 	if err != nil {
@@ -102,9 +105,6 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 		// to the first Read() call. Keep the dial deadline armed on the
 		// stream until the response is consumed, independently of caller
 		// deadlines.
-		if !dialDeadline.IsZero() {
-			_ = stream.SetDeadline(dialDeadline)
-		}
 		return &tcpConn{
 			Orig:             stream,
 			PseudoLocalAddr:  conn.LocalAddr(),
@@ -117,6 +117,9 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 	ok, msg, err := protocol.ReadTCPResponse(stream)
 	if err != nil {
 		return nil, err
+	}
+	if !dialDeadline.IsZero() {
+		_ = stream.SetDeadline(time.Time{})
 	}
 	if !ok {
 		return nil, oops.In("Hysteria2").Errorf("from remote: %v", msg)

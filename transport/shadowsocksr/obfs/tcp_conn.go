@@ -70,6 +70,9 @@ func (c *Conn) SetAddrLen(addrLen int) {
 }
 
 func (c *Conn) Read(b []byte) (n int, err error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	// Conn Read: obfs->ss->proto
