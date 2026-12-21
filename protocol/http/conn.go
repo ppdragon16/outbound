@@ -624,14 +624,21 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 		return nil, nil, fmt.Errorf("h2ConnsPool.GetClientConn: %w", err)
 	}
 	nextProto := ""
-	if tlsConn, ok := rawConn.(*utls.Conn); ok {
-		if err := tlsConn.Handshake(); err != nil {
+	switch tlsConn := rawConn.(type) {
+	case *utls.UConn:
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
 			return nil, nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
-	} else if tlsConn, ok := rawConn.(*xtls.Conn); ok {
-		if err := tlsConn.Handshake(); err != nil {
+	case *utls.Conn:
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, nil, err
+		}
+		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
+	case *xtls.Conn:
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
 			return nil, nil, err
 		}

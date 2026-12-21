@@ -92,8 +92,15 @@ func (s *HTTP) URL() url.URL {
 		Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Fragment: s.Name,
 	}
+	q := url.Values{}
 	if s.SNI != "" {
-		u.RawQuery = url.Values{"sni": []string{s.SNI}, "allowInsecure": []string{common.BoolToString(s.AllowInsecure)}}.Encode()
+		q.Set("sni", s.SNI)
+	}
+	if s.AllowInsecure || s.SNI != "" {
+		q.Set("allowInsecure", common.BoolToString(s.AllowInsecure))
+	}
+	if len(q) > 0 {
+		u.RawQuery = q.Encode()
 	}
 	if s.Username != "" {
 		if s.Password != "" {

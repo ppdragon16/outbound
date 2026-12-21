@@ -92,6 +92,7 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	uAddress := uAddr.String()
 	h, p, err := net.SplitHostPort(uAddress)
 	if err != nil {
+		_ = ctrlConn.Close()
 		return nil, fmt.Errorf("[socks5] invalid bind address: %w", err)
 	}
 	// if returned bind ip is unspecified
@@ -103,6 +104,7 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 
 	conn, err := s.ParentDialer.DialContext(ctx, "udp", uAddress)
 	if err != nil {
+		_ = ctrlConn.Close()
 		return nil, fmt.Errorf("[socks5] dialudp to %s error: %w", uAddress, err)
 	}
 

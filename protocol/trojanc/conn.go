@@ -93,10 +93,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	}
 
 	if !c.onceWrite {
-		// Calculate potential header size: Pass(56) + CRLF(2) + Cmd(1) + Addr(max 259) + CRLF(2)
-		// Total max header is 320 bytes.
+		// Coalesce Trojan header + first payload into a single pooled write (up
+		// to 64 KiB) so the first flight stays a single TLS record and single
+		// syscall instead of emitting an isolated ~70B header record.
 		const maxHeaderLen = 56 + 2 + 1 + 259 + 2
-		buf := pool.GetBuffer(maxHeaderLen)
+		const maxCoalesceLen = 64 << 10
+		bufSize := min(maxHeaderLen+len(b), maxCoalesceLen)
+		buf := pool.GetBuffer(bufSize)
 		defer pool.PutBuffer(buf)
 
 		// 1. Write Password Hash and CRLF
@@ -116,17 +119,16 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		// 3. Write second CRLF
 		curr += copy(buf[curr:], CRLF)
 
-		// 4. Send header + payload without copying b into a large pooled buffer.
-		if len(b) == 0 {
-			if _, err := iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+		// 4. Append payload into the same pooled buffer up to bufSize, then write tail if any.
+		inlined := copy(buf[curr:], b)
+		if _, err := iout.WriteFull(c.Conn, buf[:curr+inlined]); err != nil {
+			c.writeBroken = true
+			return 0, fmt.Errorf("failed to write handshake: %w", err)
+		}
+		if inlined < len(b) {
+			if _, err := iout.WriteFull(c.Conn, b[inlined:]); err != nil {
 				c.writeBroken = true
-				return 0, fmt.Errorf("failed to write handshake: %w", err)
-			}
-		} else {
-			bufs := net.Buffers{buf[:curr], b}
-			if _, err := bufs.WriteTo(c.Conn); err != nil {
-				c.writeBroken = true
-				return 0, fmt.Errorf("failed to write handshake: %w", err)
+				return inlined, fmt.Errorf("failed to write handshake: %w", err)
 			}
 		}
 

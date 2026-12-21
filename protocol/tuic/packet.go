@@ -99,13 +99,12 @@ type quicStreamPacketConn struct {
 	writeScratch []byte
 	writeMu      sync.Mutex
 
-	// deFraggers reassembles fragmented packets by PKT_ID.
-	// Only accessed from the single ReadFromAddrPort reader goroutine;
-	// a plain map is sufficient (no concurrent reads).
-	deFraggers map[uint16]*deFragger
-	// lastSweep bounds how often ReadFromAddrPort scans deFraggers for
-	// abandoned reassemblies. Same single-goroutine domain as deFraggers.
-	lastSweep time.Time
+	// deFraggers reassembles fragmented packets by PKT_ID. Guarded by
+	// deFraggerMu so Close() can release incomplete fragments even if
+	// ReadFromAddrPort never resumes.
+	deFraggerMu sync.Mutex
+	deFraggers  map[uint16]*deFragger
+	lastSweep   time.Time
 
 	muTimer       sync.Mutex
 	deadlineTimer *time.Timer
@@ -160,6 +159,7 @@ func (q *quicStreamPacketConn) close() (err error) {
 		pkts := q.incomingPackets
 		q.incomingPackets = nil
 		pkts.Close()
+		q.releaseDeFraggers()
 
 		// Return the conn-private write scratch (H3) to the pool. This must
 		// take writeMu: a concurrent WriteToAddrPort may still be
@@ -317,6 +317,13 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 				packet.Release()
 				return
 			}
+			q.deFraggerMu.Lock()
+			if q.closed.Load() {
+				q.deFraggerMu.Unlock()
+				packet.Release()
+				err = net.ErrClosed
+				return
+			}
 			var d *deFragger
 			if v, ok := q.deFraggers[packet.PKT_ID]; ok {
 				d = v
@@ -337,9 +344,11 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 			var assembled bool
 			if n, ap, assembled = d.Feed(packet, p); assembled {
 				delete(q.deFraggers, packet.PKT_ID)
+				q.deFraggerMu.Unlock()
 				putDeFragger(d)
 				return
 			}
+			q.deFraggerMu.Unlock()
 		}
 	} else {
 		err = net.ErrClosed
@@ -348,10 +357,10 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 }
 
 // sweepDeFraggersIfDue releases abandoned reassemblies whose fragments never
-// completed (a fragment was lost). Runs at most once per deFraggerSweepInterval
-// to keep the hot path cheap; deFraggers is only touched from the single
-// ReadFromAddrPort goroutine, so no synchronization is needed.
+// completed (a fragment was lost). Runs at most once per deFraggerSweepInterval.
 func (q *quicStreamPacketConn) sweepDeFraggersIfDue() {
+	q.deFraggerMu.Lock()
+	defer q.deFraggerMu.Unlock()
 	if len(q.deFraggers) == 0 {
 		return
 	}
@@ -369,10 +378,12 @@ func (q *quicStreamPacketConn) sweepDeFraggersIfDue() {
 	}
 }
 
-// releaseDeFraggers releases every in-flight reassembly. Called when the
-// association closes so pooled buffers are returned even if the read loop is
-// never resumed.
+// releaseDeFraggers releases every in-flight reassembly. Called both when
+// Close() runs and when ReadFromAddrPort observes closure so pooled buffers
+// are always returned even if the read loop never resumes.
 func (q *quicStreamPacketConn) releaseDeFraggers() {
+	q.deFraggerMu.Lock()
+	defer q.deFraggerMu.Unlock()
 	for pktID, d := range q.deFraggers {
 		d.releaseAll()
 		putDeFragger(d)

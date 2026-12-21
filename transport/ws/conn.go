@@ -41,7 +41,10 @@ func (c *conn) Read(b []byte) (n int, err error) {
 }
 
 func (c *conn) Write(b []byte) (n int, err error) {
-	return len(b), c.Conn.WriteMessage(websocket.BinaryMessage, b)
+	if err = c.Conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (c *conn) SetDeadline(t time.Time) error {

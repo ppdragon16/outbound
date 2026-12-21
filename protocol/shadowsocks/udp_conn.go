@@ -109,8 +109,10 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	ciph.Seal(plaintext[:0], ciphers.ZeroNonce[:c.cipherConf.NonceLen], plaintext, nil)
 
 	// 6. Transmit
-	_, err = c.Conn.Write(buf[:totalBufLen])
-	return len(b), err
+	if _, err = c.Conn.Write(buf[:totalBufLen]); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {

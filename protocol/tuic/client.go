@@ -55,7 +55,7 @@ type clientImpl struct {
 	quicConn  quic.Connection
 	connMutex sync.Mutex
 
-	closed bool
+	closed atomic.Bool
 
 	udpIncomingPacketsMap sync.Map
 
@@ -385,18 +385,27 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 }
 
 func (t *clientImpl) deferQuicConn(quicConn quic.Connection, err error) {
-	if err != nil && !errors.Is(err, common.ErrTooManyOpenStreams) {
-		t.forceClose(quicConn, err)
+	if err == nil || errors.Is(err, common.ErrTooManyOpenStreams) {
+		return
 	}
+	var streamLimitErr *quic.StreamLimitReachedError
+	var streamLimitVal quic.StreamLimitReachedError
+	var streamErr *quic.StreamError
+	var dgramTooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &streamLimitErr) || errors.As(err, &streamLimitVal) ||
+		errors.As(err, &streamErr) || errors.As(err, &dgramTooLarge) {
+		return
+	}
+	t.forceClose(quicConn, err)
 }
 
 func (t *clientImpl) forceClose(quicConn quic.Connection, err error) {
 	t.connMutex.Lock()
-	if t.closed {
+	if t.closed.Load() {
 		t.connMutex.Unlock()
 		return
 	}
-	t.closed = true
+	t.closed.Store(true)
 	if t.onClose != nil {
 		go t.onClose()
 		t.onClose = nil
@@ -439,7 +448,7 @@ func (t *clientImpl) Close() error {
 }
 
 func (t *clientImpl) DialContextWithDialer(ctx context.Context, metadata *protocol.Metadata, dialer netproxy.Dialer, dialFn common.DialFunc) (net.Conn, error) {
-	if t.closed {
+	if t.closed.Load() {
 		return nil, common.ErrClientClosed
 	}
 	quicConn, err := t.getQuicConn(ctx, dialer, dialFn)
@@ -454,6 +463,11 @@ func (t *clientImpl) DialContextWithDialer(ctx context.Context, metadata *protoc
 		defer pool.PutBuffer(buf)
 		quicStream, err := quicConn.OpenStream()
 		if err != nil {
+			var streamLimitErr *quic.StreamLimitReachedError
+			var streamLimitVal quic.StreamLimitReachedError
+			if errors.As(err, &streamLimitErr) || errors.As(err, &streamLimitVal) {
+				return nil, common.ErrTooManyOpenStreams
+			}
 			return nil, err
 		}
 		stream = common.NewSafeStreamConn(
@@ -535,7 +549,7 @@ func writeConnectBuf(metadata *protocol.Metadata) []byte {
 }
 
 func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *protocol.Metadata, dialer netproxy.Dialer, dialFn common.DialFunc) (*quicStreamPacketConn, error) {
-	if t.closed {
+	if t.closed.Load() {
 		return nil, common.ErrClientClosed
 	}
 	quicConn, err := t.getQuicConn(ctx, dialer, dialFn)

@@ -2,11 +2,12 @@ package smux
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
@@ -58,7 +59,10 @@ func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err er
 
 	// 3. Read the payload.
 	if int(length) > len(b) {
-		return 0, netip.AddrPort{}, fmt.Errorf("buffer too small: %d < %d", len(b), length)
+		if _, drainErr := io.CopyN(io.Discard, &c.Conn, int64(length)); drainErr != nil {
+			return 0, netip.AddrPort{}, drainErr
+		}
+		return 0, addr, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	n, err = io.ReadFull(&c.Conn, b[:length])
 	if err != nil {
@@ -71,6 +75,9 @@ func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 	if len(b) == 0 {
 		_, err = c.Conn.Write(nil)
 		return 0, err
+	}
+	if len(b) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	headerLen := socks5.PutAddrPortLen(c.wrBuf[:], ap, uint16(len(b)))
 	pkt := pool.GetBuffer(headerLen + len(b))

@@ -213,7 +213,7 @@ func AddressFromString(addr string) (*AddressInfo, error) {
 // For IPv4: writes 9 bytes (1+4+2+2). For IPv6: writes 21 bytes (1+16+2+2).
 // It panics if buf is too small.
 func PutAddrPortLen(buf []byte, ap netip.AddrPort, payloadLen uint16) int {
-	addr := ap.Addr()
+	addr := ap.Addr().Unmap()
 	port := ap.Port()
 	if addr.Is4() {
 		buf[0] = byte(AddressTypeIPv4)
