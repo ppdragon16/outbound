@@ -111,6 +111,13 @@ func (u *udpConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err erro
 			return 0, netip.AddrPort{}, io.ErrClosedPipe
 		case <-u.readDeadline.Wait():
 			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+		default:
+		}
+		select {
+		case <-u.ctx.Done():
+			return 0, netip.AddrPort{}, io.ErrClosedPipe
+		case <-u.readDeadline.Wait():
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		case datagram, ok := <-u.ReceiveCh:
 			if !ok {
 				return 0, netip.AddrPort{}, io.EOF

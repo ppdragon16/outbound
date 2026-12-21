@@ -59,14 +59,19 @@ func (p *Packets) Close() error {
 	}
 	p.closed.Store(true)
 	// Drain buffered packets so pool-backed resources are returned.
-	// No new PushBack can run concurrently — it would block on p.mu.
-	for len(p.ch) > 0 {
-		if pkt := <-p.ch; pkt != nil {
-			pkt.Release()
+	// Use a non-blocking select because PopFrontBlock receives from p.ch
+	// without holding p.mu and may concurrently drain the last element.
+	for {
+		select {
+		case pkt := <-p.ch:
+			if pkt != nil {
+				pkt.Release()
+			}
+		default:
+			close(p.ch)
+			return nil
 		}
 	}
-	close(p.ch)
-	return nil
 }
 
 type quicStreamPacketConn struct {

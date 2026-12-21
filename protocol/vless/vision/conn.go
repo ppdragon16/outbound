@@ -124,9 +124,12 @@ func (vc *Conn) Read(b []byte) (int, error) {
 // CloseWrite half-closes the write side. In direct-copy mode the FIN goes
 // straight to the underlay TCP socket; otherwise it is forwarded through the
 // vless overlay conn.
-// Close closes the terminal conn Vision unwrapped rather than the raw socket
-// held in vc.Conn, so the TLS layer releases its pooled buffers.
+// Close closes overlayConn (stopping e.g. vless.Conn's flushTimer and closing
+// the wrapped TLS/REALITY conn so pooled buffers are released).
 func (vc *Conn) Close() error {
+	if vc.overlayConn != nil {
+		return vc.overlayConn.Close()
+	}
 	if vc.closeConn != nil {
 		return vc.closeConn.Close()
 	}

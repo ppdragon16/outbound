@@ -310,16 +310,21 @@ func (s *session) startHeartbeat() {
 	go func() {
 		ticker := time.NewTicker(s.heartbeatInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			if s.Closed() {
+		for {
+			select {
+			case <-s.doneCh:
 				return
-			}
-			// No timeout special-case: Probe carries its own deadline, so
-			// a timeout is a genuinely stalled connection (or one whose
-			// conn died under us) — not a stale-deadline artifact to wipe.
-			if err := s.Probe(); err != nil {
-				s.Close()
-				return
+			case <-ticker.C:
+				if s.Closed() {
+					return
+				}
+				// No timeout special-case: Probe carries its own deadline, so
+				// a timeout is a genuinely stalled connection (or one whose
+				// conn died under us) — not a stale-deadline artifact to wipe.
+				if err := s.Probe(); err != nil {
+					s.Close()
+					return
+				}
 			}
 		}
 	}()

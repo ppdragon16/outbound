@@ -207,6 +207,9 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	firstWrite := !c.onceWrite
+	if !firstWrite && len(b) == 0 {
+		return 0, nil
+	}
 
 	overhead := (2 + c.cipherConf.TagLen) + c.cipherConf.TagLen
 

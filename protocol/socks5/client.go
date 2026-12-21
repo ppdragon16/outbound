@@ -95,8 +95,8 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		_ = ctrlConn.Close()
 		return nil, fmt.Errorf("[socks5] invalid bind address: %w", err)
 	}
-	// if returned bind ip is unspecified
-	if h == "" {
+	// if returned bind ip is unspecified (empty, 0.0.0.0, or ::)
+	if ip := net.ParseIP(h); h == "" || (ip != nil && ip.IsUnspecified()) {
 		// indicate using conventional addr
 		h, _, _ = net.SplitHostPort(s.addr)
 		uAddress = net.JoinHostPort(h, p)

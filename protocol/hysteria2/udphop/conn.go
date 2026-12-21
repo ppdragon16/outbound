@@ -243,6 +243,13 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 		return 0, nil, net.ErrClosed
 	case <-u.readDeadline.Wait():
 		return 0, nil, os.ErrDeadlineExceeded
+	default:
+	}
+	select {
+	case <-u.ctx.Done():
+		return 0, nil, net.ErrClosed
+	case <-u.readDeadline.Wait():
+		return 0, nil, os.ErrDeadlineExceeded
 	case p := <-u.recvQueue:
 		if p.Err != nil {
 			return 0, nil, p.Err
@@ -264,6 +271,13 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 // *net.UDPAddr RemoteAddr. (Chained dialers that return custom Addr types
 // never reach this code as valid UDP anyway.)
 func (u *udpHopPacketConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
+	select {
+	case <-u.ctx.Done():
+		return 0, netip.AddrPort{}, net.ErrClosed
+	case <-u.readDeadline.Wait():
+		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+	default:
+	}
 	select {
 	case <-u.ctx.Done():
 		return 0, netip.AddrPort{}, net.ErrClosed

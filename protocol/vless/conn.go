@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
@@ -44,8 +45,9 @@ type Conn struct {
 	onceWrite   bool
 	onceRead    sync.Once
 	readInitErr error
+	timerMu     sync.Mutex
 	flushTimer  *time.Timer
-	closed      bool
+	closed      atomic.Bool
 
 	addonsBytes []byte
 	readWrapper netproxy.ReadWrapper
@@ -67,15 +69,16 @@ func (c *Conn) CloseWrite() error {
 	return nil
 }
 
-// Close stops any pending initial-flush timer and closes the underlying conn.
+// Close stops any pending initial-flush timer and closes the underlying conn
+// without waiting on writeMutex (which Write holds across blocking I/O).
 func (c *Conn) Close() error {
-	c.writeMutex.Lock()
-	c.closed = true
+	c.closed.Store(true)
+	c.timerMu.Lock()
 	if c.flushTimer != nil {
 		c.flushTimer.Stop()
 		c.flushTimer = nil
 	}
-	c.writeMutex.Unlock()
+	c.timerMu.Unlock()
 	return c.Conn.Close()
 }
 
@@ -106,12 +109,12 @@ func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err erro
 		}
 	}
 	if metadata.Network == "tcp" && metadata.IsClient {
-		c.writeMutex.Lock()
+		c.timerMu.Lock()
 		c.flushTimer = time.AfterFunc(100*time.Millisecond, func() {
 			// avoid the situation where the server sends messages first
 			_, _ = c.Write(nil)
 		})
-		c.writeMutex.Unlock()
+		c.timerMu.Unlock()
 	}
 	return c, nil
 }
@@ -157,13 +160,15 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	// logrus.Println("VLESS CONN WRITE", hex.EncodeToString(b))
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	c.timerMu.Lock()
 	if c.flushTimer != nil {
 		c.flushTimer.Stop()
 		c.flushTimer = nil
 	}
+	c.timerMu.Unlock()
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
 		if len(b) > math.MaxUint16 {
 			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
@@ -205,9 +210,14 @@ func (c *Conn) write(b []byte) (n int, err error) {
 				if err != nil {
 					return 0, fmt.Errorf("write header: %w", err)
 				}
+				// Header and inlined prefix are already on the wire; mark
+				// onceWrite before writing the tail so a tail error never
+				// causes a subsequent Write to emit a duplicate VLESS header.
+				c.onceWrite = true
 				if inlined < len(b) {
-					if _, err = iout.WriteFull(c.Conn, b[inlined:]); err != nil {
-						return inlined, fmt.Errorf("write header: %w", err)
+					n2, err := iout.WriteFull(c.Conn, b[inlined:])
+					if err != nil {
+						return inlined + n2, fmt.Errorf("write payload tail: %w", err)
 					}
 				}
 			}

@@ -408,6 +408,11 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	s.dialLatency = time.Since(start)
 
 	d.mu.Lock()
+	if d.ctx.Err() != nil {
+		d.mu.Unlock()
+		_ = s.Close()
+		return nil, net.ErrClosed
+	}
 	d.sessions[seq] = s
 	d.mu.Unlock()
 
@@ -585,18 +590,25 @@ func (d *Dialer) cleanupIdleSessions() {
 	}
 
 	// Remove the closing sessions from the pool and refresh the kept ones'
-	// idle timestamps under a brief lock.
+	// idle timestamps under a brief lock. Re-verify each candidate is still in
+	// idleSessions and idle so we never close a session checked out concurrently.
+	var toClose []*session
 	d.mu.Lock()
 	for _, s := range expired {
-		delete(d.idleSessions, s.seq)
+		if cur, ok := d.idleSessions[s.seq]; ok && cur == s && s.ActiveStreams() == 0 {
+			delete(d.idleSessions, s.seq)
+			toClose = append(toClose, s)
+		}
 	}
 	for _, s := range toKeep {
-		s.idleSince = time.Now() // protect the fastest
+		if cur, ok := d.idleSessions[s.seq]; ok && cur == s {
+			s.idleSince = time.Now() // protect the fastest
+		}
 	}
 	d.mu.Unlock()
 
 	// Close outside the lock.
-	for _, s := range expired {
+	for _, s := range toClose {
 		s.Close()
 	}
 }

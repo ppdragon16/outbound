@@ -27,10 +27,10 @@ func NewPktConn(c net.Conn, ctrlConn net.Conn) *PktConn {
 	}
 
 	go func() {
-		buf := pool.GetBuffer(1)
-		defer pool.PutBuffer(buf)
+		var buf [1]byte
+		defer ctrlConn.Close()
 		for {
-			_, err := ctrlConn.Read(buf)
+			_, err := ctrlConn.Read(buf[:])
 			if err, ok := err.(net.Error); ok && err.Timeout() {
 				continue
 			}

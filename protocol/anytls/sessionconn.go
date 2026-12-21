@@ -340,6 +340,9 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *sessionConn) Write(b []byte) (int, error) {
+	if c.dead.Load() {
+		return 0, net.ErrClosed
+	}
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -448,12 +451,17 @@ func (c *sessionConn) sendFin() error {
 // so Close marks the session dead rather than pooling it; the pool
 // replenisher absorbs that cost.
 func (c *sessionConn) CloseWrite() error {
+	if c.dead.Load() {
+		return net.ErrClosed
+	}
 	if err := c.sendFin(); err != nil {
 		return err
 	}
 	d := time.Now().Add(halfCloseGrace)
 	c.halfClosedDeadline.Store(d.UnixNano())
-	_ = c.conn.SetReadDeadline(d)
+	if !c.dead.Load() {
+		_ = c.conn.SetReadDeadline(d)
+	}
 	return nil
 }
 
@@ -475,6 +483,9 @@ func (c *sessionConn) RemoteAddr() net.Addr {
 }
 
 func (c *sessionConn) SetReadDeadline(t time.Time) error {
+	if c.dead.Load() {
+		return net.ErrClosed
+	}
 	// After a half-close the stream is terminal: cap every re-arm (including
 	// clearing via zero time) at the grace deadline. Without this, relay data
 	// still in flight when the client disconnects tricks the relay loop into
@@ -490,6 +501,9 @@ func (c *sessionConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *sessionConn) SetWriteDeadline(t time.Time) error {
+	if c.dead.Load() {
+		return net.ErrClosed
+	}
 	return c.conn.SetWriteDeadline(t)
 }
 
