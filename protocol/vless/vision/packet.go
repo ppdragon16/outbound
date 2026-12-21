@@ -200,49 +200,39 @@ func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err e
 	if dataLen > math.MaxUint16 {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
+	packetAddrLen := IPAddrToPacketAddrLength(ap)
+	if packetAddrLen == 0 {
+		return 0, errors.New("invalid IP")
+	}
+	prefixLen := 7 + packetAddrLen
+	buf := pool.GetBuffer(prefixLen + 2 + dataLen)
+	defer pool.PutBuffer(buf)
+	if err := PutPacketAddr(buf[7:prefixLen], ap); err != nil {
+		return 0, err
+	}
+	metaLen := prefixLen - 2
+	buf[0] = byte(metaLen >> 8)
+	buf[1] = byte(metaLen)
+	buf[2] = 0
+	buf[3] = 0
+	buf[5] = 1 // option
+	buf[6] = 2 // udp
+	buf[prefixLen] = byte(dataLen >> 8)
+	buf[prefixLen+1] = byte(dataLen)
+	copy(buf[prefixLen+2:], p)
+
 	pc.muWrite.Lock()
 	defer pc.muWrite.Unlock()
-	prefix, err := pc.prefixPacketFromAddrPort(ap)
-	if err != nil {
-		return 0, err
-	}
-	defer pool.PutBuffer(prefix)
-	_, err = iout.MultiWrite(pc.writer, prefix, []byte{byte(dataLen >> 8), byte(dataLen)}, p)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (pc *PacketConn) prefixPacketFromAddrPort(address netip.AddrPort) ([]byte, error) {
-	packetAddrLen := IPAddrToPacketAddrLength(address)
-	prefix := pool.GetBuffer(7 + packetAddrLen)
-	l := len(prefix) - 2
-	err := PutPacketAddr(prefix[7:], address)
-	if err != nil {
-		pool.PutBuffer(prefix)
-		return nil, err
-	}
 	if pc.needHandshake {
 		pc.needHandshake = false
-		prefix[0] = byte(l >> 8)
-		prefix[1] = byte(l)
-		prefix[2] = 0
-		prefix[3] = 0
-		prefix[4] = 1 // new
-		prefix[5] = 1 // option
-		prefix[6] = 2 // udp
+		buf[4] = 1 // new
 	} else {
-		prefix[0] = byte(l >> 8)
-		prefix[1] = byte(l)
-		prefix[2] = 0
-		prefix[3] = 0
-		prefix[4] = 2 // keep
-		prefix[5] = 1 // option
-		prefix[6] = 2 // udp
+		buf[4] = 2 // keep
 	}
-
-	return prefix, err
+	if _, err = iout.WriteFull(pc.writer, buf); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
 }
 
 func IPAddrToPacketAddrLength(addr netip.AddrPort) int {
@@ -265,13 +255,15 @@ func PutPacketAddr(src []byte, addr netip.AddrPort) error {
 	}
 
 	if nip.Is4() {
+		ip4 := nip.As4()
 		binary.BigEndian.PutUint16(src[0:2], addr.Port())
 		src[2] = 1
-		copy(src[3:7], nip.AsSlice())
+		copy(src[3:7], ip4[:])
 	} else {
+		ip16 := nip.As16()
 		binary.BigEndian.PutUint16(src[0:2], addr.Port())
 		src[2] = 3
-		copy(src[3:19], nip.AsSlice())
+		copy(src[3:19], ip16[:])
 	}
 
 	return nil

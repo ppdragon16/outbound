@@ -93,10 +93,12 @@ func (f *FragmentConn) Write(b []byte) (n int, err error) {
 			if _, err := f.Conn.Write(buf[:5+l]); err != nil {
 				return 0, err
 			}
-			time.Sleep(time.Duration(randBetween(f.minInterval, f.maxInterval)) * time.Millisecond)
 		}
 		if from == len(data) {
 			break
+		}
+		if f.maxInterval != 0 {
+			time.Sleep(time.Duration(randBetween(f.minInterval, f.maxInterval)) * time.Millisecond)
 		}
 	}
 	if len(hello) > 0 {

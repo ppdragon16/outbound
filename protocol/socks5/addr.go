@@ -216,14 +216,16 @@ func PutAddrPortLen(buf []byte, ap netip.AddrPort, payloadLen uint16) int {
 	addr := ap.Addr().Unmap()
 	port := ap.Port()
 	if addr.Is4() {
+		ip4 := addr.As4()
 		buf[0] = byte(AddressTypeIPv4)
-		copy(buf[1:5], addr.AsSlice())
+		copy(buf[1:5], ip4[:])
 		binary.BigEndian.PutUint16(buf[5:7], port)
 		binary.BigEndian.PutUint16(buf[7:9], payloadLen)
 		return 9
 	}
+	ip16 := addr.As16()
 	buf[0] = byte(AddressTypeIPv6)
-	copy(buf[1:17], addr.AsSlice())
+	copy(buf[1:17], ip16[:])
 	binary.BigEndian.PutUint16(buf[17:19], port)
 	binary.BigEndian.PutUint16(buf[19:21], payloadLen)
 	return 21
@@ -235,17 +237,19 @@ func WriteAddrPort(ap netip.AddrPort, w io.Writer) error {
 
 	if addr.Is4() {
 		// ATYP(1) + IP(4) + PORT(2)
+		ip4 := addr.As4()
 		var buf [7]byte
 		buf[0] = byte(AddressTypeIPv4)
-		copy(buf[1:5], addr.AsSlice())
+		copy(buf[1:5], ip4[:])
 		binary.BigEndian.PutUint16(buf[5:7], port)
 		_, err := w.Write(buf[:])
 		return err
 	} else {
 		// ATYP(1) + IP(16) + PORT(2)
+		ip16 := addr.As16()
 		var buf [19]byte
 		buf[0] = byte(AddressTypeIPv6)
-		copy(buf[1:17], addr.AsSlice())
+		copy(buf[1:17], ip16[:])
 		binary.BigEndian.PutUint16(buf[17:19], port)
 		_, err := w.Write(buf[:])
 		return err
