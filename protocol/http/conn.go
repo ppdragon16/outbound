@@ -47,6 +47,7 @@ type Conn struct {
 	muShake             sync.Mutex
 	muFinishShakeFuncs  sync.Mutex
 	finishShakeFuncs    []func(conn net.Conn)
+	plainReqBuf         []byte
 	closed              atomic.Bool
 
 	isH2 bool
@@ -204,24 +205,46 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		return existingConn.Write(b)
 	default:
 		// Handshake
-		defer c.cancelShakeFinished()
-		_, firstLine, _ := bufio.ScanLines(b, true)
-		isHttpReq := httpReqLineRe.Match(firstLine)
+		handshakeDone := true
+		defer func() {
+			if handshakeDone {
+				c.cancelShakeFinished()
+			}
+		}()
+		var probe []byte
+		if len(c.plainReqBuf) > 0 {
+			const maxPlainReqBuf = 64 << 10
+			if len(c.plainReqBuf)+len(b) > maxPlainReqBuf {
+				c.plainReqBuf = nil
+				return 0, errors.New("http proxy plain request header too large")
+			}
+			c.plainReqBuf = append(c.plainReqBuf, b...)
+			probe = c.plainReqBuf
+		} else {
+			probe = b
+		}
+		_, firstLine, _ := bufio.ScanLines(probe, true)
+		isHttpReq := len(c.plainReqBuf) > 0 || httpReqLineRe.Match(firstLine)
 		plainHTTPForward := isHttpReq && !c.proxy.https
 
 		var req *http.Request
 		if plainHTTPForward {
 			// HTTP Request
-
-			req, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(b)))
+			req, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(probe)))
 			if err != nil {
 				if errors.Is(err, io.ErrUnexpectedEOF) {
-					// Request more data.
+					// Buffer partial headers and wait for more data without
+					// marking the handshake finished.
+					if len(c.plainReqBuf) == 0 {
+						c.plainReqBuf = append([]byte(nil), b...)
+					}
+					handshakeDone = false
 					return len(b), nil
 				}
-				// Error
+				c.plainReqBuf = nil
 				return 0, err
 			}
+			c.plainReqBuf = nil
 
 			req.URL.Scheme = "http"
 			req.URL.Host = c.tgt
@@ -369,31 +392,45 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			return newHTTP2Conn(rawConn, pw, resp.Body), len(b), nil
 		}
 
-		// connectHttp2Bounded bounds the h2 CONNECT setup. The request context
-		// cannot carry a deadline here: the CONNECT stream must outlive the
-		// dial (it is the tunnel), so cancelling it would kill every h2 tunnel
-		// after the dial budget. Race the setup against the same budget and
-		// close the underlay on expiry instead.
+		// connectHttp2Bounded bounds the h2 CONNECT setup. A cancelable context
+		// aborts only this CONNECT stream on timeout without tearing down the
+		// shared H2 underlay used by other active streams; on success it is
+		// kept alive until http2Conn.Close.
 		connectHttp2Bounded := func(rawConn net.Conn, h2clientConn *http2.ClientConn, req *http.Request) (conn *http2Conn, n int, err error) {
 			type result struct {
 				conn *http2Conn
 				n    int
 				err  error
 			}
+			reqCtx, reqCancel := context.WithCancel(context.Background())
+			req = req.WithContext(reqCtx)
+			var timedOut atomic.Bool
 			ch := make(chan result, 1)
 			go func() {
 				conn, n, err := connectHttp2(rawConn, h2clientConn, req)
+				if conn != nil {
+					conn.cancel = reqCancel
+				}
+				if timedOut.Load() {
+					if conn != nil {
+						_ = conn.Close()
+					} else {
+						reqCancel()
+					}
+				}
 				ch <- result{conn, n, err}
 			}()
 			timer := time.NewTimer(httpConnectHandshakeTimeout)
 			defer timer.Stop()
 			select {
 			case r := <-ch:
+				if r.err != nil {
+					reqCancel()
+				}
 				return r.conn, r.n, r.err
 			case <-timer.C:
-				// Unblocks the round trip; its goroutine reports into the
-				// buffered channel and exits.
-				_ = rawConn.Close()
+				timedOut.Store(true)
+				reqCancel()
 				return nil, 0, errors.New("http proxy CONNECT over h2 timed out")
 			}
 		}
@@ -413,7 +450,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			return n, nil
 		}
 
-		rawConn, h2Conn, err := connPool.GetConn(c.nextDialer, c.proxy.Addr, c.magicNetwork)
+		pool := c.proxy.h2Pool
+		if pool == nil {
+			pool = connPool
+		}
+		rawConn, h2Conn, err := pool.GetConn(c.nextDialer, c.proxy.Addr, c.magicNetwork)
 		if err != nil {
 			return 0, err
 		}
@@ -523,8 +564,9 @@ func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadClose
 
 type http2Conn struct {
 	net.Conn
-	in  *io.PipeWriter
-	out io.ReadCloser
+	in     *io.PipeWriter
+	out    io.ReadCloser
+	cancel context.CancelFunc
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -537,7 +579,11 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 
 func (h *http2Conn) Close() error {
 	h.in.Close()
-	return h.out.Close()
+	err := h.out.Close()
+	if h.cancel != nil {
+		h.cancel()
+	}
+	return err
 }
 
 type h2Conn struct {
@@ -670,6 +716,11 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 			addr: addr,
 		}
 		p.mu.Unlock()
+		if !h2clientConn.CanTakeNewRequest() {
+			// readLoop may have exited and invoked MarkDead before we inserted
+			// h2Conn2Ident; evict immediately so a dead conn cannot linger.
+			p.MarkDead(h2clientConn)
+		}
 		p.registerAddrToDialerMapping(addr, nextDialer)
 		p.registerAddrToMagicNetworkMapping(addr, magicNetwork)
 		return rawConn, h2clientConn, nil

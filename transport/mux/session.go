@@ -114,12 +114,30 @@ func (s *session) run() {
 			}
 		}
 
+		discardData := func() error {
+			if _, err := io.ReadFull(br, dataLen[:]); err != nil {
+				return err
+			}
+			dLen := int(binary.BigEndian.Uint16(dataLen[:]))
+			if dLen > 0 {
+				if _, err := io.CopyN(io.Discard, br, int64(dLen)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
 		switch opcode {
 		case SessionStatusKeepAlive:
+			if opts&OptionData != 0 {
+				if err := discardData(); err != nil {
+					return
+				}
+			}
 			continue
 
 		case SessionStatusKeep:
-			if opts != OptionData {
+			if opts&OptionData == 0 {
 				continue
 			}
 
@@ -131,20 +149,32 @@ func (s *session) run() {
 					return
 				}
 			} else {
-				if _, err := io.ReadFull(br, dataLen[:]); err != nil {
-					return
-				}
-				dLen := int(binary.BigEndian.Uint16(dataLen[:]))
-				if _, err := io.CopyN(io.Discard, br, int64(dLen)); err != nil {
+				if err := discardData(); err != nil {
 					return
 				}
 			}
 
 		case SessionStatusEnd:
+			var st *stream
+			var ok bool
+			if opts&OptionData != 0 {
+				s.streamsMu.RLock()
+				st, ok = s.streams[sid]
+				s.streamsMu.RUnlock()
+				if ok {
+					if err := st.readData(br); err != nil {
+						return
+					}
+				} else {
+					if err := discardData(); err != nil {
+						return
+					}
+				}
+			}
 			s.streamsMu.Lock()
-			if st, ok := s.streams[sid]; ok {
+			if cur, exists := s.streams[sid]; exists {
 				delete(s.streams, sid)
-				st.closeRemote()
+				cur.closeRemote()
 			}
 			empty := len(s.streams) == 0
 			s.streamsMu.Unlock()

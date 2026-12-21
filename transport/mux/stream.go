@@ -304,12 +304,6 @@ func (st *stream) Write(b []byte) (n int, err error) {
 	}
 
 	n, err = st.session.writeData(st.id, b)
-
-	// Check again after write: deadline may have expired while
-	// writeData was blocked on the shared TCP connection.
-	if dl := st.writeDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
-		return n, &errTimeout{}
-	}
 	return n, err
 }
 
@@ -317,14 +311,11 @@ func (st *stream) Close() error {
 	if st.closed.CompareAndSwap(false, true) {
 		st.clearReadTimer()
 		st.session.removeStream(st.id)
-		if st.finSent.CompareAndSwap(false, true) {
-			_ = st.session.writeEnd(st.id)
-		}
 		st.closeRemote()
 
-		// Drain queue and set readErr to wake up readData if it is
-		// blocked waiting for buffer space. closeRemote only sets
-		// readEOF, which readData does not check.
+		// Drain queue and set readErr BEFORE writeEnd so session.run() blocked
+		// in readData (backpressure) unblocks immediately instead of stalling
+		// all other streams while writeEnd waits on the underlying TCP conn.
 		st.readMu.Lock()
 		if st.readErr == nil {
 			st.readErr = net.ErrClosed
@@ -332,6 +323,10 @@ func (st *stream) Close() error {
 		st.drainQueue()
 		st.readCond.Broadcast()
 		st.readMu.Unlock()
+
+		if st.finSent.CompareAndSwap(false, true) {
+			_ = st.session.writeEnd(st.id)
+		}
 	}
 	return nil
 }

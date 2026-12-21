@@ -91,6 +91,7 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 			n = copy(b, body)
 			if len(body) > n {
 				ho.buf = ho.headerBuf
+				ho.headerBuf = nil
 				ho.offset = idx + 4 + n
 			} else {
 				// headerBuf is append-grown heap storage, never pooled.

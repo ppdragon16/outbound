@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -297,6 +298,8 @@ func (c *ClientConn) Close() error {
 	return nil
 }
 func (c *ClientConn) CloseWrite() error {
+	c.muSend.Lock()
+	defer c.muSend.Unlock()
 	return c.tun.CloseSend()
 }
 
@@ -306,6 +309,9 @@ func (c *ClientConn) setDeadlineLocked(slot **time.Timer, ctx *context.Context, 
 	if *slot != nil {
 		(*slot).Stop()
 		*slot = nil
+	}
+	if c.ctx.Err() != nil {
+		return
 	}
 	if !t.IsZero() && !t.After(time.Now()) {
 		(*cancel)()
@@ -383,6 +389,10 @@ var grpcStreamSetupTimeout = netproxy.DialTimeout
 // setup would otherwise hang the dial forever. Race the creation against the
 // budget instead and cancel the stream context on expiry, which aborts the RPC.
 func tunWithinSetupBudget(streamCtx context.Context, streamCloser context.CancelFunc, newStream func(context.Context) (proto.GunService_TunClient, error)) (proto.GunService_TunClient, error) {
+	return tunWithinSetupBudgetCtx(context.Background(), streamCtx, streamCloser, newStream)
+}
+
+func tunWithinSetupBudgetCtx(dialCtx, streamCtx context.Context, streamCloser context.CancelFunc, newStream func(context.Context) (proto.GunService_TunClient, error)) (proto.GunService_TunClient, error) {
 	type result struct {
 		tun proto.GunService_TunClient
 		err error
@@ -403,6 +413,9 @@ func tunWithinSetupBudget(streamCtx context.Context, streamCloser context.Cancel
 			return nil, r.err
 		}
 		return r.tun, nil
+	case <-dialCtx.Done():
+		streamCloser()
+		return nil, dialCtx.Err()
 	case <-timer.C:
 		// Aborts the in-flight setup; the goroutine reports into the buffered
 		// channel and exits.
@@ -428,7 +441,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 		}
 		// ctx is the lifetime of the tun; the setup wait is bounded separately.
 		ctxStream, streamCloser := context.WithCancel(context.Background())
-		tun, err := tunWithinSetupBudget(ctxStream, streamCloser, func(streamCtx context.Context) (proto.GunService_TunClient, error) {
+		tun, err := tunWithinSetupBudgetCtx(ctx, ctxStream, streamCloser, func(streamCtx context.Context) (proto.GunService_TunClient, error) {
 			return clientX.TunCustomName(streamCtx, serviceName)
 		})
 		if err != nil {
@@ -446,13 +459,18 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	return nil, fmt.Errorf("%w: grpc+udp", netproxy.UnsupportedTunnelTypeError)
 }
 
+func grpcCCKey(address, serverName string, allowInsecure bool, userAgent string) string {
+	return address + "\x00" + serverName + "\x00" + strconv.FormatBool(allowInsecure) + "\x00" + userAgent
+}
+
 func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, error) {
+	key := grpcCCKey(address, serverName, allowInsecure, userAgent)
 	// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
 	globalCCAccess.Lock()
 	if globalCCMap == nil {
 		globalCCMap = make(map[string]*clientConnMeta)
 	}
-	if cached, found := globalCCMap[address]; found && cached.cc.GetState() != connectivity.Shutdown {
+	if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
 		globalCCAccess.Unlock()
 		// Cache hits return a no-op canceller: the shared ClientConn must
 		// outlive any single borrower.
@@ -474,9 +492,9 @@ func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName s
 	canceller := func() {
 		globalCCAccess.Lock()
 		defer globalCCAccess.Unlock()
-		if current, ok := globalCCMap[address]; ok && current == meta {
+		if current, ok := globalCCMap[key]; ok && current == meta {
 			current.cc.Close()
-			delete(globalCCMap, address)
+			delete(globalCCMap, key)
 		}
 	}
 
@@ -511,7 +529,12 @@ func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName s
 		return nil, canceller, err
 	}
 	globalCCAccess.Lock()
-	globalCCMap[address] = meta
+	if existing, found := globalCCMap[key]; found && existing.cc.GetState() != connectivity.Shutdown {
+		globalCCAccess.Unlock()
+		_ = meta.cc.Close()
+		return existing, func() {}, nil
+	}
+	globalCCMap[key] = meta
 	globalCCAccess.Unlock()
 	return meta, canceller, err
 }

@@ -19,6 +19,7 @@ type HttpProxy struct {
 	protocol.StatelessDialer
 	https     bool
 	transport bool
+	h2Pool    *h2ConnsPool
 	Addr      string
 	Host      string
 	Path      string
@@ -50,6 +51,7 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 
 	if u.Scheme == "https" {
 		s.https = true
+		s.h2Pool = newH2ConnsPool()
 		alpn := u.Query().Get("alpn")
 		if alpn == "" {
 			alpn = "h2,http/1.1"

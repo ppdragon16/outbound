@@ -133,7 +133,42 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			tlsConn = utls.Client(rc, s.tlsConfig)
 
 		case "utls":
-			tlsConn = utls.UClient(rc, s.utlsConfig, *s.utlsID)
+			if len(s.utlsConfig.NextProtos) > 0 {
+				var uConn *utls.UConn
+				if spec, specErr := utls.UTLSIdToSpec(*s.utlsID); specErr == nil {
+					for _, ext := range spec.Extensions {
+						if alpn, ok := ext.(*utls.ALPNExtension); ok {
+							alpn.AlpnProtocols = s.utlsConfig.NextProtos
+						}
+					}
+					uConn = utls.UClient(rc, s.utlsConfig, utls.HelloCustom)
+					if err := uConn.ApplyPreset(&spec); err != nil {
+						uConn.Close()
+						rc.Close()
+						return nil, err
+					}
+				} else {
+					uConn = utls.UClient(rc, s.utlsConfig, *s.utlsID)
+					if err := uConn.BuildHandshakeState(); err != nil {
+						uConn.Close()
+						rc.Close()
+						return nil, err
+					}
+					for _, ext := range uConn.Extensions {
+						if alpn, ok := ext.(*utls.ALPNExtension); ok {
+							alpn.AlpnProtocols = s.utlsConfig.NextProtos
+						}
+					}
+					if err := uConn.MarshalClientHello(); err != nil {
+						uConn.Close()
+						rc.Close()
+						return nil, err
+					}
+				}
+				tlsConn = uConn
+			} else {
+				tlsConn = utls.UClient(rc, s.utlsConfig, *s.utlsID)
+			}
 
 		default:
 			rc.Close()

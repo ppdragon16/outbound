@@ -116,12 +116,27 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 		case 0x03:
 			return 0, netip.AddrPort{}, io.EOF
 		case 0x04:
-			// KeepAlive: drain any trailing metadata bytes so framing stays aligned.
+			// KeepAlive: drain any trailing metadata bytes and optional
+			// OptionData padding so framing stays aligned and padding is never
+			// returned as a UDP datagram.
 			if frameLength > 4 {
 				if _, err = io.CopyN(io.Discard, c.Conn, int64(frameLength-4)); err != nil {
 					return 0, netip.AddrPort{}, err
 				}
 			}
+			if frameHeaderBytes[3]&1 == 1 {
+				var padLenBytes [2]byte
+				if _, err = io.ReadFull(c.Conn, padLenBytes[:]); err != nil {
+					return 0, netip.AddrPort{}, err
+				}
+				padLen := binary.BigEndian.Uint16(padLenBytes[:])
+				if padLen > 0 {
+					if _, err = io.CopyN(io.Discard, c.Conn, int64(padLen)); err != nil {
+						return 0, netip.AddrPort{}, err
+					}
+				}
+			}
+			continue
 		default:
 			return 0, netip.AddrPort{}, fmt.Errorf("unsupported frame header: %x", frameHeaderBytes[2])
 		}
