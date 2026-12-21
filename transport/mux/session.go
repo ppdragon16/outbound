@@ -348,6 +348,13 @@ func (s *session) writeDataWithDeadline(id uint16, data []byte, deadline *atomic
 		copy(frame[8:], data[:chunkLen])
 
 		s.writeMu.Lock()
+		if deadline != nil {
+			if dl := deadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+				s.writeMu.Unlock()
+				pool.PutBuffer(frame)
+				return written, &errTimeout{}
+			}
+		}
 		s.refreshWriteDeadlineLocked()
 		_, err := iout.WriteFull(s.conn, frame)
 		s.writeMu.Unlock()
