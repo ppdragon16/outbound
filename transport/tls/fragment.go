@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -50,6 +51,10 @@ func NewFragmentConn(conn net.Conn, minLength, maxLength, minInterval, maxInterv
 
 func (f *FragmentConn) Read(b []byte) (n int, err error) {
 	return f.Conn.Read(b)
+}
+
+func (f *FragmentConn) CloseWrite() error {
+	return netproxy.ForwardCloseWrite(f.Conn)
 }
 
 func (f *FragmentConn) Write(b []byte) (n int, err error) {

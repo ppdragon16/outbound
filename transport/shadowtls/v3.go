@@ -52,10 +52,52 @@ type streamWrapper struct {
 	readHMACKey  []byte
 	isTLS13      bool
 	authorized   bool
+	detached     bool
 }
 
 func newStreamWrapper(conn net.Conn, password string) *streamWrapper {
 	return &streamWrapper{Conn: conn, password: password}
+}
+
+// detach disconnects streamWrapper from the underlying conn so uconn.Close()
+// can recycle utls pooled buffers without sending close_notify or closing conn.
+func (c *streamWrapper) detach() {
+	c.detached = true
+}
+
+func (c *streamWrapper) Write(b []byte) (int, error) {
+	if c.detached {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *streamWrapper) Close() error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.Close()
+}
+
+func (c *streamWrapper) SetDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *streamWrapper) SetReadDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *streamWrapper) SetWriteDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetWriteDeadline(t)
 }
 
 func (c *streamWrapper) Authorized() (bool, bool, []byte, hash.Hash) {

@@ -98,6 +98,10 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	hmacReset(hmacAdd, serverRandom, 'C')
 	hmacVerify := hmac.New(sha1.New, []byte(cfg.Password))
 	hmacReset(hmacVerify, serverRandom, 'S')
+	// Detach streamWrapper before closing uconn so utls recycles its pooled
+	// ClientHello/rawInput buffers without writing close_notify or closing conn.
+	stream.detach()
+	_ = uconn.Close()
 	handshakeOK = true
 	return newVerifiedConn(conn, hmacAdd, hmacVerify, handshakeHMAC), nil
 }

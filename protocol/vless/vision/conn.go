@@ -141,10 +141,7 @@ func (vc *Conn) CloseWrite() error {
 	vc.muWrite.Lock()
 	defer vc.muWrite.Unlock()
 	if vc.toWriteDirect {
-		if tcp, ok := vc.Conn.(*net.TCPConn); ok {
-			return tcp.CloseWrite()
-		}
-		return nil
+		return netproxy.ForwardCloseWrite(vc.Conn)
 	}
 	if vc.overlayConn == nil {
 		return nil
@@ -229,29 +226,30 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 	}
 	if !directRead {
 		// commandPaddingEnd: padding is finished while traffic stays on
-		// overlayConn, so exit the 4 KiB loop and copy with a pooled 32 KiB
-		// buffer (still honoring WriterTo/ReaderFrom via io.CopyBuffer).
-		buf := pool.GetBuffer(32 << 10)
-		defer pool.PutBuffer(buf)
-		_n, err := io.CopyBuffer(w, vc.overlayConn, buf)
+		// overlayConn, so exit the 4 KiB loop and copy via CopyPooledOrSplice
+		// (avoiding stdlib's unpooled 32 KiB io.Copy fallback).
+		_n, err := netproxy.CopyPooledOrSplice(w, vc.overlayConn)
 		n += _n
 		return n, err
 	}
-	// It is safe to get the TCPConn here, because directRead == true.
-	conn, ok := getUnderlayTCPConnUnixConn(vc.Conn)
-	if ok {
-		if wt, ok := conn.(io.WriterTo); ok {
-			w_, _ := getUnderlayTCPConnUnixConn(w)
+	// It is safe to unwrap the underlay TCP/Unix conn here because directRead == true.
+	if conn, ok := getUnderlayTCPConnUnixConn(vc.Conn); ok {
+		if r, ok := conn.(io.Reader); ok {
 			dst := w
-			if unwrapped, ok := w_.(io.Writer); ok {
-				dst = unwrapped
+			if w_, ok := getUnderlayTCPConnUnixConn(w); ok {
+				if unwrapped, ok := w_.(io.Writer); ok {
+					dst = unwrapped
+				}
 			}
-			_n, err := wt.WriteTo(dst)
+			// CopyPooledOrSplice calls io.Copy(dst, r) when r is *net.TCPConn /
+			// *net.UnixConn, triggering Linux splice(2) via (*net.TCPConn).ReadFrom
+			// when dst is also a TCP socket, and pooled 32 KiB copy otherwise.
+			_n, err := netproxy.CopyPooledOrSplice(dst, r)
 			n += _n
 			return n, err
 		}
 	}
-	_n, err := io.Copy(w, vc.Conn)
+	_n, err := netproxy.CopyPooledOrSplice(w, vc.Conn)
 	n += _n
 	return n, err
 }
