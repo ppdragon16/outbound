@@ -235,7 +235,8 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			// coalesced after \r\n\r\n (partial POST/PUT body, chunked prefix,
 			// pipelined request, or Upgrade payload) verbatim so split-body
 			// requests are streamed instead of failing req.WriteProxy.
-			br := bufio.NewReader(bytes.NewReader(probe))
+			r := bytes.NewReader(probe)
+			br := bufio.NewReader(r)
 			req, err = http.ReadRequest(br)
 			if err != nil {
 				if errors.Is(err, io.ErrUnexpectedEOF) {
@@ -250,9 +251,12 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				c.plainReqBuf = nil
 				return 0, err
 			}
-			if rem := br.Buffered(); rem > 0 {
-				plainTrailing = make([]byte, rem)
-				_, _ = io.ReadFull(br, plainTrailing)
+			// Compute the exact header end offset in probe rather than using
+			// br.Buffered(), which only reflects bytes prefetched into bufio's
+			// 4 KiB buffer and would drop any remaining bytes still in r.
+			consumed := len(probe) - r.Len() - br.Buffered()
+			if consumed < len(probe) {
+				plainTrailing = probe[consumed:]
 			}
 			c.plainReqBuf = nil
 

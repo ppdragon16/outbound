@@ -2,8 +2,11 @@ package http
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -189,5 +192,63 @@ func TestH2ConnsPoolGetClientConnUsesAddr2SomarkNoPanic(t *testing.T) {
 	}
 	if fd.network != "tcp-custom" {
 		t.Fatalf("GetClientConn dialed network %q, want %q", fd.network, "tcp-custom")
+	}
+}
+
+func TestPlainHTTPForwardPreservesBodyBeyondBufioBuffer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	body := bytes.Repeat([]byte("A"), 9000)
+	gotBodyCh := make(chan []byte, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		srv, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer srv.Close()
+		req, err := http.ReadRequest(bufio.NewReader(srv))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		got, err := io.ReadAll(req.Body)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		gotBodyCh <- got
+	}()
+
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewConn(&bannerProxyDialer{conn: raw}, &HttpProxy{Addr: ln.Addr().String()}, "example.com:80", "tcp")
+	defer c.Close()
+
+	payload := append([]byte(fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", len(body))), body...)
+	n, err := c.Write(payload)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if n != len(payload) {
+		t.Fatalf("Write returned %d, want %d", n, len(payload))
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("proxy server error: %v", err)
+	case got := <-gotBodyCh:
+		if !bytes.Equal(got, body) {
+			t.Fatalf("proxy received %d body bytes, want %d", len(got), len(body))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proxy to receive full body")
 	}
 }

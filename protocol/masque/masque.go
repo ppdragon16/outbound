@@ -442,10 +442,13 @@ func (c *Client) tryConnectStream(ctx context.Context, op string, req func() *ht
 		return nil, nil, fmt.Errorf("masque: send %s: %w", op, err)
 	}
 	rsp, err := str.ReadResponse()
-	if stopCancel != nil && !stopCancel() {
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
 		str.CancelRead(0)
 		str.CancelWrite(0)
-		return nil, nil, ctx.Err()
+		return nil, nil, ctxErr
 	}
 	if err != nil {
 		str.CancelRead(0)
@@ -504,17 +507,16 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			str.CancelWrite(0)
 		})
 		err = str.SendRequestHeader(req())
-		canceled := !stop()
+		stop()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			str.CancelRead(0)
+			str.CancelWrite(0)
+			return nil, ctxErr
+		}
 		if err != nil {
 			str.CancelRead(0)
 			str.CancelWrite(0)
-			if canceled && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
 			return nil, fmt.Errorf("masque: send CONNECT: %w", err)
-		}
-		if canceled {
-			return nil, ctx.Err()
 		}
 		return &tcpConn{
 			RequestStream: str,

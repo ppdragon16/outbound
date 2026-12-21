@@ -72,6 +72,10 @@ type Smux struct {
 	// sessions in parallel instead of serially.
 	MaxDialing int
 
+	// lifecycleMu serializes Connect and Disconnect (including parent Dialer
+	// transitions) so concurrent calls cannot invert parent/local state.
+	lifecycleMu sync.Mutex
+
 	mu       sync.Mutex
 	sessions []*pooledSession
 
@@ -119,6 +123,13 @@ func (s *SmuxConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dial
 }
 
 func (s *Smux) Connect() (err error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.Dialer != nil {
+		if err = s.Dialer.Connect(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	if s.cancel != nil {
 		s.cancel()
@@ -126,17 +137,14 @@ func (s *Smux) Connect() (err error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.closed.Store(false)
 	s.mu.Unlock()
-	if s.Dialer != nil {
-		if err = s.Dialer.Connect(); err != nil {
-			return err
-		}
-	}
 	// Pre-warm spare sessions in the background.
 	s.maybeReplenish()
 	return nil
 }
 
 func (s *Smux) Disconnect() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	s.closed.Store(true)
 	if s.cancel != nil {
