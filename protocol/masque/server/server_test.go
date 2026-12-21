@@ -269,6 +269,68 @@ func TestTCPTunnelHalfClose(t *testing.T) {
 	}
 }
 
+// TestTCPTunnelReverseHalfClose verifies that when the upstream target closes
+// its write side first (sending FIN to the client), the client can still finish
+// writing its remaining bytes and close cleanly before the server tears down
+// the tunnel.
+func TestTCPTunnelReverseHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	targetGot := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("server-done"))
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		data, _ := io.ReadAll(c)
+		targetGot <- string(data)
+	}()
+
+	proxy := startProxy(t, nil)
+	c := newClient(t, proxy)
+
+	conn, err := c.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	// Wait for the server's write side to finish (EOF).
+	fromTarget, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read from target: %v", err)
+	}
+	if string(fromTarget) != "server-done" {
+		t.Fatalf("fromTarget = %q, want %q", fromTarget, "server-done")
+	}
+
+	// Now send client tail bytes after the target has half-closed.
+	if _, err := conn.Write([]byte("client-tail")); err != nil {
+		t.Fatalf("write after target EOF: %v", err)
+	}
+	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	select {
+	case got := <-targetGot:
+		if got != "client-tail" {
+			t.Fatalf("target received %q, want %q", got, "client-tail")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for target to receive client tail")
+	}
+}
+
 // TestUDPTunnelDatagrams drives the CONNECT-UDP path end to end.
 func TestUDPTunnelDatagrams(t *testing.T) {
 	proxy := startProxy(t, nil)

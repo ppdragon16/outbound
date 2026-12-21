@@ -46,8 +46,9 @@ const (
 	connectUDPProtocol = "connect-udp"
 	udpPathPrefix      = "/.well-known/masque/udp/"
 
-	defaultIdleTimeout = 5 * time.Minute
-	dialTimeout        = 10 * time.Second
+	defaultIdleTimeout    = 5 * time.Minute
+	dialTimeout           = 10 * time.Second
+	halfCloseDrainTimeout = 5 * time.Second
 )
 
 // Config customizes the server.
@@ -225,7 +226,9 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	// must tear the relay down at once: the target may never close its side,
 	// and a relay that lingers keeps the stream's slot in
 	// MaxIncomingStreams occupied until the QUIC connection dies.
+	upDone := make(chan struct{})
 	go func() {
+		defer close(upDone)
 		_, cerr := io.Copy(up, str)
 		if tc, isTCP := up.(*net.TCPConn); isTCP {
 			_ = tc.CloseWrite()
@@ -238,11 +241,29 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 			_ = up.Close()
 		}
 	}()
-	_, _ = io.Copy(str, up)
-	// The upstream finished (or died): send the client a FIN and cancel any
-	// parked stream read so the copy goroutine exits promptly and releases
-	// the MaxIncomingStreams slot once up closes.
+	_, uerr := io.Copy(str, up)
+	// The upstream finished (or died): send the client a FIN.
 	_ = str.Close()
+	if uerr == nil {
+		// Preserve reverse TCP half-close: the target closed its write side
+		// cleanly, but the client may still be transmitting final bytes before
+		// closing its write side. Wait briefly for the client->upstream copy
+		// to finish before cancelling reads to reclaim the MaxIncomingStreams
+		// slot.
+		drainTimeout := halfCloseDrainTimeout
+		if s.conf.IdleTimeout > 0 && s.conf.IdleTimeout < drainTimeout {
+			drainTimeout = s.conf.IdleTimeout
+		}
+		timer := time.NewTimer(drainTimeout)
+		select {
+		case <-upDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-s.ctx.Done():
+			timer.Stop()
+		}
+	}
 	str.CancelRead(0)
 }
 
