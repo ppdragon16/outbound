@@ -121,6 +121,8 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		off = copy(outBytes, c.PreWrite)
 		c.PreWrite = nil
 	}
+	written := 0
+	batchPlain := 0
 	for n := 0; n < len(b); {
 		chunk := b[n:]
 		if len(chunk) > maxChunk {
@@ -129,8 +131,10 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		recordLen := chunkOverhead + len(chunk)
 		if off > 0 && off+recordLen > len(outBytes) {
 			if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
-				return 0, err
+				return written, err
 			}
+			written += batchPlain
+			batchPlain = 0
 			off = 0
 		}
 		headerAndData := outBytes[off : off+recordLen]
@@ -141,11 +145,12 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
 		}
 		off += recordLen
+		batchPlain += len(chunk)
 		n += len(chunk)
 	}
 	if off > 0 {
 		if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
-			return 0, err
+			return written, err
 		}
 	}
 	return len(b), nil

@@ -76,9 +76,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	c.pending.Store(int32(n))
 	c.mu.Unlock()
 	if n > bufHardLimit {
-		// Self-defense: if a caller ever forgets to flush, drop the
-		// accumulation instead of growing without bound.
-		_ = c.Flush()
+		// Self-defense: if a caller ever forgets to flush, flush immediately
+		// and propagate any write/deadline error rather than dropping ciphertext.
+		if err := c.Flush(); err != nil {
+			return 0, err
+		}
 	}
 	return len(p), nil
 }

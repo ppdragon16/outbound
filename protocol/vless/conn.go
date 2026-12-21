@@ -252,7 +252,7 @@ func (c *tcpConn) WriteTo(w io.Writer) (int64, error) {
 	if err := c.ensureReadHeaderLocked(); err != nil {
 		return 0, err
 	}
-	return io.Copy(w, c.Conn.Conn)
+	return netproxy.CopyPooledOrSplice(w, c.Conn.Conn)
 }
 
 var (

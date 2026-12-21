@@ -61,6 +61,11 @@ type ClientConn struct {
 	recvOnce sync.Once
 	recvCh   chan RecvResp
 
+	sendOnce   sync.Once
+	sendReqCh  chan grpcSendReq
+	sendClosed chan struct{}
+	sendDone   chan error
+
 	deadlineMu    sync.Mutex
 	readDeadline  *time.Timer
 	writeDeadline *time.Timer
@@ -94,6 +99,11 @@ type RecvResp struct {
 	err  error
 }
 
+type grpcSendReq struct {
+	payload []byte
+	done    chan error
+}
+
 func (c *ClientConn) readCtx() context.Context {
 	c.deadlineMu.Lock()
 	ctx := c.ctxRead
@@ -101,12 +111,40 @@ func (c *ClientConn) readCtx() context.Context {
 	return ctx
 }
 
-func (c *ClientConn) writeCtx() (context.Context, bool) {
+func (c *ClientConn) writeCtx() context.Context {
 	c.deadlineMu.Lock()
 	ctx := c.ctxWrite
-	armed := c.writeDeadline != nil || ctx.Err() != nil
 	c.deadlineMu.Unlock()
-	return ctx, armed
+	return ctx
+}
+
+func (c *ClientConn) ensureSendLoop() {
+	c.sendOnce.Do(func() {
+		c.sendReqCh = make(chan grpcSendReq)
+		c.sendClosed = make(chan struct{})
+		c.sendDone = make(chan error, 1)
+		go func() {
+			defer close(c.sendClosed)
+			var hunk proto.Hunk
+			for {
+				select {
+				case <-c.ctx.Done():
+					return
+				case req := <-c.sendReqCh:
+					hunk.Data = req.payload
+					c.muSend.Lock()
+					e := c.tun.Send(&hunk)
+					c.muSend.Unlock()
+					hunk.Data = nil
+					pool.PutBuffer(req.payload)
+					req.done <- e
+					if e != nil {
+						return
+					}
+				}
+			}
+		}()
+	})
 }
 
 func (c *ClientConn) ensureRecvLoop() {
@@ -180,7 +218,7 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *ClientConn) Write(p []byte) (n int, err error) {
-	ctxWrite, hasWriteDeadline := c.writeCtx()
+	ctxWrite := c.writeCtx()
 	select {
 	case <-ctxWrite.Done():
 		return 0, os.ErrDeadlineExceeded
@@ -191,42 +229,33 @@ func (c *ClientConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
-	if !hasWriteDeadline {
-		// Fast path: no write deadline armed, send inline without spawning a
-		// goroutine or copying into a pooled buffer. Close() cancels the stream
-		// context directly, unblocking Send.
-		c.muSend.Lock()
-		err = c.tun.Send(&proto.Hunk{Data: p})
-		c.muSend.Unlock()
-		if err != nil {
-			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
-				err = io.EOF
-			}
-			return 0, err
-		}
-		return len(p), nil
-	}
-	// Copy p into a pooled buffer owned by the sender goroutine so returning
-	// early on a write deadline never lets the caller mutate p while Send reads it.
+	c.ensureSendLoop()
+	// Copy p into a pooled buffer owned by the persistent send loop so returning
+	// early on a concurrent SetWriteDeadline never lets the caller mutate p while
+	// Send reads it.
 	payload := pool.GetBuffer(len(p))
 	copy(payload, p)
-	// set 1 to avoid channel leak
-	sendDone := make(chan error, 1)
-	// pass channel to the function to avoid closure leak
-	go func(sendDone chan error, payload []byte) {
-		defer pool.PutBuffer(payload)
-		// FIXME: not really abort the send so there is some problems when recover
-		c.muSend.Lock()
-		defer c.muSend.Unlock()
-		e := c.tun.Send(&proto.Hunk{Data: payload})
-		sendDone <- e
-	}(sendDone, payload)
+	done := c.sendDone
+	select {
+	case c.sendReqCh <- grpcSendReq{payload: payload, done: done}:
+	case <-ctxWrite.Done():
+		pool.PutBuffer(payload)
+		return 0, os.ErrDeadlineExceeded
+	case <-c.sendClosed:
+		pool.PutBuffer(payload)
+		return 0, io.EOF
+	case <-c.ctx.Done():
+		pool.PutBuffer(payload)
+		return 0, io.EOF
+	}
 	select {
 	case <-ctxWrite.Done():
+		// Previous send still owns done; allocate a fresh channel for the next Write.
+		c.sendDone = make(chan error, 1)
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
-	case err = <-sendDone:
+	case err = <-done:
 		if err != nil {
 			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
 				err = io.EOF

@@ -222,6 +222,11 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 	case <-ctx.Done():
 		timer.Stop()
 		primaryCancel()
+		go func() {
+			if pr := <-primaryCh; pr.conn != nil {
+				_ = pr.conn.Close()
+			}
+		}()
 		return nil, ctx.Err()
 	}
 

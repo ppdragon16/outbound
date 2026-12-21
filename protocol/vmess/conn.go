@@ -424,7 +424,12 @@ func (c *Conn) write(b []byte) (n int, err error) {
 	if len(b) == 0 {
 		data := c.sealFromPool(nil)
 		defer pool.PutBuffer(data)
-		_, err = c.Conn.Write(data)
+		if len(encRespHeader) > 0 {
+			bufs := net.Buffers{encRespHeader, data}
+			_, err = bufs.WriteTo(c.Conn)
+		} else {
+			_, err = c.Conn.Write(data)
+		}
 		return 0, err
 	}
 	//log.Trace("vmess: write len(b)=%v", len(b))

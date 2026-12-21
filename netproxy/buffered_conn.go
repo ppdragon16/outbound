@@ -4,7 +4,28 @@ import (
 	"bufio"
 	"io"
 	"net"
+
+	"github.com/daeuniverse/outbound/pool"
 )
+
+type onlyWriter struct{ io.Writer }
+
+// CopyPooledOrSplice copies from src to w using downstream io.WriterTo or
+// kernel splice(2) (*net.TCPConn / *net.UnixConn) when available, and
+// otherwise copies with a pooled 32 KiB buffer without triggering Go's
+// unpooled 32 KiB fallback in io.Copy / (*net.TCPConn).ReadFrom.
+func CopyPooledOrSplice(w io.Writer, src io.Reader) (int64, error) {
+	if wt, ok := src.(io.WriterTo); ok {
+		return wt.WriteTo(w)
+	}
+	switch src.(type) {
+	case *net.TCPConn, *net.UnixConn:
+		return io.Copy(w, src)
+	}
+	buf := pool.GetBuffer(32 << 10)
+	defer pool.PutBuffer(buf)
+	return io.CopyBuffer(onlyWriter{w}, src, buf)
+}
 
 // BufferedConn serves Read from a bufio.Reader that already consumed part of
 // the stream -- a protocol handshake -- so the bytes that reader pulled past
@@ -56,7 +77,7 @@ func (c *BufferedConn) WriteTo(w io.Writer) (int64, error) {
 		}
 		c.r = nil
 	}
-	n, err := io.Copy(w, c.Conn)
+	n, err := CopyPooledOrSplice(w, c.Conn)
 	return total + n, err
 }
 
