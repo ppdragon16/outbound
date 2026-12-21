@@ -1,7 +1,10 @@
 package smux
 
 import (
+	"context"
+	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -30,5 +33,32 @@ func TestConnForwardsCloseWrite(t *testing.T) {
 	}
 	if !spy.called.Load() {
 		t.Fatal("smux.Conn.CloseWrite did not forward to underlying conn")
+	}
+}
+
+func TestSmuxConnectDisconnectClosedStateSerialized(t *testing.T) {
+	s := &Smux{}
+	for range 200 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = s.Connect()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = s.Disconnect()
+		}()
+		wg.Wait()
+
+		// A Disconnect after concurrent Connect/Disconnect must always leave
+		// the dialer closed and reject getSession with net.ErrClosed.
+		_ = s.Disconnect()
+		if !s.closed.Load() {
+			t.Fatal("Smux.closed is false after Disconnect")
+		}
+		if _, err := s.getSession(context.Background()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("getSession after Disconnect = %v, want net.ErrClosed", err)
+		}
 	}
 }

@@ -149,6 +149,7 @@ type Session struct {
 	sq               *shaperQueue
 	chShaperPending  chan struct{}
 	chShaperConsumed chan struct{}
+	shaperDone       chan struct{}
 }
 
 func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
@@ -171,6 +172,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		chProtoError:       make(chan struct{}),
 		chShaperPending:    make(chan struct{}, 1),
 		chShaperConsumed:   make(chan struct{}, 1),
+		shaperDone:         make(chan struct{}),
 		sq:                 NewShaperQueue(),
 		die:                make(chan struct{}),
 	}
@@ -625,16 +627,33 @@ func (s *Session) keepalive() {
 // Eg: Control messages are prioritized over data messages, and shaper tries
 // its best to keep fair bandwidth among streams.
 func (s *Session) shaperLoop() {
+	defer func() {
+		for {
+			select {
+			case r := <-s.shaper:
+				if r.ownedBuf != nil {
+					pool.PutBuffer(r.ownedBuf)
+				}
+			default:
+				close(s.shaperDone)
+				return
+			}
+		}
+	}()
+
 	chShaper := s.shaper
 
 	for {
+		if s.IsClosed() {
+			return
+		}
 		select {
 		case <-s.die:
 			return
 		case r := <-chShaper:
 			s.sq.Push(r)
 			// batch drain: collect more requests if available
-			for len(chShaper) > 0 && s.sq.Len() < maxShaperSize {
+			for !s.IsClosed() && len(chShaper) > 0 && s.sq.Len() < maxShaperSize {
 				select {
 				case r := <-chShaper:
 					s.sq.Push(r)
@@ -697,13 +716,28 @@ func (s *Session) sendLoop() {
 		if hasCarry && carry.ownedBuf != nil {
 			pool.PutBuffer(carry.ownedBuf)
 		}
+		// Wait for shaperLoop to stop pushing into s.sq and drain s.shaper
+		// before draining s.sq so no request pushed concurrently with shutdown
+		// is left behind.
+		<-s.shaperDone
 		for {
 			req, ok := s.sq.Pop()
 			if !ok {
-				return
+				break
 			}
 			if req.ownedBuf != nil {
 				pool.PutBuffer(req.ownedBuf)
+			}
+		}
+		// Final sweep of s.shaper for any sender that raced shaperLoop's exit.
+		for {
+			select {
+			case req := <-s.shaper:
+				if req.ownedBuf != nil {
+					pool.PutBuffer(req.ownedBuf)
+				}
+			default:
+				return
 			}
 		}
 	}()
@@ -762,10 +796,12 @@ EVENT_LOOP:
 					// Fast path: a lone frame goes out as a single frame buffer.
 					request := batch[0]
 					batch[0] = writeRequest{}
-					buf := getBufferWithRequestHeader(len(request.frame.data), request)
-					copy(buf[headerSize:], request.frame.data)
+					var buf []byte
 					if request.ownedBuf != nil {
-						pool.PutBuffer(request.ownedBuf)
+						buf = request.ownedBuf
+					} else {
+						buf = getBufferWithRequestHeader(len(request.frame.data), request)
+						copy(buf[headerSize:], request.frame.data)
 					}
 					n, err = s.conn.Write(buf)
 					pool.PutBuffer(buf)
@@ -792,16 +828,18 @@ EVENT_LOOP:
 				buf := pool.GetBuffer(total)
 				off := 0
 				for _, request := range batch {
-					frame := buf[off : off+headerSize+len(request.frame.data)]
-					frame[0] = request.frame.ver
-					frame[1] = request.frame.cmd
-					binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
-					binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
-					copy(frame[headerSize:], request.frame.data)
+					frameLen := headerSize + len(request.frame.data)
 					if request.ownedBuf != nil {
+						copy(buf[off:off+frameLen], request.ownedBuf)
 						pool.PutBuffer(request.ownedBuf)
+					} else {
+						frame := buf[off : off+frameLen]
+						frame[0] = request.frame.ver
+						frame[1] = request.frame.cmd
+						binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
+						binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
 					}
-					off += len(frame)
+					off += frameLen
 				}
 				n, err = s.conn.Write(buf[:total])
 				pool.PutBuffer(buf)
@@ -844,17 +882,32 @@ func (s *Session) writeControlFrame(f Frame) (n int, err error) {
 
 // internal writeFrame version to support deadline used in keepalive
 func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class CLASSID) (int, error) {
+	select {
+	case <-s.chSocketWriteError:
+		return 0, s.socketWriteError.Load().(error)
+	case <-s.die:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+
 	// get result channel from pool
 	resultCh := resultChanPool.Get().(chan writeResult)
 
-	// When a write deadline is active, writeFrameInternal may return ErrTimeout
-	// while sendLoop still holds req; copy payload into a pooled buffer owned by
-	// sendLoop so caller buffer reuse never races with sendLoop.
+	// Always pre-frame non-empty payloads into a pooled buffer owned by
+	// sendLoop. After s.shaper <- req succeeds, writeFrameInternal may still
+	// return early on <-s.die, <-s.chSocketWriteError, or <-deadline while
+	// sendLoop continues reading req; owning the frame buffer prevents caller
+	// buffer reuse races on every path and avoids a second copy on the common
+	// single-frame fast path in sendLoop.
 	var ownedBuf []byte
-	if deadline != nil && len(f.data) > 0 {
-		ownedBuf = pool.GetBuffer(len(f.data))
-		copy(ownedBuf, f.data)
-		f.data = ownedBuf
+	if len(f.data) > 0 {
+		ownedBuf = pool.GetBuffer(headerSize + len(f.data))
+		ownedBuf[0] = f.ver
+		ownedBuf[1] = f.cmd
+		binary.LittleEndian.PutUint16(ownedBuf[2:], uint16(len(f.data)))
+		binary.LittleEndian.PutUint32(ownedBuf[4:], f.sid)
+		copy(ownedBuf[headerSize:], f.data)
+		f.data = ownedBuf[headerSize:]
 	}
 	req := writeRequest{
 		class:    class,

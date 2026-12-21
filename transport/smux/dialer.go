@@ -132,8 +132,8 @@ func (s *Smux) Connect() (err error) {
 }
 
 func (s *Smux) Disconnect() error {
-	s.closed.Store(true)
 	s.mu.Lock()
+	s.closed.Store(true)
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -421,7 +421,7 @@ func (s *Smux) maybeReplenish() {
 		return
 	}
 	s.mu.Lock()
-	need := s.countSpareLocked() < s.MinSpare
+	need := !s.closed.Load() && s.countSpareLocked() < s.MinSpare
 	s.mu.Unlock()
 	if need && s.replenishing.CompareAndSwap(false, true) {
 		go s.replenish()
