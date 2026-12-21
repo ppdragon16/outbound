@@ -393,7 +393,11 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 	}
 	dur := time.Until(t)
 	if dur <= 0 {
-		c.stopReadDeadlineTimer()
+		// Stop any armed timer without clearing c.readDeadline: Read/WriteTo
+		// must observe the expired timestamp and return os.ErrDeadlineExceeded.
+		if c.readDeadlineTimer != nil {
+			c.readDeadlineTimer.Stop()
+		}
 		c.readCond.Broadcast()
 		return nil
 	}

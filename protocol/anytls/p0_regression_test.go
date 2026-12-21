@@ -287,3 +287,45 @@ func TestParseErrorsDoNotLeakSessionsOrStreams(t *testing.T) {
 		t.Fatalf("idleSessions = %d after invalid address errors, want 1 (session leaked)", idle)
 	}
 }
+
+// TestStreamExpiredReadDeadlineDoesNotClearDeadline verifies that calling
+// SetReadDeadline with an already-expired timestamp keeps the expired deadline
+// armed so both pending and subsequent Read calls return os.ErrDeadlineExceeded
+// immediately instead of blocking forever.
+func TestStreamExpiredReadDeadlineDoesNotClearDeadline(t *testing.T) {
+	s := newSession(nopConn{}, 1)
+	defer s.Close()
+	st := newStream(s, 1)
+	defer st.closeRead()
+
+	// Case 1: Set an expired deadline BEFORE Read.
+	if err := st.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline(past): %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := st.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read after past deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Clear deadline, park a Read goroutine, then interrupt it with an expired deadline.
+	if err := st.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetReadDeadline(zero): %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := st.Read(make([]byte, 16))
+		errCh <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	if err := st.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline(past while parked): %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("parked Read interrupted by past deadline = %v, want os.ErrDeadlineExceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("parked Read blocked forever after SetReadDeadline(past)")
+	}
+}
