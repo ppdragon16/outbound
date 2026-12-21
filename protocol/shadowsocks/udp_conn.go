@@ -114,11 +114,13 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 }
 
 func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
-	// Size wire buffer to fit caller payload + Salt + max SOCKS5 addr + AEAD tag
-	// so small reads hit the 1536B/2048B pool classes while jumbo UDP (>2048B) is
-	// never truncated before AEAD verification.
-	wireSize := min(len(b)+c.cipherConf.SaltLen+259+c.cipherConf.TagLen, 65535)
+	// Keep at least the historical 2048B wire floor so replies larger than a
+	// small caller buffer b (e.g. 1500B) still receive the full ciphertext for
+	// AEAD verification instead of failing auth on truncation; scale up to
+	// 65535B for jumbo reads and use the full pooled buffer capacity.
+	wireSize := min(max(len(b)+c.cipherConf.SaltLen+259+c.cipherConf.TagLen, 2048), 65535)
 	wireBuf := pool.GetBuffer(wireSize)
+	wireBuf = wireBuf[:min(cap(wireBuf), 65535)]
 	defer pool.PutBuffer(wireBuf)
 
 	n, err := c.Conn.Read(wireBuf)

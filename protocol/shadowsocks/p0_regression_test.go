@@ -126,3 +126,58 @@ func TestUDPConnWriteToAddrPortUnmapsIPv4(t *testing.T) {
 		t.Fatalf("mapped IPv4 encoded as ATYP=%d, want IPv4 (%d)", plain[0], socks5.AddressTypeIPv4)
 	}
 }
+
+func TestUDPConnReadFromAddrPortLargeReplyWithSmallCallerBuf(t *testing.T) {
+	conf := ciphers.AeadCiphersConf["aes-256-gcm"]
+	key := bytes.Repeat([]byte{0x44}, conf.KeyLen)
+
+	serverPC, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer serverPC.Close()
+
+	clientConn, err := net.DialUDP("udp4", nil, serverPC.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer clientConn.Close()
+
+	// Construct a 1900B plaintext payload -> ~1955B on wire (exceeds old
+	// 1500+32+259+16=1807B wireSize, fits within the 2048B floor).
+	payload := bytes.Repeat([]byte{0xAB}, 1900)
+	salt := bytes.Repeat([]byte{0x55}, conf.SaltLen)
+	aead, err := CreateCipher(key, salt, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := make([]byte, 0, 7+len(payload))
+	plain = append(plain, byte(socks5.AddressTypeIPv4), 8, 8, 8, 8, 0, 53)
+	plain = append(plain, payload...)
+	wire := append(append([]byte(nil), salt...), aead.Seal(nil, ciphers.ZeroNonce[:conf.NonceLen], plain, nil)...)
+
+	if _, err := serverPC.WriteToUDP(wire, clientConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("WriteToUDP: %v", err)
+	}
+
+	u, err := NewUdpConn(clientConn, conf, key, &RandomSaltGenerator{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	callerBuf := make([]byte, 1500)
+	n, ap, err := u.ReadFromAddrPort(callerBuf)
+	if err != nil {
+		t.Fatalf("ReadFromAddrPort failed (wire truncated before AEAD?): %v", err)
+	}
+	if n != len(callerBuf) {
+		t.Fatalf("read len = %d, want %d", n, len(callerBuf))
+	}
+	if ap != netip.MustParseAddrPort("8.8.8.8:53") {
+		t.Fatalf("addr = %v, want 8.8.8.8:53", ap)
+	}
+	if !bytes.Equal(callerBuf, payload[:len(callerBuf)]) {
+		t.Fatalf("payload mismatch")
+	}
+}
