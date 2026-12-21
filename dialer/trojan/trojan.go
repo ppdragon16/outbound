@@ -208,6 +208,7 @@ func (t *Trojan) ExportToURL() string {
 		common.SetValue(&q, "encryption", t.Encryption)
 		common.SetValue(&q, "type", t.Type)
 		common.SetValue(&q, "path", t.Path)
+		common.SetValue(&q, "serviceName", t.ServiceName)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()

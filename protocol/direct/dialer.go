@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -75,14 +76,14 @@ func NewDirectDialer(option Option) netproxy.Dialer {
 		dialer.SetMultipathTCP(true)
 	}
 	if option.Mark != 0 || option.TFO {
-		control := func(_, _ string, c syscall.RawConn) (err error) {
+		control := func(network, _ string, c syscall.RawConn) (err error) {
 			if option.Mark != 0 {
 				err = netproxy.SoMarkControl(c, option.Mark)
 				if err != nil {
 					return err
 				}
 			}
-			if option.TFO {
+			if option.TFO && strings.HasPrefix(network, "tcp") {
 				return netproxy.TfoControl(c)
 			}
 			return nil

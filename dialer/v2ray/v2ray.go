@@ -540,6 +540,13 @@ func (s *V2Ray) ExportToURL() string {
 			if s.StlsSni != "" && s.StlsSni != s.SNI {
 				common.SetValue(&query, "stlsni", s.StlsSni)
 			}
+			if s.TLS == "none" {
+				common.SetValue(&query, "sni", s.SNI)
+				common.SetValue(&query, "fp", s.Fingerprint)
+				if s.AllowInsecure {
+					common.SetValue(&query, "allowInsecure", "1")
+				}
+			}
 		}
 		if s.TLS != "none" {
 			common.SetValue(&query, "sni", s.SNI)

@@ -1,6 +1,8 @@
 package frag
 
 import (
+	"errors"
+	"io"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -347,7 +349,10 @@ func TestDefragger(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			clear(buf)
-			n, ok := d.Feed(tt.args.m, buf)
+			n, ok, err := d.Feed(tt.args.m, buf)
+			if err != nil {
+				t.Errorf("Feed() err = %v, want nil", err)
+			}
 			if ok != tt.wantOk {
 				t.Errorf("Feed() ok = %v, want %v", ok, tt.wantOk)
 			}
@@ -373,8 +378,8 @@ func TestDefraggerCloseTerminal(t *testing.T) {
 		Data:      []byte("hello"),
 		DataBuf:   []byte("buf-0"),
 	}
-	if _, ok := d.Feed(m0, buf); ok {
-		t.Fatalf("first fragment unexpectedly assembled")
+	if _, ok, err := d.Feed(m0, buf); ok || err != nil {
+		t.Fatalf("first fragment unexpectedly assembled: ok=%v err=%v", ok, err)
 	}
 
 	// Close releases the retained fragment.
@@ -394,11 +399,32 @@ func TestDefraggerCloseTerminal(t *testing.T) {
 		Data:      []byte("world"),
 		DataBuf:   []byte("buf-1"),
 	}
-	if n, ok := d.Feed(m1, buf); ok || n != 0 {
-		t.Fatalf("Feed after Close = (%d, %v), want (0, false)", n, ok)
+	if n, ok, err := d.Feed(m1, buf); ok || n != 0 || err != nil {
+		t.Fatalf("Feed after Close = (%d, %v, %v), want (0, false, nil)", n, ok, err)
 	}
 	if len(released) != 2 || released[1] != "buf-1" {
 		t.Fatalf("after Close Feed released %v, want [buf-0 buf-1]", released)
+	}
+}
+
+func TestDefraggerShortBufferReleasesAndErrors(t *testing.T) {
+	var released []string
+	d := &Defragger{
+		ReleaseFn: func(b []byte) { released = append(released, string(b)) },
+	}
+	small := make([]byte, 5) // smaller than "hello" + "world" (10 bytes)
+
+	m0 := &protocol.UDPMessage{PacketID: 9, FragID: 0, FragCount: 2, Data: []byte("hello"), DataBuf: []byte("b0")}
+	if _, ok, err := d.Feed(m0, small); ok || err != nil {
+		t.Fatalf("frag 0 Feed = (%v, %v), want (false, nil)", ok, err)
+	}
+	m1 := &protocol.UDPMessage{PacketID: 9, FragID: 1, FragCount: 2, Data: []byte("world"), DataBuf: []byte("b1")}
+	n, ok, err := d.Feed(m1, small)
+	if !ok || n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("frag 1 Feed = (%d, %v, %v), want (0, true, io.ErrShortBuffer)", n, ok, err)
+	}
+	if len(released) != 2 || released[0] != "b0" || released[1] != "b1" {
+		t.Fatalf("released = %v, want [b0 b1]", released)
 	}
 }
 

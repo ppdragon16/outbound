@@ -110,13 +110,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 			}
 			proto, err := d.protocolFromInnerConn(transportConn, addr)
 			if err != nil {
+				_ = transportConn.Close()
 				return nil, err
 			}
 			conn, err := NewConn(transportConn, proto)
 			if err != nil {
+				_ = transportConn.Close()
 				return nil, err
 			}
 			if _, err = conn.Write(addr); err != nil {
+				_ = conn.Close()
 				return nil, fmt.Errorf("failed to write target: %w", err)
 			}
 			return conn, nil
@@ -138,10 +141,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 
 			proto, err := d.protocolFromInnerConn(c, addr)
 			if err != nil {
+				_ = c.Close()
 				return nil, err
 			}
 
-			return NewPacketConn(c, proto, address)
+			pc, err := NewPacketConn(c, proto, address)
+			if err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			return pc, nil
 		default:
 			return nil, fmt.Errorf("unsupported inner dialer: %T", nextDialer)
 		}

@@ -172,6 +172,7 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	if len(s.Alpn) > 0 {
 		ws.alpn = strings.Split(s.Alpn, ",")
 	}
+	ws.tlsClientConfig.NextProtos = ws.alpn
 	if option.TlsFragment {
 		ws.tlsFragmentation = true
 		minLen, maxLen, err := parseRange(option.TlsFragmentLength)

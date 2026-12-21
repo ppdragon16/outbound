@@ -243,6 +243,9 @@ func (t *Tuic) ExportToURL() string {
 	if t.QuicV2 {
 		common.SetValue(&q, "quic_version", "2")
 	}
+	if t.ZeroRTT {
+		common.SetValue(&q, "zero_rtt", "1")
+	}
 
 	u.RawQuery = q.Encode()
 	return u.String()

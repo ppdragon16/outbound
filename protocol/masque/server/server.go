@@ -239,9 +239,11 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	_, _ = io.Copy(str, up)
-	// The upstream finished (or died): send the client a FIN instead of
-	// letting its stream hang until the QUIC idle timeout.
+	// The upstream finished (or died): send the client a FIN and cancel any
+	// parked stream read so the copy goroutine exits promptly and releases
+	// the MaxIncomingStreams slot once up closes.
 	_ = str.Close()
+	str.CancelRead(0)
 }
 
 // serveUDP relays an extended CONNECT-UDP flow as datagrams to one target.

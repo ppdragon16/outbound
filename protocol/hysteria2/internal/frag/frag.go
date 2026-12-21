@@ -2,6 +2,7 @@ package frag
 
 import (
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -121,23 +122,30 @@ func (d *Defragger) releaseAll() {
 	}
 }
 
-func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool) {
+func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool, error) {
 	if d.closed {
 		// Terminal: release the incoming buffer and refuse to reassemble.
 		if d.ReleaseFn != nil && m.DataBuf != nil {
 			d.ReleaseFn(m.DataBuf)
 		}
 		m.DataBuf = nil
-		return 0, false
+		return 0, false, nil
 	}
 	if m.FragCount <= 1 {
 		// Single fragment: release the buffer immediately.
+		if len(p) < len(m.Data) {
+			if d.ReleaseFn != nil && m.DataBuf != nil {
+				d.ReleaseFn(m.DataBuf)
+			}
+			m.DataBuf = nil
+			return 0, true, io.ErrShortBuffer
+		}
 		n := copy(p, m.Data)
 		if d.ReleaseFn != nil && m.DataBuf != nil {
 			d.ReleaseFn(m.DataBuf)
 		}
 		m.DataBuf = nil
-		return n, true
+		return n, true, nil
 	}
 	if m.FragID >= m.FragCount {
 		// Invalid fragment ID: release the current buffer.
@@ -145,7 +153,7 @@ func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool) {
 			d.ReleaseFn(m.DataBuf)
 		}
 		m.DataBuf = nil
-		return 0, false
+		return 0, false, nil
 	}
 	if m.PacketID != d.pktID || m.FragCount != uint8(len(d.frags)) {
 		// New packet: release previously held fragments before overwriting.
@@ -164,7 +172,17 @@ func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool) {
 		m.DataBuf = nil
 		d.count++
 		if int(d.count) == len(d.frags) {
-			// all fragments received, assemble and release
+			// All fragments received: verify caller buffer holds full datagram
+			// before copying so oversized multi-fragment packets return
+			// io.ErrShortBuffer instead of silently truncating.
+			totalLen := 0
+			for i := range d.frags {
+				totalLen += len(d.frags[i].data)
+			}
+			if len(p) < totalLen {
+				d.releaseAll()
+				return 0, true, io.ErrShortBuffer
+			}
 			off := 0
 			for i := range d.frags {
 				off += copy(p[off:], d.frags[i].data)
@@ -174,7 +192,7 @@ func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool) {
 				}
 				d.frags[i].data = nil
 			}
-			return off, true
+			return off, true, nil
 		}
 	} else {
 		// Duplicate fragment: release the current buffer.
@@ -183,7 +201,7 @@ func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool) {
 		}
 		m.DataBuf = nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 func (d *Defragger) Close() error {

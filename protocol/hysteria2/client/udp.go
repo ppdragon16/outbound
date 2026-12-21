@@ -150,10 +150,13 @@ func (u *udpConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err erro
 				u.sm.conn.ReleaseDatagram(datagram)
 				return 0, netip.AddrPort{}, io.ErrClosedPipe
 			}
-			n, ok = u.feedDefrag(&msg, p)
+			n, ok, ferr := u.feedDefrag(&msg, p)
 			u.receiveMu.Unlock()
 			if !ok {
 				continue
+			}
+			if ferr != nil {
+				return 0, msg.AddrPort, netproxy.DatagramDropped(ferr)
 			}
 			return n, msg.AddrPort, nil
 		}
@@ -163,7 +166,7 @@ func (u *udpConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err erro
 // feedDefrag feeds a fragment to its per-PacketID Defragger, creating one on
 // first use and abandoning (releasing) it once defraggerTimeout elapses without
 // completion. Caller must hold receiveMu.
-func (u *udpConn) feedDefrag(m *protocol.UDPMessage, p []byte) (int, bool) {
+func (u *udpConn) feedDefrag(m *protocol.UDPMessage, p []byte) (int, bool, error) {
 	now := time.Now()
 	d := u.deFraggers[m.PacketID]
 	if d == nil {
@@ -181,13 +184,13 @@ func (u *udpConn) feedDefrag(m *protocol.UDPMessage, p []byte) (int, bool) {
 		d.ExpiresAt = now.Add(defraggerTimeout)
 		u.deFraggers[m.PacketID] = d
 	}
-	n, assembled := d.Feed(m, p)
+	n, assembled, err := d.Feed(m, p)
 	if assembled {
 		delete(u.deFraggers, m.PacketID)
 		d.Put()
 	}
 	u.hasDeFraggers.Store(len(u.deFraggers) > 0)
-	return n, assembled
+	return n, assembled, err
 }
 
 // sweepDeFraggers releases and removes abandoned reassemblies. Caller must
