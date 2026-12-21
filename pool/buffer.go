@@ -469,7 +469,11 @@ func SetPoolBudget(bytes int64) {
 			p.cap = min(initialRingSize, newMax)
 			p.mask = p.cap - 1
 		}
+		hasCredit := p.credit > 0
 		p.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 	}
 }
 
@@ -820,7 +824,11 @@ func (p *classPool) stealL1(skip uint8, stash *[maxMagCap]*byte) (*byte, int) {
 			markCreditsDirty()
 			return ret, take - 1
 		}
+		hasCredit := sh.credit > 0
 		sh.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 	}
 	return nil, 0
 }
@@ -985,12 +993,19 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	// never nested.
 	var gets, puts, abandoned uint64
 	if p.size > smallClassSize {
+		anyCredit := false
 		for s := range activeL1Shards {
 			sh := &p.l1[s]
 			sh.mu.Lock()
 			gets += sh.gets
 			puts += sh.puts
+			if sh.credit > 0 {
+				anyCredit = true
+			}
 			sh.mu.Unlock()
+		}
+		if anyCredit {
+			markCreditsDirty()
 		}
 	}
 	for s := range p.shards {

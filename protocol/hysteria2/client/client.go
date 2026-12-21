@@ -320,9 +320,15 @@ func (c *Client) Connect() (err error) {
 		return err
 	}
 
-	// Commit the new connection state atomically under the lock, so a
-	// concurrent Alive/Disconnect never observes a half-committed state.
+	// Commit the new connection state atomically under the lock, verifying
+	// that neither Disconnect() nor a newer Connect() superseded this attempt.
 	c.mu.Lock()
+	if c.connectGen != myGen || ctx.Err() != nil {
+		c.mu.Unlock()
+		closeState(outcome.pktConn, outcome.conn, udpSM)
+		err = context.Canceled
+		return err
+	}
 	c.pktConn = outcome.pktConn
 	c.conn = outcome.conn
 	c.udpSM = udpSM
@@ -595,18 +601,15 @@ func (c *Client) applyPostHandshake(resp *http.Response, conn quic.Connection) (
 }
 
 func (c *Client) Disconnect() error {
-	// If Connect() is in progress, cancel its context first so the
-	// handshake I/O returns promptly. Otherwise we would block on the
-	// mutex for up to DialTimeout (8s) waiting for Connect to give up.
+	// Bump connectGen and cancel any in-flight Connect() so it cannot commit
+	// resources after Disconnect() returns.
 	c.mu.Lock()
+	c.connectGen++
 	if c.connectCancel != nil {
 		c.connectCancel()
 	}
-	c.mu.Unlock()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.close()
+	c.mu.Unlock()
 	return nil
 }
 

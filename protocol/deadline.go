@@ -93,12 +93,18 @@ func (d *Deadline) currentLocked() chan struct{} {
 }
 
 // Wait returns a channel that is closed when the deadline is exceeded.
-// Lock-free on the hot path via atomic.Pointer.
+// Lock-free on the hot path via atomic.Pointer. Safe on zero-value Deadline.
 func (d *Deadline) Wait() chan struct{} {
 	if p := d.cancel.Load(); p != nil {
 		return *p
 	}
-	return d.initCh
+	if d.initCh != nil {
+		return d.initCh
+	}
+	d.mu.Lock()
+	ch := d.currentLocked()
+	d.mu.Unlock()
+	return ch
 }
 
 func isClosedChan(c <-chan struct{}) bool {

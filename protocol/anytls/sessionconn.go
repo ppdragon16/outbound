@@ -86,6 +86,10 @@ type sessionConn struct {
 	// never re-enter the idle pool, or every later request on it reads a
 	// shifted frame stream ("invalid cmd").
 	readHadError atomic.Bool
+	// writeHadError records that a Write ended in an error (e.g. write
+	// deadline mid-frame), which can likewise leave the underlying TLS/frame
+	// stream desynchronized and unsafe to return to idleSessions.
+	writeHadError atomic.Bool
 	// Read/Close mutual exclusion. Read holds readMu across its whole body
 	// — including the blocking conn reads — so Close can only inspect the
 	// reassembly state after the in-flight Read has fully exited. A mutex
@@ -339,7 +343,11 @@ func (c *sessionConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	return writeDataFrames(c.session, c.id, b, time.Time{})
+	n, err := writeDataFrames(c.session, c.id, b, time.Time{})
+	if err != nil {
+		c.writeHadError.Store(true)
+	}
+	return n, err
 }
 
 func (c *sessionConn) Close() error {
@@ -369,6 +377,10 @@ func (c *sessionConn) Close() error {
 		//   - pendRemaining > 0: the direct-read design left an oversized
 		//     payload's tail on the TCP stream and the caller gave up
 		//     before consuming it.
+		if c.writeHadError.Load() {
+			c.markDead()
+			return
+		}
 		if !c.eof {
 			if c.readHadError.Load() || c.pendRemaining > 0 {
 				c.markDead()
@@ -446,7 +458,12 @@ func (c *sessionConn) CloseWrite() error {
 }
 
 func (c *sessionConn) SetDeadline(t time.Time) error {
-	return c.conn.SetDeadline(t)
+	rerr := c.SetReadDeadline(t)
+	werr := c.SetWriteDeadline(t)
+	if rerr != nil {
+		return rerr
+	}
+	return werr
 }
 
 func (c *sessionConn) LocalAddr() net.Addr {
@@ -458,13 +475,14 @@ func (c *sessionConn) RemoteAddr() net.Addr {
 }
 
 func (c *sessionConn) SetReadDeadline(t time.Time) error {
-	// After a half-close the stream is terminal: cap every re-arm at the
-	// grace deadline. Without this, relay data still in flight when the
-	// client disconnects tricks the relay loop into re-arming the full
-	// idle timeout; the server then goes silent forever (it never echoes
-	// a FIN for a half-close) and the relay parks for that whole timeout.
+	// After a half-close the stream is terminal: cap every re-arm (including
+	// clearing via zero time) at the grace deadline. Without this, relay data
+	// still in flight when the client disconnects tricks the relay loop into
+	// re-arming the full idle timeout; the server then goes silent forever (it
+	// never echoes a FIN for a half-close) and the relay parks for that whole
+	// timeout.
 	if hd := c.halfClosedDeadline.Load(); hd != 0 {
-		if grace := time.Unix(0, hd); t.After(grace) {
+		if grace := time.Unix(0, hd); t.IsZero() || t.After(grace) {
 			t = grace
 		}
 	}

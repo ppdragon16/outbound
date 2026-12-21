@@ -181,6 +181,9 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 
 	c.muReading.Lock()
 	defer c.muReading.Unlock()
+	if c.ctx.Err() != nil {
+		return 0, io.EOF
+	}
 	if c.buf != nil {
 		n = copy(p, c.buf[c.offset:])
 		c.offset += n
@@ -209,9 +212,11 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 		}
 		n = copy(p, recvResp.hunk.Data)
 		if rem := len(recvResp.hunk.Data) - n; rem > 0 {
-			c.buf = pool.GetBuffer(rem)
-			copy(c.buf, recvResp.hunk.Data[n:])
-			c.offset = 0
+			if c.ctx.Err() == nil {
+				c.buf = pool.GetBuffer(rem)
+				copy(c.buf, recvResp.hunk.Data[n:])
+				c.offset = 0
+			}
 		}
 		return n, nil
 	}

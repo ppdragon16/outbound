@@ -356,20 +356,48 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	// koutbound 723da22.)
 	co := coalesce.New(conn)
 	tlsConn := utls.Client(co, d.tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
 
+	if dl, ok := ctx.Deadline(); ok {
+		_ = tlsConn.SetWriteDeadline(dl)
+	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = tlsConn.SetWriteDeadline(time.Now())
+		})
+	}
 	buf := pool.GetBuffer(len(d.key) + 2)
 	defer pool.PutBuffer(buf)
 	copy(buf, d.key)
 	binary.BigEndian.PutUint16(buf[len(d.key):], uint16(0))
 	if _, err := tlsConn.Write(buf); err != nil {
-		tlsConn.Close()
+		if stopCancel != nil {
+			stopCancel()
+		}
+		_ = tlsConn.Close()
 		return nil, err
 	}
 	// The auth write must leave before the session's first read: drain
 	// explicitly rather than relying on the coalescer's read-flush hook.
 	if err := co.Flush(); err != nil {
-		tlsConn.Close()
+		if stopCancel != nil {
+			stopCancel()
+		}
+		_ = tlsConn.Close()
 		return nil, err
+	}
+	if stopCancel != nil {
+		if !stopCancel() {
+			_ = tlsConn.Close()
+			return nil, ctx.Err()
+		}
+	}
+	if _, ok := ctx.Deadline(); ok {
+		_ = tlsConn.SetWriteDeadline(time.Time{})
 	}
 
 	seq := d.sessionCounter.Add(1)
@@ -434,9 +462,9 @@ func (d *Dialer) replenish() {
 			return
 		}
 
-		// Use a generous timeout so the dial doesn't hang indefinitely;
-		// the parent dialer may also impose its own deadline.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Use a generous timeout bound to d.ctx so Disconnect() cancels in-flight
+		// replenishment promptly instead of pinning d.replenishing.
+		ctx, cancel := context.WithTimeout(d.ctx, 10*time.Second)
 		s, err := d.createSession(ctx)
 		cancel()
 		if err != nil {

@@ -86,11 +86,11 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 
 // handshakeEncryption applies the post-quantum encryption handshake to the
 // freshly dialed proxy connection, before any VLESS protocol bytes are sent.
-func (d *Dialer) handshakeEncryption(conn net.Conn) (net.Conn, error) {
+func (d *Dialer) handshakeEncryption(ctx context.Context, conn net.Conn) (net.Conn, error) {
 	if d.encClient == nil {
 		return conn, nil
 	}
-	return d.encClient.Handshake(conn)
+	return d.encClient.HandshakeContext(ctx, conn)
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
@@ -107,7 +107,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, fmt.Errorf("dial proxy: %w", err)
 		}
 
-		if conn, err = d.handshakeEncryption(conn); err != nil {
+		if conn, err = d.handshakeEncryption(ctx, conn); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("vless encryption handshake: %w", err)
 		}
@@ -166,7 +166,7 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		return nil, fmt.Errorf("dial proxy: %w", err)
 	}
 
-	if conn, err = d.handshakeEncryption(conn); err != nil {
+	if conn, err = d.handshakeEncryption(ctx, conn); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("vless encryption handshake: %w", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 	quic "github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
 	"github.com/daeuniverse/quic-go/quicvarint"
@@ -187,7 +188,7 @@ type packetConn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	readDeadline  atomic.Int64 // unix nanos; 0 = no deadline
+	readDeadline  protocol.Deadline
 	writeDeadline atomic.Int64
 
 	// Write path state, guarded by writeMu: the reusable context-id buffer,
@@ -198,9 +199,6 @@ type packetConn struct {
 	wbuf    []byte
 	wtimer  *time.Timer
 	wres    chan error
-	// rtimer is reused across reads carrying a deadline; a PacketConn is read
-	// by a single consumer at a time.
-	rtimer *time.Timer
 }
 
 var _ net.PacketConn = (*packetConn)(nil)
@@ -226,15 +224,13 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 	if pc.ctx.Err() != nil {
 		return 0, nil, errMasqueClosed
 	}
-	var rem time.Duration
-	d := pc.readDeadline.Load()
-	if d != 0 {
-		rem = time.Duration(d - time.Now().UnixNano())
-		if rem <= 0 {
-			return 0, nil, os.ErrDeadlineExceeded
-		}
+	dlCh := pc.readDeadline.Wait()
+	select {
+	case <-dlCh:
+		return 0, nil, os.ErrDeadlineExceeded
+	default:
 	}
-	// Fast path: deliver an already-queued datagram without arming/stopping rtimer.
+	// Fast path: deliver an already-queued datagram without entering the multi-case select.
 	select {
 	case pkt, ok := <-pc.readCh:
 		if !ok {
@@ -247,17 +243,6 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 		return n, pkt.addr, nil
 	default:
 	}
-	var timeout <-chan time.Time
-	if d != 0 {
-		if pc.rtimer == nil {
-			pc.rtimer = time.NewTimer(rem)
-		} else {
-			stopAndDrain(pc.rtimer)
-			pc.rtimer.Reset(rem)
-		}
-		timeout = pc.rtimer.C
-		defer stopAndDrain(pc.rtimer)
-	}
 	select {
 	case d, ok := <-pc.readCh:
 		if !ok {
@@ -268,7 +253,7 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
 			d.release(d.data)
 		}
 		return n, d.addr, nil
-	case <-timeout:
+	case <-dlCh:
 		return 0, nil, os.ErrDeadlineExceeded
 	case <-pc.ctx.Done():
 		// Close cancels ctx rather than closing readCh (concurrent flowReadLoop
@@ -416,8 +401,17 @@ func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
 	}
 	pc.mu.Unlock()
 
-	flow, err := pc.client.openFlow(pc.ctx, raddr)
+	openCtx := pc.ctx
+	var cancelOpen context.CancelFunc
+	if d := pc.writeDeadline.Load(); d != 0 {
+		openCtx, cancelOpen = context.WithDeadline(pc.ctx, time.Unix(0, d))
+		defer cancelOpen()
+	}
+	flow, err := pc.client.openFlow(openCtx, raddr)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, os.ErrDeadlineExceeded
+		}
 		return nil, err
 	}
 
@@ -495,11 +489,7 @@ func (pc *packetConn) SetDeadline(t time.Time) error {
 }
 
 func (pc *packetConn) SetReadDeadline(t time.Time) error {
-	if t.IsZero() {
-		pc.readDeadline.Store(0)
-	} else {
-		pc.readDeadline.Store(t.UnixNano())
-	}
+	pc.readDeadline.Set(t)
 	return nil
 }
 
@@ -526,8 +516,10 @@ func (pc *packetConn) Close() error {
 	pc.flows = make(map[netip.AddrPort]*udpFlow)
 	pc.mu.Unlock()
 
-	// Cancel ctx first so any flowReadLoop blocked on readCh or ReceiveDatagram
-	// exits without ever hitting a closed channel.
+	// Stop any armed read deadline timer and cancel ctx first so any
+	// flowReadLoop blocked on readCh or ReceiveDatagram exits without ever
+	// hitting a closed channel.
+	pc.readDeadline.Set(time.Time{})
 	pc.cancel()
 	for _, f := range flows {
 		f.destroy()

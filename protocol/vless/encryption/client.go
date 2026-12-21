@@ -1,6 +1,7 @@
 package encryption
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/mlkem"
@@ -74,8 +75,15 @@ func (i *ClientInstance) Init(nfsPKeysBytes [][]byte, xorMode, seconds uint32, p
 }
 
 func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
+	return i.HandshakeContext(context.Background(), conn)
+}
+
+func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*CommonConn, error) {
 	if i.NfsPKeys == nil {
 		return nil, errors.New("uninitialized")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	c := NewCommonConn(conn, HasAESGCMHardwareSupport)
 
@@ -150,16 +158,38 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	nfsAEAD.Seal(padding[:0], nil, EncodeLength(paddingLength-18), nil)
 	nfsAEAD.Seal(padding[:18], nil, padding[18:paddingLength-16], nil)
 
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+	}
+	defer func() {
+		if stopCancel != nil {
+			stopCancel()
+		}
+		_ = conn.SetDeadline(time.Time{})
+	}()
+
 	paddingLens[0] = ivAndRealysLength + pfsKeyExchangeLength + paddingLens[0]
-	for i, l := range paddingLens { // sends padding in a fragmented way, to create variable traffic pattern, before inner VLESS flow takes control
+	for idx, l := range paddingLens { // sends padding in a fragmented way, to create variable traffic pattern, before inner VLESS flow takes control
 		if l > 0 {
 			if _, err := conn.Write(clientHello[:l]); err != nil {
 				return nil, err
 			}
 			clientHello = clientHello[l:]
 		}
-		if len(paddingGaps) > i {
-			time.Sleep(paddingGaps[i])
+		if len(paddingGaps) > idx && paddingGaps[idx] > 0 {
+			timer := time.NewTimer(paddingGaps[idx])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 

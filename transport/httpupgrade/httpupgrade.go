@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -127,8 +128,21 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		}
 		req.Host = t.host
 
+		if dl, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(dl)
+		}
+		var stopCancel func() bool
+		if ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				_ = conn.SetDeadline(time.Now())
+			})
+		}
+
 		err = req.Write(conn)
 		if err != nil {
+			if stopCancel != nil {
+				stopCancel()
+			}
 			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
@@ -141,10 +155,18 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		// path. (This is what the removed TODO called unreliable.)
 		br := bufio.NewReaderSize(conn, 4<<10)
 		resp, err := http.ReadResponse(br, req)
+		if stopCancel != nil {
+			if !stopCancel() && err == nil {
+				_ = resp.Body.Close()
+				_ = conn.Close()
+				return nil, fmt.Errorf("httpupgrade: %w", ctx.Err())
+			}
+		}
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
+		_ = conn.SetDeadline(time.Time{})
 
 		if resp.Status == "101 Switching Protocols" &&
 			strings.ToLower(resp.Header.Get("Upgrade")) == "websocket" &&
