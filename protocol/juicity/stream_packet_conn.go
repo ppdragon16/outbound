@@ -28,6 +28,8 @@ type PacketConn struct {
 	writeScratch []byte
 	closed       bool
 	writeMu      sync.Mutex
+	// lenBuf avoids a per-datagram 2-byte pool round-trip in ReadFromAddrPort.
+	lenBuf [2]byte
 }
 
 func (c *PacketConn) Write(b []byte) (int, error) {
@@ -86,12 +88,10 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err e
 		}
 	}
 
-	buf := pool.GetBuffer(2)
-	defer pool.PutBuffer(buf)
-	if _, err = io.ReadFull(c.Conn, buf[:2]); err != nil {
+	if _, err = io.ReadFull(c.Conn, c.lenBuf[:]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	length := int(binary.BigEndian.Uint16(buf))
+	length := int(binary.BigEndian.Uint16(c.lenBuf[:]))
 	if length <= len(p) {
 		if n, err = io.ReadFull(c.Conn, p[:length]); err != nil {
 			return 0, netip.AddrPort{}, err

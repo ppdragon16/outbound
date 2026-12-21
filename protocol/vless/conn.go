@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/vmess"
@@ -184,12 +185,31 @@ func (c *Conn) write(b []byte) (n int, err error) {
 		if c.metadata.IsClient {
 			header := c.reqHeader()
 			defer pool.PutBuffer(header)
-			buffers := net.Buffers{header}
-			if len(b) > 0 {
-				buffers = append(buffers, b)
-			}
-			if _, err = buffers.WriteTo(c.Conn); err != nil {
-				return 0, fmt.Errorf("write header: %w", err)
+			if len(b) == 0 {
+				if _, err = iout.WriteFull(c.Conn, header); err != nil {
+					return 0, fmt.Errorf("write header: %w", err)
+				}
+			} else if len(header)+len(b) <= cap(header) {
+				full := header[:len(header)+len(b)]
+				copy(full[len(header):], b)
+				if _, err = iout.WriteFull(c.Conn, full); err != nil {
+					return 0, fmt.Errorf("write header: %w", err)
+				}
+			} else {
+				const maxCoalesceLen = 64 << 10
+				buf := pool.GetBuffer(min(len(header)+len(b), maxCoalesceLen))
+				copy(buf, header)
+				inlined := copy(buf[len(header):], b)
+				_, err = iout.WriteFull(c.Conn, buf[:len(header)+inlined])
+				pool.PutBuffer(buf)
+				if err != nil {
+					return 0, fmt.Errorf("write header: %w", err)
+				}
+				if inlined < len(b) {
+					if _, err = iout.WriteFull(c.Conn, b[inlined:]); err != nil {
+						return inlined, fmt.Errorf("write header: %w", err)
+					}
+				}
 			}
 			c.onceWrite = true
 			return len(b), nil

@@ -20,7 +20,9 @@ func CopyPooledOrSplice(w io.Writer, src io.Reader) (int64, error) {
 	}
 	switch src.(type) {
 	case *net.TCPConn, *net.UnixConn:
-		return io.Copy(w, src)
+		if rf, ok := w.(io.ReaderFrom); ok {
+			return rf.ReadFrom(src)
+		}
 	}
 	buf := pool.GetBuffer(32 << 10)
 	defer pool.PutBuffer(buf)
