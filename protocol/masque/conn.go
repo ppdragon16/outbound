@@ -314,6 +314,13 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	pc.writeMu.Lock()
 	defer pc.writeMu.Unlock()
 
+	if pc.ctx.Err() != nil {
+		return 0, errMasqueClosed
+	}
+	if d := pc.writeDeadline.Load(); d != 0 && time.Duration(d-time.Now().UnixNano()) <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+
 	flow, err := pc.flow(addr)
 	if err != nil {
 		return 0, err
@@ -326,12 +333,15 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	var timeout <-chan time.Time
 	var res chan error
 	if d := pc.writeDeadline.Load(); d != 0 {
-		deadline := time.Unix(0, d)
+		rem := time.Duration(d - time.Now().UnixNano())
+		if rem <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
 		if pc.wtimer == nil {
-			pc.wtimer = time.NewTimer(time.Until(deadline))
+			pc.wtimer = time.NewTimer(rem)
 		} else {
 			stopAndDrain(pc.wtimer)
-			pc.wtimer.Reset(time.Until(deadline))
+			pc.wtimer.Reset(rem)
 		}
 		timeout = pc.wtimer.C
 		defer stopAndDrain(pc.wtimer)

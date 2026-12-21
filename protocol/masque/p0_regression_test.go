@@ -313,3 +313,48 @@ func TestPacketConnExpiredReadDeadlineNotBypassedByFastPath(t *testing.T) {
 			string(buf[:n]), addr, err, target)
 	}
 }
+
+func TestWriteToAddrPortExpiredDeadlineSkipsSendAndKeepsFlow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	target := netip.MustParseAddrPort("1.1.1.1:53")
+	var sendCalls atomic.Int32
+	str := &mockDatagramStream{
+		sendFn: func(b []byte) error {
+			sendCalls.Add(1)
+			return nil
+		},
+	}
+
+	pc := &packetConn{
+		ctx:    ctx,
+		cancel: cancel,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg, 2),
+	}
+	flow := &udpFlow{target: target, udpAddr: net.UDPAddrFromAddrPort(target), str: str}
+	pc.flows[target] = flow
+
+	// An already-expired write deadline must fail immediately without invoking
+	// SendDatagram, spawning a deadline goroutine, or dropping the flow.
+	_ = pc.SetWriteDeadline(time.Now().Add(-time.Millisecond))
+	if n, err := pc.WriteToAddrPort([]byte("expired"), target); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WriteToAddrPort with expired deadline = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+	}
+	if got := sendCalls.Load(); got != 0 {
+		t.Fatalf("SendDatagram called %d times on expired deadline, want 0", got)
+	}
+	if str.canceled.Load() {
+		t.Fatal("expired write deadline unexpectedly canceled/dropped the existing flow")
+	}
+
+	// Clearing the deadline must reuse the intact flow and succeed.
+	_ = pc.SetWriteDeadline(time.Time{})
+	if n, err := pc.WriteToAddrPort([]byte("ok"), target); err != nil || n != 2 {
+		t.Fatalf("WriteToAddrPort after clearing deadline = (%d, %v), want (2, nil)", n, err)
+	}
+	if got := sendCalls.Load(); got != 1 {
+		t.Fatalf("SendDatagram called %d times after clearing deadline, want 1", got)
+	}
+}

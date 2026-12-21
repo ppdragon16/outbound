@@ -1516,7 +1516,7 @@ func TestBatchStealL1AndAccountingInvariant(t *testing.T) {
 	sh1 := &p.l1[1]
 	sh1.mu.Lock()
 	for range seeded {
-		if !acquireCreditNoReclaim(&sh1.credit, int64(class), p.shQ) {
+		if ok, _ := acquireCreditNoReclaim(&sh1.credit, int64(class), p.shQ); !ok {
 			sh1.mu.Unlock()
 			t.Fatal("acquireCreditNoReclaim failed")
 		}
@@ -1524,6 +1524,7 @@ func TestBatchStealL1AndAccountingInvariant(t *testing.T) {
 		sh1.n++
 	}
 	sh1.mu.Unlock()
+	markCreditsDirty()
 
 	if p.l2n.Load() != 0 {
 		t.Fatalf("expected empty L2, got l2n=%d", p.l2n.Load())
@@ -1645,5 +1646,34 @@ func TestSetPoolBudget(t *testing.T) {
 	_, b = AllClassStats()
 	if b.TotalBytes != 16<<20 {
 		t.Fatalf("TotalBytes changed on non-positive input: %d", b.TotalBytes)
+	}
+
+	// Huge budget must clamp in int64 before casting to int.
+	if got := bucketMaxForBudget(1, math.MaxInt64); got != maxBucketCount {
+		t.Fatalf("bucketMaxForBudget(1, MaxInt64) = %d, want %d", got, maxBucketCount)
+	}
+
+	// Concurrent SetPoolBudget calls must stay serialized and race-free.
+	var wg sync.WaitGroup
+	budgets := []int64{8 << 20, 16 << 20, 32 << 20, 64 << 20}
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 32; i++ {
+				SetPoolBudget(budgets[(id+i)%len(budgets)])
+			}
+		}(g)
+	}
+	wg.Wait()
+	finalBudget := poolBudgetTotal.Load()
+	for i := range classPools {
+		classPools[i].mu.Lock()
+		gotMax := classPools[i].max
+		classPools[i].mu.Unlock()
+		wantMax := bucketMaxForBudget(classPools[i].size, finalBudget)
+		if gotMax != wantMax {
+			t.Fatalf("class %d max = %d, want %d for final budget %d", classPools[i].size, gotMax, wantMax, finalBudget)
+		}
 	}
 }

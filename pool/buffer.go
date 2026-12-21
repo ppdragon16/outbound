@@ -279,7 +279,6 @@ type classPool struct {
 	// Immutable class metadata (read-mostly cache line)
 	size   int   // exact buffer size for this class, immutable after init
 	magCap int   // per-shard L1 capacity, immutable after init
-	max    int   // hard L2 ring cap (bucketMax), immutable after init
 	shQ    int64 // per-L1-shard byte credit quantum, immutable after init
 	l2Q    int64 // per-L2-ring byte credit quantum, immutable after init
 	_      cpu.CacheLinePad
@@ -304,6 +303,7 @@ type classPool struct {
 	head         int     // index of the oldest entry
 	n            int     // number of live entries
 	cap          int     // current ring capacity (power of two, grows toward max)
+	max          int     // hard L2 ring cap (bucketMax), guarded by mu (updated by SetPoolBudget)
 	mask         int     // cap - 1
 	credit       int64   // local byte credit reserved from retainedBytes
 	scratch      []*byte // sweeper detach list, reused across sweeps
@@ -330,6 +330,7 @@ var (
 	// and can be overridden via SetPoolBudget (e.g. from dae's cmd/run.go).
 	// retainedBytes tracks the exact sum of live L1 + L2 buffer bytes plus
 	// cached per-shard/per-ring local credits.
+	budgetMu        sync.Mutex
 	poolBudgetTotal atomic.Int64
 	retainedBytes   atomic.Int64
 
@@ -435,7 +436,7 @@ func bucketMax(size int) int {
 // under budget: budget/size, clamped to maxBucketCount and rounded down to a
 // power of two (the ring indexes with a mask).
 func bucketMaxForBudget(size int, budget int64) int {
-	m := max(min(int(budget/int64(size)), maxBucketCount), 1)
+	m := max(int(min(budget/int64(size), int64(maxBucketCount))), 1)
 	return 1 << (bits.Len(uint(m)) - 1)
 }
 
@@ -456,6 +457,8 @@ func SetPoolBudget(bytes int64) {
 	if bytes <= 0 {
 		return
 	}
+	budgetMu.Lock()
+	defer budgetMu.Unlock()
 	poolBudgetTotal.Store(bytes)
 	for i := range classPools {
 		p := &classPools[i]
@@ -499,6 +502,7 @@ func GetBuffer(size int) []byte {
 			releaseCredit(&sh.credit, int64(class), p.shQ)
 			sh.l1Hit++
 			sh.mu.Unlock()
+			markCreditsDirty()
 			return unsafe.Slice(ptr, class)[:size]
 		}
 		sh.mu.Unlock()
@@ -584,16 +588,19 @@ func PutBuffer(buf []byte) {
 	_, sh := p.lockL1Shard()
 	sh.puts++
 	need := int64(p.size)
+	creditDirty := false
 	if sh.credit >= need {
 		sh.credit -= need
-	} else if !acquireCreditNoReclaim(&sh.credit, need, p.shQ) {
+	} else if ok, surplus := acquireCreditNoReclaim(&sh.credit, need, p.shQ); ok {
+		creditDirty = surplus
+	} else {
 		sh.mu.Unlock()
 		// Budget appears tight: reclaim idle credits WITHOUT holding sh.mu
 		// so concurrent Ps are not stalled during the scan.
 		if reclaimIdleCredits() > 0 {
 			_, sh = p.lockL1Shard()
-			if acquireCreditNoReclaim(&sh.credit, need, p.shQ) {
-				p.pushL1Locked(i, sh, ptr)
+			if ok, surplus := acquireCreditNoReclaim(&sh.credit, need, p.shQ); ok {
+				p.pushL1Locked(i, sh, ptr, surplus)
 				return
 			}
 			sh.mu.Unlock()
@@ -609,6 +616,9 @@ func PutBuffer(buf []byte) {
 		sh.n++
 		sh.lastSec = nowSec
 		sh.mu.Unlock()
+		if creditDirty {
+			markCreditsDirty()
+		}
 		return
 	}
 	// Shard full: detach oldest half into a stack batch, shift newest half + ptr
@@ -626,18 +636,24 @@ func PutBuffer(buf []byte) {
 	sh.n = rem + 1
 	sh.lastSec = nowSec
 	sh.mu.Unlock()
+	if creditDirty {
+		markCreditsDirty()
+	}
 	p.putBatchPaid(i, batch[:half])
 }
 
 // pushL1Locked inserts an already-paid ptr into sh (with sh.mu held), unlocking
 // sh.mu before returning and spilling the oldest half to L2 if sh was full.
-func (p *classPool) pushL1Locked(i int, sh *l1Shard, ptr *byte) {
+func (p *classPool) pushL1Locked(i int, sh *l1Shard, ptr *byte, creditDirty bool) {
 	nowSec := coarseSec.Load()
 	if sh.n < p.magCap {
 		sh.ptrs[sh.n] = ptr
 		sh.n++
 		sh.lastSec = nowSec
 		sh.mu.Unlock()
+		if creditDirty {
+			markCreditsDirty()
+		}
 		return
 	}
 	half := max(p.magCap/2, 1)
@@ -652,6 +668,9 @@ func (p *classPool) pushL1Locked(i int, sh *l1Shard, ptr *byte) {
 	sh.n = rem + 1
 	sh.lastSec = nowSec
 	sh.mu.Unlock()
+	if creditDirty {
+		markCreditsDirty()
+	}
 	p.putBatchPaid(i, batch[:half])
 }
 
@@ -724,21 +743,32 @@ func reclaimIdleCredits() int64 {
 	return reclaimed
 }
 
+// markCreditsDirty notifies reclaimIdleCredits that at least one shard/ring
+// holds reclaimable local byte credit. Callers MUST invoke this AFTER releasing
+// sh.mu / p.mu so a concurrent reclaimIdleCredits scan that failed TryLock
+// while the lock was held cannot miss the newly added credit (Dekker ordering).
+func markCreditsDirty() {
+	if !reclaimGate.creditsDirty.Load() {
+		reclaimGate.creditsDirty.Store(true)
+	}
+}
+
 // acquireCreditNoReclaim reserves need bytes from *credit, refilling from the
 // global retainedBytes budget in quantum steps when exhausted. Caller holds
-// the lock protecting *credit; if false is returned, the caller may drop its
-// lock and invoke reclaimIdleCredits() before retrying.
-func acquireCreditNoReclaim(credit *int64, need, quantum int64) bool {
+// the lock protecting *credit; if ok is false, the caller may drop its lock
+// and invoke reclaimIdleCredits() before retrying. When surplus is true, the
+// caller MUST call markCreditsDirty() after unlocking.
+func acquireCreditNoReclaim(credit *int64, need, quantum int64) (ok, surplus bool) {
 	if *credit >= need {
 		*credit -= need
-		return true
+		return true, *credit > 0
 	}
 	for {
 		short := need - *credit
 		cur := retainedBytes.Load()
 		avail := poolBudgetTotal.Load() - cur
 		if avail < short {
-			return false
+			return false, false
 		}
 		grant := quantum
 		if grant < short {
@@ -749,25 +779,20 @@ func acquireCreditNoReclaim(credit *int64, need, quantum int64) bool {
 		}
 		if retainedBytes.CompareAndSwap(cur, cur+grant) {
 			*credit += grant - need
-			if *credit > 0 && !reclaimGate.creditsDirty.Load() {
-				reclaimGate.creditsDirty.Store(true)
-			}
-			return true
+			return true, *credit > 0
 		}
 	}
 }
 
 // releaseCredit returns bytes to *credit, flushing excess back to retainedBytes
-// when *credit reaches 2*quantum. Caller holds the lock protecting *credit.
+// when *credit reaches 2*quantum. Caller holds the lock protecting *credit and
+// MUST call markCreditsDirty() after releasing the lock.
 func releaseCredit(credit *int64, bytes, quantum int64) {
 	*credit += bytes
 	if *credit >= 2*quantum {
 		flush := *credit - quantum
 		*credit = quantum
 		retainedBytes.Add(-flush)
-	}
-	if !reclaimGate.creditsDirty.Load() {
-		reclaimGate.creditsDirty.Store(true)
 	}
 }
 
@@ -800,6 +825,7 @@ func (p *classPool) stealL1(skip uint8, stash *[maxMagCap]*byte) (*byte, int) {
 			releaseCredit(&sh.credit, int64(p.size), p.shQ)
 			sh.l1Hit++
 			sh.mu.Unlock()
+			markCreditsDirty()
 			return ret, take - 1
 		}
 		sh.mu.Unlock()
@@ -873,6 +899,7 @@ func (p *classPool) getBatch(stash *[maxMagCap]*byte) (*byte, int) {
 	// paid while moving into L1.
 	releaseCredit(&p.credit, int64(p.size), p.l2Q)
 	p.mu.Unlock()
+	markCreditsDirty()
 	return ret, take - 1
 }
 
@@ -930,6 +957,9 @@ func (p *classPool) putBatchPaid(i int, batch []*byte) {
 	p.l2n.Store(int32(p.n))
 	p.syncHeadPutSec()
 	p.mu.Unlock()
+	if released > 0 {
+		markCreditsDirty()
+	}
 
 	if demoted > 0 {
 		p.shards[0].demoted.Add(demoted)
@@ -1117,6 +1147,7 @@ func (p *classPool) get(class, req int) []byte {
 	p.syncHeadPutSec()
 	releaseCredit(&p.credit, int64(class), p.l2Q)
 	p.mu.Unlock()
+	markCreditsDirty()
 	return unsafe.Slice(ptr, class)[:req]
 }
 
@@ -1148,7 +1179,8 @@ func (p *classPool) put(i int, ptr *byte) bool {
 				p.mu.Unlock()
 				return false
 			}
-			if !acquireCreditNoReclaim(&p.credit, size, p.l2Q) {
+			ok, creditDirty := acquireCreditNoReclaim(&p.credit, size, p.l2Q)
+			if !ok {
 				p.mu.Unlock()
 				if !reclaimed {
 					reclaimed = true
@@ -1166,9 +1198,13 @@ func (p *classPool) put(i int, ptr *byte) bool {
 			p.l2n.Store(int32(p.n))
 			p.syncHeadPutSec()
 			p.mu.Unlock()
+			if creditDirty {
+				markCreditsDirty()
+			}
 			return true
 		}
-		if !acquireCreditNoReclaim(&p.credit, size, p.l2Q) {
+		ok, creditDirty := acquireCreditNoReclaim(&p.credit, size, p.l2Q)
+		if !ok {
 			p.mu.Unlock()
 			if !reclaimed {
 				reclaimed = true
@@ -1185,6 +1221,9 @@ func (p *classPool) put(i int, ptr *byte) bool {
 		p.l2n.Store(int32(p.n))
 		p.syncHeadPutSec()
 		p.mu.Unlock()
+		if creditDirty {
+			markCreditsDirty()
+		}
 		return true
 	}
 }
