@@ -1,8 +1,10 @@
 package encryption
 
 import (
+	"bytes"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -90,5 +92,89 @@ func TestClientRejectsTamperedServerPfsPublicKey(t *testing.T) {
 	_ = cliConn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := cliInst.Handshake(cliConn); err == nil {
 		t.Fatal("client accepted tampered encryptedPfsPublicKey with invalid AEAD tag")
+	}
+}
+
+type countingWriteConn struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *countingWriteConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+func TestCommonConnWriteCoalescingAndSmallReadRoundTrip(t *testing.T) {
+	for _, mode := range []string{"native", "random"} {
+		t.Run(mode, func(t *testing.T) {
+			clientStr, serverStr := genTestKeys(t, mode, "30")
+			client, err := NewClient(clientStr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, err := NewServer(serverStr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+
+			// 1-RTT handshake + coalesced 48 KiB write (6 records -> 1 underlying Write).
+			c, serverC, serverEr := handshakePair(t, client, server)
+			s := fetchServer(t, serverC, serverEr)
+			defer c.Close()
+			defer s.Close()
+
+			cw := &countingWriteConn{Conn: c.Conn}
+			c.Conn = cw
+
+			payload := make([]byte, 48<<10)
+			for i := range payload {
+				payload[i] = byte(i*13 + 5)
+			}
+			if _, err := c.Write(payload); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if got := cw.writes.Load(); got != 1 {
+				t.Fatalf("underlying Write count for 48 KiB = %d, want 1", got)
+			}
+
+			// Read back with a small 512B buffer (exercises pooled leftBuf slow path)
+			// followed by a large 32 KiB buffer (exercises in-place fast path).
+			got := make([]byte, 0, len(payload))
+			smallBuf := make([]byte, 512)
+			for len(got) < 16<<10 {
+				n, err := s.Read(smallBuf)
+				if err != nil {
+					t.Fatalf("small Read: %v", err)
+				}
+				got = append(got, smallBuf[:n]...)
+			}
+			bigBuf := make([]byte, 32<<10)
+			for len(got) < len(payload) {
+				n, err := s.Read(bigBuf)
+				if err != nil {
+					t.Fatalf("big Read: %v", err)
+				}
+				got = append(got, bigBuf[:n]...)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatal("1-RTT payload mismatch")
+			}
+
+			// 0-RTT handshake (especially important for random/XorMode==2 so
+			// serverRandom is read before AdaptiveReader initializes!).
+			c2, serverC2, serverEr2 := handshakePair(t, client, server)
+			defer c2.Close()
+			p2 := bytes.Repeat([]byte("0RTT-CHECK"), 3000)
+			go writeAll(t, c2, p2)
+			s2 := fetchServer(t, serverC2, serverEr2)
+			defer s2.Close()
+			readAndVerify(t, s2, p2)
+
+			p3 := bytes.Repeat([]byte("SERVER-TO-CLIENT"), 2000)
+			go writeAll(t, s2, p3)
+			readAndVerify(t, c2, p3)
+		})
 	}
 }

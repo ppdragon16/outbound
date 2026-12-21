@@ -219,7 +219,7 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	return c.read(b)
 }
 
-func (c *Conn) read(b []byte) (n int, err error) {
+func (c *Conn) ensureReadHeaderLocked() error {
 	c.onceRead.Do(func() {
 		if c.metadata.IsClient {
 			c.readInitErr = c.ReadRespHeader()
@@ -227,11 +227,39 @@ func (c *Conn) read(b []byte) (n int, err error) {
 			c.readInitErr = c.ReadReqHeader()
 		}
 	})
-	if c.readInitErr != nil {
-		return 0, c.readInitErr
+	return c.readInitErr
+}
+
+func (c *Conn) read(b []byte) (n int, err error) {
+	if err = c.ensureReadHeaderLocked(); err != nil {
+		return 0, err
 	}
 	return c.Conn.Read(b)
 }
+
+// tcpConn wraps *Conn for TCP stream connections so it implements io.WriterTo
+// without conflicting with *Conn's net.PacketConn WriteTo([]byte, net.Addr).
+type tcpConn struct {
+	*Conn
+}
+
+// WriteTo implements io.WriterTo: consumes the one-time VLESS header and then
+// delegates directly via io.Copy(w, c.Conn), restoring splice(2) and downstream
+// io.WriterTo / io.ReaderFrom fast paths.
+func (c *tcpConn) WriteTo(w io.Writer) (int64, error) {
+	c.readMutex.Lock()
+	defer c.readMutex.Unlock()
+	if err := c.ensureReadHeaderLocked(); err != nil {
+		return 0, err
+	}
+	return io.Copy(w, c.Conn.Conn)
+}
+
+var (
+	_ net.Conn             = (*tcpConn)(nil)
+	_ io.WriterTo          = (*tcpConn)(nil)
+	_ netproxy.CloseWriter = (*tcpConn)(nil)
+)
 
 func (c *Conn) ReadReqHeader() (err error) {
 	buf := pool.GetBuffer(18)

@@ -12,6 +12,10 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/daeuniverse/outbound/common/iout"
 )
 
 func generateSessionID(password string) TLSSessionIDGeneratorFunc {
@@ -104,7 +108,12 @@ func (c *streamWrapper) readPending(p []byte) int {
 
 type verifiedConn struct {
 	net.Conn
+	readMu     sync.Mutex
 	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	closeErr   error
+	readClosed atomic.Bool
+	reader     *iout.AdaptiveReader
 	hmacAdd    hash.Hash
 	hmacVerify hash.Hash
 	hmacIgnore hash.Hash
@@ -125,7 +134,42 @@ func newVerifiedConn(conn net.Conn, hmacAdd, hmacVerify, hmacIgnore hash.Hash) *
 	}
 }
 
+func (c *verifiedConn) releaseReaderLocked() {
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+}
+
+func (c *verifiedConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.readClosed.Store(true)
+		_ = c.Conn.SetReadDeadline(time.Now())
+		c.closeErr = c.Conn.Close()
+		if c.readMu.TryLock() {
+			c.releaseReaderLocked()
+			c.readMu.Unlock()
+		}
+	})
+	return c.closeErr
+}
+
 func (c *verifiedConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.releaseReaderLocked()
+		}
+		c.readMu.Unlock()
+		if c.readClosed.Load() {
+			c.readMu.Lock()
+			c.releaseReaderLocked()
+			c.readMu.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
 	if len(c.pending) > 0 {
 		return c.readPending(p), nil
 	}
@@ -166,12 +210,15 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 	// Reuse c.readBuffer across records so we don't allocate ~32 KiB per TLS
 	// record. Keep an incomplete record so a read deadline only interrupts the
 	// current Read.
+	if c.reader == nil {
+		c.reader = iout.NewAdaptiveReader(c.Conn)
+	}
 	if cap(c.readBuffer) < tlsHeaderSize {
 		c.readBuffer = make([]byte, tlsHeaderSize, 4096)
 	}
 	if c.readOffset < tlsHeaderSize {
 		c.readBuffer = c.readBuffer[:tlsHeaderSize]
-		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:tlsHeaderSize])
+		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:tlsHeaderSize])
 		c.readOffset += n
 		if err != nil {
 			return nil, err
@@ -187,7 +234,7 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		}
 	}
 	if c.readOffset < c.readTarget {
-		n, err := io.ReadFull(c.Conn, c.readBuffer[c.readOffset:c.readTarget])
+		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:c.readTarget])
 		c.readOffset += n
 		if err != nil {
 			return nil, err

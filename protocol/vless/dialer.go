@@ -112,7 +112,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, fmt.Errorf("vless encryption handshake: %w", err)
 		}
 
-		conn, err = NewConn(conn, Metadata{
+		vConn, err := NewConn(conn, Metadata{
 			Metadata: vmess.Metadata{
 				Metadata: mdata,
 				Network:  network,
@@ -127,16 +127,16 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 
 		if d.flow == XRV {
 			if d.xudp {
-				pc, err := vision.NewPacketConn(conn, d.key, network, addr)
+				pc, err := vision.NewPacketConn(vConn, d.key, network, addr)
 				if err != nil {
-					conn.Close()
+					vConn.Close()
 					return nil, err
 				}
 				return pc, nil
 			}
-			vc, err := vision.NewConn(conn, d.key)
+			vc, err := vision.NewConn(vConn, d.key)
 			if err != nil {
-				conn.Close()
+				vConn.Close()
 				return nil, err
 			}
 			return vc, nil
@@ -144,11 +144,11 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 
 		if network == "udp" {
 			return &netproxy.BindPacketConn{
-				PacketConn: conn.(net.PacketConn),
+				PacketConn: vConn,
 				Address:    netproxy.NewAddr("udp", addr),
 			}, nil
 		}
-		return conn, nil
+		return &tcpConn{Conn: vConn}, nil
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}

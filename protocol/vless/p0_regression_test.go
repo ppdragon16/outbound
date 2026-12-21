@@ -157,3 +157,79 @@ func TestConnCloseStopsInitialFlushTimerNoRace(t *testing.T) {
 		t.Fatalf("closed conn wrote %d bytes from stale flush timer", mc.w.Len())
 	}
 }
+
+type writerToMemConn struct {
+	memConn
+	writeToCalled bool
+}
+
+func (c *writerToMemConn) WriteTo(w io.Writer) (int64, error) {
+	c.writeToCalled = true
+	return c.r.WriteTo(w)
+}
+
+func TestConnWriteToTCPConsumesHeaderAndDelegates(t *testing.T) {
+	payload := bytes.Repeat([]byte("VLESS-TCP-PAYLOAD"), 1024)
+	var wire bytes.Buffer
+	// VLESS response header: version=0, addonsLen=3, addons="abc"
+	wire.Write([]byte{0x00, 0x03, 'a', 'b', 'c'})
+	wire.Write(payload)
+
+	inner := &writerToMemConn{memConn: memConn{r: &wire, w: bytes.NewBuffer(nil)}}
+	c, err := NewConn(inner, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     443,
+			},
+			Network: "tcp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	defer c.Close()
+
+	tc := &tcpConn{Conn: c}
+	var dst bytes.Buffer
+	n, err := io.Copy(&dst, tc)
+	if err != nil {
+		t.Fatalf("io.Copy: %v", err)
+	}
+	if n != int64(len(payload)) || !bytes.Equal(dst.Bytes(), payload) {
+		t.Fatalf("copied %d bytes (match=%v), want %d", n, bytes.Equal(dst.Bytes(), payload), len(payload))
+	}
+	if !inner.writeToCalled {
+		t.Fatal("expected tcpConn.WriteTo to delegate to inner c.Conn (WriteTo fast path)")
+	}
+}
+
+func TestConnWriteToTCPHeaderErrorPersists(t *testing.T) {
+	inner := &writerToMemConn{memConn: memConn{r: bytes.NewBuffer([]byte{0x01, 0x00, 'R', 'A', 'W'}), w: bytes.NewBuffer(nil)}}
+	c, err := NewConn(inner, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     443,
+			},
+			Network: "tcp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	defer c.Close()
+
+	tc := &tcpConn{Conn: c}
+	var dst bytes.Buffer
+	if _, err := io.Copy(&dst, tc); err == nil {
+		t.Fatal("expected WriteTo to fail on invalid VLESS response version")
+	}
+	if inner.writeToCalled {
+		t.Fatal("WriteTo must not delegate to c.Conn when VLESS header parsing fails")
+	}
+}

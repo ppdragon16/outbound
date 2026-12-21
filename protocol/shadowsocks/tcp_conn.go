@@ -44,6 +44,7 @@ type TCPConn struct {
 	closeErr   error
 	readClosed atomic.Bool
 
+	reader      *iout.AdaptiveReader
 	bufReader   ReusableReader
 	lenReadBuf  [32]byte
 	lenWriteBuf [2]byte
@@ -65,16 +66,24 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg Sa
 	return tcpConn
 }
 
+func (c *TCPConn) releaseReadStateLocked() {
+	c.bufReader.reset()
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+}
+
 func (c *TCPConn) Close() error {
 	c.closeOnce.Do(func() {
 		// Mark closed and wake any blocked Read before attempting to recycle
-		// bufReader under readMutex. If a Read still holds readMutex, its defer
-		// observes readClosed and cleans up safely under the lock.
+		// bufReader/reader under readMutex. If a Read still holds readMutex, its
+		// defer observes readClosed and cleans up safely under the lock.
 		c.readClosed.Store(true)
 		_ = c.Conn.SetReadDeadline(time.Now())
 		c.closeErr = c.Conn.Close()
 		if c.readMutex.TryLock() {
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 			c.readMutex.Unlock()
 		}
 	})
@@ -94,12 +103,12 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
 	defer func() {
 		if c.readClosed.Load() {
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 		}
 		c.readMutex.Unlock()
 		if c.readClosed.Load() {
 			c.readMutex.Lock()
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 			c.readMutex.Unlock()
 		}
 	}()
@@ -112,11 +121,15 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		return n, nil
 	}
 
+	if c.reader == nil {
+		c.reader = iout.NewAdaptiveReader(c.Conn)
+	}
+
 	// 2. Handshake: Receive and verify Salt
 	if !c.onceRead {
 		var saltStack [64]byte
 		salt := saltStack[:c.cipherConf.SaltLen]
-		if _, err = io.ReadFull(c.Conn, salt); err != nil {
+		if _, err = io.ReadFull(c.reader, salt); err != nil {
 			return 0, err
 		}
 		c.cipherRead, err = CreateCipher(c.masterKey, salt, c.cipherConf)
@@ -133,7 +146,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	lenBufSize := 2 + c.cipherConf.TagLen
 	lenBuf := c.lenReadBuf[:lenBufSize]
 
-	if _, err = io.ReadFull(c.Conn, lenBuf[:lenBufSize]); err != nil {
+	if _, err = io.ReadFull(c.reader, lenBuf[:lenBufSize]); err != nil {
 		return 0, err
 	}
 	nonceRead := c.nonceRead[:]
@@ -149,7 +162,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 	// Fast path: User buffer is large enough for [Payload + Tag]
 	if len(b) >= totalChunkLen {
-		if _, err = io.ReadFull(c.Conn, b[:totalChunkLen]); err != nil {
+		if _, err = io.ReadFull(c.reader, b[:totalChunkLen]); err != nil {
 			return 0, err
 		}
 		// In-place decryption directly into user buffer
@@ -162,7 +175,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 	// Slow path: User buffer is too small, use pool for temporary storage
 	tempBuf := pool.GetBuffer(totalChunkLen)
-	if _, err = io.ReadFull(c.Conn, tempBuf[:totalChunkLen]); err != nil {
+	if _, err = io.ReadFull(c.reader, tempBuf[:totalChunkLen]); err != nil {
 		pool.PutBuffer(tempBuf)
 		return 0, err
 	}

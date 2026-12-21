@@ -20,8 +20,11 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 	"golang.org/x/crypto/chacha20poly1305"
 	"lukechampine.com/blake3"
@@ -36,9 +39,16 @@ type CommonConn struct {
 	AEAD        *AEAD
 	PeerAEAD    *AEAD
 	PeerPadding []byte
-	rawInput    bytes.Buffer // PeerInBytes
-	input       bytes.Reader // PeerCache
-	peerHeader  [5]byte
+
+	readMu     sync.Mutex
+	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	closeErr   error
+	readClosed atomic.Bool
+	reader     *iout.AdaptiveReader
+	leftBuf    []byte // pooled ciphertext/plaintext buffer when caller's b was smaller than a record
+	leftData   []byte // unread plaintext slice backed by leftBuf
+	peerHeader [5]byte
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -48,35 +58,93 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 	}
 }
 
+func (c *CommonConn) releaseReadStateLocked() {
+	if c.leftBuf != nil {
+		pool.PutBuffer(c.leftBuf)
+		c.leftBuf = nil
+		c.leftData = nil
+	}
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+}
+
+func (c *CommonConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.readClosed.Store(true)
+		_ = c.Conn.SetReadDeadline(time.Now())
+		c.closeErr = c.Conn.Close()
+		if c.readMu.TryLock() {
+			c.releaseReadStateLocked()
+			c.readMu.Unlock()
+		}
+	})
+	return c.closeErr
+}
+
 func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	// 5 (header) + 8171 (payload) + 16 (AEAD tag) == 8192 (exact 8 KiB pool class).
-	const maxChunk = 8171
-	outBytes := pool.GetBuffer(5 + maxChunk + 16)
+	// Coalesce up to 64 KiB (8 full records) into one pooled buffer and issue a
+	// single underlying Write syscall per batch.
+	const (
+		maxChunk           = 8171
+		chunkOverhead      = 5 + 16
+		maxCoalesceBufSize = 64 << 10
+	)
+	numChunks := (len(b) + maxChunk - 1) / maxChunk
+	preLen := len(c.PreWrite)
+	firstChunkLen := len(b)
+	if firstChunkLen > maxChunk {
+		firstChunkLen = maxChunk
+	}
+	firstNeed := preLen + firstChunkLen + chunkOverhead
+	totalNeed := preLen + len(b) + numChunks*chunkOverhead
+	bufSize := totalNeed
+	if bufSize > maxCoalesceBufSize {
+		bufSize = maxCoalesceBufSize
+	}
+	if bufSize < firstNeed {
+		bufSize = firstNeed
+	}
+	outBytes := pool.GetBuffer(bufSize)
 	defer pool.PutBuffer(outBytes)
+
+	off := 0
+	if preLen > 0 {
+		off = copy(outBytes, c.PreWrite)
+		c.PreWrite = nil
+	}
 	for n := 0; n < len(b); {
-		b := b[n:]
-		if len(b) > maxChunk {
-			b = b[:maxChunk] // fits 8 KiB pool class and avoids extra copy in peer Read()
+		chunk := b[n:]
+		if len(chunk) > maxChunk {
+			chunk = chunk[:maxChunk]
 		}
-		n += len(b)
-		headerAndData := outBytes[:5+len(b)+16]
-		EncodeHeader(headerAndData, len(b)+16)
-		max := false
-		if bytes.Equal(c.AEAD.Nonce[:], MaxNonce) {
-			max = true
+		recordLen := chunkOverhead + len(chunk)
+		if off > 0 && off+recordLen > len(outBytes) {
+			if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
+				return 0, err
+			}
+			off = 0
 		}
-		c.AEAD.Seal(headerAndData[:5], nil, b, headerAndData[:5])
-		if max {
+		headerAndData := outBytes[off : off+recordLen]
+		EncodeHeader(headerAndData, len(chunk)+16)
+		isMax := bytes.Equal(c.AEAD.Nonce[:], MaxNonce)
+		c.AEAD.Seal(headerAndData[:5], nil, chunk, headerAndData[:5])
+		if isMax {
 			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
 		}
-		if c.PreWrite != nil {
-			headerAndData = append(c.PreWrite, headerAndData...)
-			c.PreWrite = nil
-		}
-		if _, err := c.Conn.Write(headerAndData); err != nil {
+		off += recordLen
+		n += len(chunk)
+	}
+	if off > 0 {
+		if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
 			return 0, err
 		}
 	}
@@ -87,18 +155,49 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	c.readMu.Lock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.releaseReadStateLocked()
+		}
+		c.readMu.Unlock()
+		if c.readClosed.Load() {
+			c.readMu.Lock()
+			c.releaseReadStateLocked()
+			c.readMu.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
+
 	if c.PeerAEAD == nil { // client's 0-RTT
-		serverRandom := make([]byte, 16)
-		if _, err := io.ReadFull(c.Conn, serverRandom); err != nil {
+		// Read directly from c.Conn (NOT AdaptiveReader) so XorConn's 16-byte
+		// InSkip finishes and PeerCTR is installed before any read-ahead occurs.
+		var serverRandom [16]byte
+		if _, err := io.ReadFull(c.Conn, serverRandom[:]); err != nil {
 			return 0, err
 		}
-		c.PeerAEAD = NewAEAD(serverRandom, c.UnitedKey, c.UseAES)
+		c.PeerAEAD = NewAEAD(serverRandom[:], c.UnitedKey, c.UseAES)
 		if xorConn, ok := c.Conn.(*XorConn); ok {
-			xorConn.PeerCTR = NewCTR(c.UnitedKey, serverRandom)
+			xorConn.PeerCTR = NewCTR(c.UnitedKey, serverRandom[:])
 		}
 	}
+	if len(c.leftData) > 0 {
+		n := copy(b, c.leftData)
+		c.leftData = c.leftData[n:]
+		if len(c.leftData) == 0 {
+			pool.PutBuffer(c.leftBuf)
+			c.leftBuf = nil
+			c.leftData = nil
+		}
+		return n, nil
+	}
+	if c.reader == nil {
+		c.reader = iout.NewAdaptiveReader(c.Conn)
+	}
 	if c.PeerPadding != nil { // client's 1-RTT
-		if _, err := io.ReadFull(c.Conn, c.PeerPadding); err != nil {
+		if _, err := io.ReadFull(c.reader, c.PeerPadding); err != nil {
 			return 0, err
 		}
 		if _, err := c.PeerAEAD.Open(c.PeerPadding[:0], nil, c.PeerPadding, nil); err != nil {
@@ -106,11 +205,8 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		}
 		c.PeerPadding = nil
 	}
-	if c.input.Len() > 0 {
-		return c.input.Read(b)
-	}
 	peerHeader := &c.peerHeader
-	if _, err := io.ReadFull(c.Conn, peerHeader[:]); err != nil {
+	if _, err := io.ReadFull(c.reader, peerHeader[:]); err != nil {
 		return 0, err
 	}
 	l, err := DecodeHeader(peerHeader[:]) // l: 17~17000
@@ -126,33 +222,54 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		return 0, err
 	}
 	c.Client = nil
-	if c.rawInput.Cap() < l {
-		c.rawInput.Grow(l) // no need to use sync.Pool, because we are always reading
+
+	// Fast path: caller's slice fits ciphertext+tag, so read and decrypt in-place
+	// without checking out a pooled buffer or retaining a per-conn rawInput.
+	if len(b) >= l {
+		peerData := b[:l]
+		if _, err := io.ReadFull(c.reader, peerData); err != nil {
+			return 0, err
+		}
+		var newAEAD *AEAD
+		if bytes.Equal(c.PeerAEAD.Nonce[:], MaxNonce) {
+			newAEAD = NewAEAD(append(peerHeader[:], peerData...), c.UnitedKey, c.UseAES)
+		}
+		_, err = c.PeerAEAD.Open(b[:0], nil, peerData, peerHeader[:])
+		if newAEAD != nil {
+			c.PeerAEAD = newAEAD
+		}
+		if err != nil {
+			return 0, err
+		}
+		return l - 16, nil
 	}
-	peerData := c.rawInput.Bytes()[:l]
-	if _, err := io.ReadFull(c.Conn, peerData); err != nil {
+
+	// Slow path: caller's buffer is smaller than ciphertext+tag; borrow from pool.
+	buf := pool.GetBuffer(l)
+	if _, err := io.ReadFull(c.reader, buf); err != nil {
+		pool.PutBuffer(buf)
 		return 0, err
-	}
-	dst := peerData[:l-16]
-	if len(dst) <= len(b) {
-		dst = b[:len(dst)] // avoids another copy()
 	}
 	var newAEAD *AEAD
 	if bytes.Equal(c.PeerAEAD.Nonce[:], MaxNonce) {
-		newAEAD = NewAEAD(append(peerHeader[:], peerData...), c.UnitedKey, c.UseAES)
+		newAEAD = NewAEAD(append(peerHeader[:], buf...), c.UnitedKey, c.UseAES)
 	}
-	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
+	plain, err := c.PeerAEAD.Open(buf[:0], nil, buf, peerHeader[:])
 	if newAEAD != nil {
 		c.PeerAEAD = newAEAD
 	}
 	if err != nil {
+		pool.PutBuffer(buf)
 		return 0, err
 	}
-	if len(dst) > len(b) {
-		c.input.Reset(dst[copy(b, dst):])
-		dst = b // for len(dst)
+	n := copy(b, plain)
+	if n < len(plain) {
+		c.leftBuf = buf
+		c.leftData = plain[n:]
+	} else {
+		pool.PutBuffer(buf)
 	}
-	return len(dst), nil
+	return n, nil
 }
 
 type AEAD struct {

@@ -13,8 +13,11 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -77,6 +80,10 @@ type Conn struct {
 	readSizeBuf [2]byte
 	leftToRead  []byte
 	indexToRead int
+	reader      *iout.AdaptiveReader
+	readClosed  atomic.Bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c *Conn, err error) {
@@ -97,19 +104,39 @@ func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c
 	return c, nil
 }
 
-func (c *Conn) Close() error {
-	err := c.Conn.Close()
-	// A half-consumed chunk is owned by the connection until the next Read.
-	// Close the socket first (which unblocks a reader), then release it under
-	// the read lock.
-	c.readMutex.Lock()
+func (c *Conn) releaseReadStateLocked() {
 	if c.leftToRead != nil {
 		pool.PutBuffer(c.leftToRead)
 		c.leftToRead = nil
 		c.indexToRead = 0
 	}
-	c.readMutex.Unlock()
-	return err
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+}
+
+func (c *Conn) getReaderLocked() *iout.AdaptiveReader {
+	if c.reader == nil {
+		c.reader = iout.NewAdaptiveReader(c.Conn)
+	}
+	return c.reader
+}
+
+func (c *Conn) Close() error {
+	c.closeOnce.Do(func() {
+		// Mark closed and wake any blocked Read before recycling pooled read
+		// buffers under readMutex. If a Read still holds readMutex, its defer
+		// observes readClosed and cleans up safely under the lock.
+		c.readClosed.Store(true)
+		_ = c.Conn.SetReadDeadline(time.Now())
+		c.closeErr = c.Conn.Close()
+		if c.readMutex.TryLock() {
+			c.releaseReadStateLocked()
+			c.readMutex.Unlock()
+		}
+	})
+	return c.closeErr
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
@@ -173,38 +200,53 @@ func (c *Conn) sealFromPool(b []byte) (data []byte) {
 	return data
 }
 
-// writeStream splits b into chunks of payloadSize, reusing one pooled write
-// buffer across all chunks (and coalescing preWrite without bytes.Join).
+// writeStream splits b into chunks of payloadSize, coalescing multiple AEAD
+// chunks (plus optional preWrite) into a single pooled buffer up to 64 KiB so
+// bulk writes issue one underlying Write syscall per batch.
 func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
+	const maxCoalesceBufSize = 64 << 10
+
 	payloadSize, numChunks := c.chunks(len(b))
 	maxChunkOverhead := int(c.writeChunkSizeParser.SizeBytes()) + c.writeBodyCipher.Overhead() + int(c.writePaddingGenerator.MaxPaddingLen())
 	firstChunkLen := common.Min(payloadSize, len(b))
-	bufSize := common.Min(len(b), payloadSize) + maxChunkOverhead
-	if len(preWrite) > 0 {
-		if need := len(preWrite) + firstChunkLen + maxChunkOverhead; need > bufSize {
-			bufSize = need
-		}
+	minBufSize := len(preWrite) + firstChunkLen + maxChunkOverhead
+	totalMaxNeed := len(preWrite) + len(b) + numChunks*maxChunkOverhead
+	bufSize := totalMaxNeed
+	if bufSize > maxCoalesceBufSize {
+		bufSize = maxCoalesceBufSize
+	}
+	if bufSize < minBufSize {
+		bufSize = minBufSize
 	}
 	buf := pool.GetBuffer(bufSize)
 	defer pool.PutBuffer(buf)
 
-	var start = 0
-	if preWrite != nil {
-		start++
-		preLen := copy(buf, preWrite)
-		sealed := c.sealInto(buf[preLen:], b[:firstChunkLen])
-		if _, err = c.Conn.Write(buf[:preLen+len(sealed)]); err != nil {
-			return 0, err
-		}
-		n += firstChunkLen
+	off := 0
+	batchPlain := 0
+	if len(preWrite) > 0 {
+		off = copy(buf, preWrite)
 	}
-	for i := start; i < numChunks; i++ {
-		end := common.Min(n+payloadSize, len(b))
-		sealed := c.sealInto(buf, b[n:end])
-		if _, err = c.Conn.Write(sealed); err != nil {
+	written := 0
+	for written < len(b) {
+		chunkLen := common.Min(payloadSize, len(b)-written)
+		if off > 0 && off+chunkLen+maxChunkOverhead > len(buf) {
+			if _, err = iout.WriteFull(c.Conn, buf[:off]); err != nil {
+				return n, err
+			}
+			n += batchPlain
+			off = 0
+			batchPlain = 0
+		}
+		sealed := c.sealInto(buf[off:], b[written:written+chunkLen])
+		off += len(sealed)
+		written += chunkLen
+		batchPlain += chunkLen
+	}
+	if off > 0 {
+		if _, err = iout.WriteFull(c.Conn, buf[:off]); err != nil {
 			return n, err
 		}
-		n = end
+		n += batchPlain
 	}
 	return n, nil
 }
@@ -407,12 +449,26 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 
 func (c *Conn) read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.releaseReadStateLocked()
+		}
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			c.releaseReadStateLocked()
+			c.readMutex.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
 	c.initRead.Do(func() {
+		r := c.getReaderLocked()
 		if c.metadata.IsClient {
 			bufSize := pool.GetBuffer(18) // 2+16
 			defer pool.PutBuffer(bufSize)
-			if _, err = io.ReadFull(c.Conn, bufSize); err != nil {
+			if _, err = io.ReadFull(r, bufSize); err != nil {
 				err = fmt.Errorf("failed to read response header length: %w", err)
 				return
 			}
@@ -431,7 +487,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 			}
 			buf := pool.GetBuffer(int(headerSize) + 16)
 			defer pool.PutBuffer(buf)
-			if _, err = io.ReadFull(c.Conn, buf); err != nil {
+			if _, err = io.ReadFull(r, buf); err != nil {
 				err = fmt.Errorf("failed to read response header: %w", err)
 				return
 			}
@@ -472,7 +528,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 			// assume that EAuthID has been read
 			buf := pool.GetBuffer(26) // len(2) + tag(16) + connection_nonce(8)
 			defer pool.PutBuffer(buf)
-			if _, err = io.ReadFull(c.Conn, buf); err != nil {
+			if _, err = io.ReadFull(r, buf); err != nil {
 				err = fmt.Errorf("failed to read ALength and ConnectionNonce: %w", err)
 				return
 			}
@@ -490,7 +546,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 
 			instructionData := pool.GetBuffer(int(lenInstruction) + 16)
 			defer pool.PutBuffer(instructionData)
-			if _, err = io.ReadFull(c.Conn, instructionData); err != nil {
+			if _, err = io.ReadFull(r, instructionData); err != nil {
 				err = fmt.Errorf("failed to read instruction data: %w", err)
 				return
 			}
@@ -565,9 +621,10 @@ func (c *Conn) read(b []byte) (n int, err error) {
 	}
 	// Fast path: decrypt directly into caller's buffer b when it fits the full
 	// encrypted chunk + padding, eliminating pool round-trip and 16 KiB copy.
+	r := c.getReaderLocked()
 	if len(b) >= int(size) {
 		target := b[:int(size)]
-		if _, err = io.ReadFull(c.Conn, target); err != nil {
+		if _, err = io.ReadFull(r, target); err != nil {
 			return 0, err
 		}
 		out, err := c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), target[:int(size)-int(padding)], nil)
@@ -577,7 +634,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 		return len(out), nil
 	}
 	chunk := pool.GetBuffer(int(size))
-	if _, err = io.ReadFull(c.Conn, chunk); err != nil {
+	if _, err = io.ReadFull(r, chunk); err != nil {
 		pool.PutBuffer(chunk)
 		return 0, err
 	}
@@ -606,7 +663,7 @@ func (c *Conn) Metadata() Metadata {
 func (c *Conn) readSize() (size uint16, padding uint16, err error) {
 	// SizeBytes is always 2 (ShakeSizeParser/PlainChunkSizeParser): reuse the
 	// embedded struct field to avoid per-chunk heap escape via io.ReadFull.
-	if _, err := io.ReadFull(c.Conn, c.readSizeBuf[:]); err != nil {
+	if _, err := io.ReadFull(c.getReaderLocked(), c.readSizeBuf[:]); err != nil {
 		return 0, 0, err
 	}
 	padding = c.readPaddingGenerator.NextPaddingLen()
@@ -631,7 +688,7 @@ func (c *Conn) readChunkFromPool() (b []byte, err error) {
 		return nil, io.EOF
 	}
 	b = pool.GetBuffer(int(size))
-	if _, err = io.ReadFull(c.Conn, b); err != nil {
+	if _, err = io.ReadFull(c.getReaderLocked(), b); err != nil {
 		pool.PutBuffer(b)
 		return nil, err
 	}

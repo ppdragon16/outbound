@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/cipher"
 	"encoding/binary"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -234,4 +236,115 @@ func TestResolveDialTgtAddrPortConcurrentSafe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type countingBufferConn struct {
+	bufferConn
+	writes atomic.Int32
+}
+
+func (c *countingBufferConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Buffer.Write(p)
+}
+
+func TestWriteStreamCoalescesMultiChunkAndRoundTrips(t *testing.T) {
+	for _, masking := range []bool{false, true} {
+		name := "plain"
+		if masking {
+			name = "masked_padded"
+		}
+		t.Run(name, func(t *testing.T) {
+			key := bytes.Repeat([]byte{0x42}, 16)
+			iv := bytes.Repeat([]byte{0x24}, 16)
+
+			wire := &countingBufferConn{bufferConn: bufferConn{Buffer: bytes.NewBuffer(nil)}}
+			wConn := &Conn{
+				Conn: wire,
+				metadata: Metadata{
+					Metadata: protocol.Metadata{IsClient: true},
+					Network:  "tcp",
+				},
+			}
+			wConn.initWrite.Do(func() {})
+			var err error
+			if wConn.writeBodyCipher, err = NewAesGcm(key); err != nil {
+				t.Fatal(err)
+			}
+			if masking {
+				p := NewShakeSizeParser(iv)
+				wConn.writeChunkSizeParser = p
+				wConn.writePaddingGenerator = p
+			} else {
+				wConn.writeChunkSizeParser = PlainChunkSizeParser{}
+				wConn.writePaddingGenerator = PlainPaddingGenerator{}
+			}
+			wConn.writeNonceGenerator = GenerateChunkNonce(iv, uint32(wConn.writeBodyCipher.NonceSize()))
+
+			// 48 KiB splits into 3+ VMess AEAD chunks, all of which must coalesce
+			// into a single underlying Write syscall.
+			payload := make([]byte, 48<<10)
+			for i := range payload {
+				payload[i] = byte(i*31 + 7)
+			}
+			n, err := wConn.Write(payload)
+			if err != nil || n != len(payload) {
+				t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			if got := wire.writes.Load(); got != 1 {
+				t.Fatalf("underlying Write count = %d, want 1 (coalesced)", got)
+			}
+			// Also write a larger 100 KiB payload (>64 KiB cap) to exercise multi-batch flushing.
+			bigPayload := make([]byte, 100<<10)
+			for i := range bigPayload {
+				bigPayload[i] = byte(i*17 + 3)
+			}
+			if n, err := wConn.Write(bigPayload); err != nil || n != len(bigPayload) {
+				t.Fatalf("big Write = (%d, %v), want (%d, nil)", n, err, len(bigPayload))
+			}
+			// Send terminal zero-length chunk so reader sees EOF cleanly.
+			if _, err := wConn.Write(nil); err != nil {
+				t.Fatalf("terminal Write: %v", err)
+			}
+
+			rConn := &Conn{
+				Conn: &bufferConn{Buffer: bytes.NewBuffer(wire.Buffer.Bytes())},
+				metadata: Metadata{
+					Metadata: protocol.Metadata{IsClient: true},
+					Network:  "tcp",
+				},
+			}
+			rConn.initRead.Do(func() {})
+			if rConn.readBodyCipher, err = NewAesGcm(key); err != nil {
+				t.Fatal(err)
+			}
+			if masking {
+				p := NewShakeSizeParser(iv)
+				rConn.readChunkSizeParser = p
+				rConn.readPaddingGenerator = p
+			} else {
+				rConn.readChunkSizeParser = PlainChunkSizeParser{}
+				rConn.readPaddingGenerator = PlainPaddingGenerator{}
+			}
+			rConn.readNonceGenerator = GenerateChunkNonce(iv, uint32(rConn.readBodyCipher.NonceSize()))
+
+			want := append(append([]byte(nil), payload...), bigPayload...)
+			got, err := io.ReadAll(rConn)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("round-trip mismatch: got %d bytes, want %d bytes", len(got), len(want))
+			}
+			if err := rConn.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			rConn.readMutex.Lock()
+			leaked := rConn.reader != nil || rConn.leftToRead != nil
+			rConn.readMutex.Unlock()
+			if leaked {
+				t.Fatal("AdaptiveReader or leftToRead not released after Close")
+			}
+		})
+	}
 }

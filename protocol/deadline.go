@@ -12,10 +12,11 @@ import (
 
 // Deadline is an abstraction for handling timeouts.
 type Deadline struct {
-	mu     sync.Mutex // Guards timer and channel replacement
-	timer  *time.Timer
-	cancel atomic.Pointer[chan struct{}]
-	initCh chan struct{} // Immutable initial channel created by MakeDeadline
+	mu         sync.Mutex // Guards timer, timerArmed, and channel replacement
+	timer      *time.Timer
+	timerArmed bool // true iff timer is running and will close currentLocked()
+	cancel     atomic.Pointer[chan struct{}]
+	initCh     chan struct{} // Immutable initial channel created by MakeDeadline
 }
 
 func MakeDeadline() Deadline {
@@ -33,15 +34,19 @@ func (d *Deadline) Set(t time.Time) {
 	defer d.mu.Unlock()
 
 	cur := d.currentLocked()
-	if d.timer != nil && !d.timer.Stop() {
-		<-cur // Wait for the timer callback to finish and close cur
+	if d.timerArmed {
+		if !d.timer.Stop() {
+			<-cur // Wait for the timer callback to finish and close cur
+			d.timer = nil
+		}
+		d.timerArmed = false
 	}
-	d.timer = nil
 
 	// Time is zero, then there is no deadline.
 	closed := isClosedChan(cur)
 	if t.IsZero() {
 		if closed {
+			d.timer = nil
 			ch := make(chan struct{})
 			d.cancel.Store(&ch)
 		}
@@ -51,18 +56,25 @@ func (d *Deadline) Set(t time.Time) {
 	// Time in the future, setup a timer to cancel in the future.
 	if dur := time.Until(t); dur > 0 {
 		if closed {
+			d.timer = nil
 			ch := make(chan struct{})
 			d.cancel.Store(&ch)
 			cur = ch
 		}
-		target := cur
-		d.timer = time.AfterFunc(dur, func() {
-			close(target)
-		})
+		if d.timer != nil {
+			d.timer.Reset(dur)
+		} else {
+			target := cur
+			d.timer = time.AfterFunc(dur, func() {
+				close(target)
+			})
+		}
+		d.timerArmed = true
 		return
 	}
 
 	// Time in the past, so close immediately.
+	d.timer = nil
 	if !closed {
 		close(cur)
 	}

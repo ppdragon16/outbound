@@ -65,6 +65,7 @@ type TCPConn struct {
 	closeErr   error
 	readClosed atomic.Bool
 
+	reader         *iout.AdaptiveReader
 	bufReader      ReusableReader
 	lenReadBuf     [32]byte
 	chunkLengthBuf [2]byte
@@ -93,16 +94,24 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 	return tcpConn
 }
 
+func (c *TCPConn) releaseReadStateLocked() {
+	c.bufReader.reset()
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+}
+
 func (c *TCPConn) Close() error {
 	c.closeOnce.Do(func() {
 		// Mark closed and wake any blocked Read before attempting to recycle
-		// bufReader under readMutex. If a Read still holds readMutex, its defer
-		// observes readClosed and cleans up safely under the lock.
+		// bufReader/reader under readMutex. If a Read still holds readMutex, its
+		// defer observes readClosed and cleans up safely under the lock.
 		c.readClosed.Store(true)
 		_ = c.Conn.SetReadDeadline(time.Now())
 		c.closeErr = c.Conn.Close()
 		if c.readMutex.TryLock() {
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 			c.readMutex.Unlock()
 		}
 	})
@@ -122,12 +131,12 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
 	defer func() {
 		if c.readClosed.Load() {
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 		}
 		c.readMutex.Unlock()
 		if c.readClosed.Load() {
 			c.readMutex.Lock()
-			c.bufReader.reset()
+			c.releaseReadStateLocked()
 			c.readMutex.Unlock()
 		}
 	}()
@@ -139,6 +148,10 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		return n, nil
 	}
 
+	if c.reader == nil {
+		c.reader = iout.NewAdaptiveReader(c.Conn)
+	}
+
 	var payloadLength int
 
 	nonceRead := c.nonceRead[:]
@@ -146,7 +159,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		headerBuf := pool.GetBuffer(128) // Enough space for: Salt(32) + Header(11+32+16)
 		defer pool.PutBuffer(headerBuf)
 		salt := headerBuf[:c.cipherConf.SaltLen]
-		n, err = io.ReadFull(c.Conn, salt)
+		n, err = io.ReadFull(c.reader, salt)
 		if err != nil {
 			return 0, err
 		}
@@ -158,7 +171,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		// Fixed Header + Server Salt
 		hLen := 11 + c.cipherConf.SaltLen + c.cipherConf.TagLen
 		headerRaw := headerBuf[:hLen]
-		if _, err := io.ReadFull(c.Conn, headerRaw); err != nil {
+		if _, err := io.ReadFull(c.reader, headerRaw); err != nil {
 			return 0, err
 		}
 		header, err := c.cipherRead.Open(headerRaw[:0], nonceRead, headerRaw, nil)
@@ -208,7 +221,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		c.onceRead = true
 	} else {
 		lenBuf := c.lenReadBuf[:2+c.cipherConf.TagLen]
-		if _, err := io.ReadFull(c.Conn, lenBuf); err != nil {
+		if _, err := io.ReadFull(c.reader, lenBuf); err != nil {
 			return 0, err
 		}
 		payloadLenBuf, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf, nil)
@@ -227,7 +240,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		// Fast path
 		// Uses b for inplace decryption if it's bigger than Payload + Tag
 		target := b[:payloadLength+c.cipherConf.TagLen]
-		if _, err = io.ReadFull(c.Conn, target); err != nil {
+		if _, err = io.ReadFull(c.reader, target); err != nil {
 			return 0, err
 		}
 		if _, err = c.cipherRead.Open(b[:0], nonceRead, target, nil); err != nil {
@@ -239,7 +252,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 	// Slow path
 	payload := pool.GetBuffer(payloadLength + c.cipherConf.TagLen)
-	if _, err = io.ReadFull(c.Conn, payload); err != nil {
+	if _, err = io.ReadFull(c.reader, payload); err != nil {
 		pool.PutBuffer(payload)
 		return 0, err
 	}
