@@ -320,7 +320,8 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	// 1. 预计算总空间，一次性拿够
+	// 1. 预计算缓冲空间，上限 64 KiB 避免 64 KiB+ 写溢出到 72 KiB 或堆分配
+	const maxWriteBuf = 64 << 10
 	chunkOverhead := 2 + 2*c.cipherConf.TagLen
 	var totalNeed int
 	if firstWrite {
@@ -329,11 +330,17 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		numChunks := (len(b) + TCPChunkMaxLen - 1) / TCPChunkMaxLen
 		totalNeed = len(b) + numChunks*chunkOverhead
 	}
-	buf := pool.GetBuffer(totalNeed)
+	bufSize := totalNeed
+	if bufSize > maxWriteBuf {
+		bufSize = maxWriteBuf
+	}
+	buf := pool.GetBuffer(bufSize)
 	defer pool.PutBuffer(buf)
 
 	curr := 0
 	remainingB := b
+	written := 0
+	batchPlain := 0
 
 	nonceWrite := c.nonceWrite[:]
 	if !c.onceWrite {
@@ -378,6 +385,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 			return 0, err
 		}
 		remainingB = remainingB[consumed:]
+		batchPlain += consumed
 
 		// 1. Seal Fixed Header 到 buf
 		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, fHeader[:fLen], nil)
@@ -392,8 +400,21 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 
 	// --- D. Data Chunks ---
 	chunkLengthBuf := c.chunkLengthBuf[:]
+	maxChunk := common.Min(TCPChunkMaxLen, len(buf)-chunkOverhead)
 	for len(remainingB) > 0 {
-		chunkLen := common.Min(TCPChunkMaxLen, len(remainingB))
+		chunkLen := common.Min(maxChunk, len(remainingB))
+		if curr > 0 && curr+chunkLen+chunkOverhead > len(buf) {
+			if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+				c.writeBroken = true
+				return written, err
+			}
+			if firstWrite && !c.onceWrite {
+				c.onceWrite = true
+			}
+			written += batchPlain
+			batchPlain = 0
+			curr = 0
+		}
 
 		// 1. Seal Length (2 bytes)
 		binary.BigEndian.PutUint16(chunkLengthBuf, uint16(chunkLen))
@@ -407,16 +428,18 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		curr += chunkLen + c.cipherConf.TagLen
 		common.BytesIncLittleEndian(nonceWrite)
 
+		batchPlain += chunkLen
 		remainingB = remainingB[chunkLen:]
 	}
 
 	// --- E. 发送 ---
-	// The salt, identity and request headers ride in this frame, so the
-	// handshake stays uncommitted until every byte is out: a short write
-	// must not let the next Write skip them.
-	if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
-		c.writeBroken = true
-		return 0, err
+	// The salt, identity and request headers ride in the first flush, so the
+	// handshake stays uncommitted until that flush completes.
+	if curr > 0 {
+		if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+			c.writeBroken = true
+			return written, err
+		}
 	}
 	if firstWrite {
 		c.onceWrite = true

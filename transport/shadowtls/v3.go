@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 func generateSessionID(password string) TLSSessionIDGeneratorFunc {
@@ -139,6 +140,13 @@ func (c *verifiedConn) releaseReaderLocked() {
 		c.reader.Release()
 		c.reader = nil
 	}
+	if c.readBuffer != nil {
+		pool.PutBuffer(c.readBuffer)
+		c.readBuffer = nil
+		c.pending = nil
+		c.readOffset = 0
+		c.readTarget = 0
+	}
 }
 
 func (c *verifiedConn) Close() error {
@@ -207,14 +215,13 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 }
 
 func (c *verifiedConn) readRecord() ([]byte, error) {
-	// Reuse c.readBuffer across records so we don't allocate ~32 KiB per TLS
-	// record. Keep an incomplete record so a read deadline only interrupts the
-	// current Read.
+	// Borrow c.readBuffer from pool while receiving/draining a TLS record and
+	// release it once drained (or on Close) so idle connections don't pin 16 KiB.
 	if c.reader == nil {
 		c.reader = iout.NewAdaptiveReader(c.Conn)
 	}
-	if cap(c.readBuffer) < tlsHeaderSize {
-		c.readBuffer = make([]byte, tlsHeaderSize, 4096)
+	if c.readBuffer == nil {
+		c.readBuffer = pool.GetBuffer(tlsHeaderSize)
 	}
 	if c.readOffset < tlsHeaderSize {
 		c.readBuffer = c.readBuffer[:tlsHeaderSize]
@@ -226,8 +233,9 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		length := int(binary.BigEndian.Uint16(c.readBuffer[3:]))
 		c.readTarget = tlsHeaderSize + length
 		if cap(c.readBuffer) < c.readTarget {
-			next := make([]byte, c.readTarget)
+			next := pool.GetBuffer(c.readTarget)
 			copy(next, c.readBuffer[:tlsHeaderSize])
+			pool.PutBuffer(c.readBuffer)
 			c.readBuffer = next
 		} else {
 			c.readBuffer = c.readBuffer[:c.readTarget]
@@ -249,6 +257,11 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 func (c *verifiedConn) readPending(p []byte) int {
 	n := copy(p, c.pending)
 	c.pending = c.pending[n:]
+	if len(c.pending) == 0 && c.readBuffer != nil && c.readOffset == 0 {
+		pool.PutBuffer(c.readBuffer)
+		c.readBuffer = nil
+		c.pending = nil
+	}
 	return n
 }
 

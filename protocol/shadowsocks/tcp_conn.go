@@ -221,7 +221,9 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		addrMetadata = addrStack[:aLen]
 	}
 
-	// Pre-calculate total buffer size to perform a single syscall Write
+	// Pre-calculate buffer size, capped at 64 KiB so large writes stay inside
+	// the 64 KiB pool class instead of spilling to 72 KiB or unpooled heap.
+	const maxWriteBuf = 64 << 10
 	totalPlain := len(b) + len(addrMetadata)
 	numChunks := (totalPlain + TCPChunkMaxLen - 1) / TCPChunkMaxLen
 	if numChunks == 0 {
@@ -233,8 +235,12 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		totalNeed += c.cipherConf.SaltLen
 	}
 	totalNeed += totalPlain + (numChunks * overhead)
+	bufSize := totalNeed
+	if bufSize > maxWriteBuf {
+		bufSize = maxWriteBuf
+	}
 
-	buf := pool.GetBuffer(totalNeed)
+	buf := pool.GetBuffer(bufSize)
 	defer pool.PutBuffer(buf)
 
 	curr := 0
@@ -250,8 +256,11 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 
 	remainingB := b
 	isFirstChunk := true
+	written := 0
+	batchPlain := 0
 
-	// 2. Fragment data into AEAD chunks
+	// 2. Fragment data into AEAD chunks, flushing whenever the next chunk
+	// would exceed bufSize.
 	for isFirstChunk || len(remainingB) > 0 {
 		// Calculate current chunk payload composition
 		var pPrefix []byte
@@ -262,6 +271,19 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 
 		bLen := common.Min(len(remainingB), TCPChunkMaxLen-len(pPrefix))
 		plainLen := len(pPrefix) + bLen
+		chunkWireLen := plainLen + overhead
+		if curr > 0 && curr+chunkWireLen > len(buf) {
+			if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+				c.writeBroken = true
+				return written, err
+			}
+			if firstWrite && !c.onceWrite {
+				c.onceWrite = true
+			}
+			written += batchPlain
+			batchPlain = 0
+			curr = 0
+		}
 
 		// A. Seal Chunk Length (2 bytes)
 		binary.BigEndian.PutUint16(c.lenWriteBuf[:], uint16(plainLen))
@@ -287,15 +309,17 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 			c.cipherWrite.Seal(buf[payloadStart:payloadStart], nonceWrite, buf[payloadStart:curr], nil)
 			curr += c.cipherConf.TagLen
 		}
+		batchPlain += bLen
 		common.BytesIncLittleEndian(nonceWrite)
 	}
 
-	// 3. Flush everything in a single syscall. The salt and target address
-	// ride in this frame, so the handshake stays uncommitted until every
-	// byte is out: a short write must not let the next Write skip them.
-	if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
-		c.writeBroken = true
-		return 0, err
+	// 3. Flush remaining batch. The salt and target address ride in the first
+	// flush, so the handshake stays uncommitted until that flush completes.
+	if curr > 0 {
+		if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+			c.writeBroken = true
+			return written, err
+		}
 	}
 	if firstWrite {
 		c.onceWrite = true

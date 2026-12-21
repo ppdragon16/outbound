@@ -2,6 +2,7 @@ package trojanc
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -57,6 +58,11 @@ func NetworkToByte(network string) byte {
 	}
 }
 
+type trojanCloseWriteConn struct {
+	*Conn
+	netproxy.CloseWriter
+}
+
 // NewConn now accepts the pre-computed hexPass to save CPU cycles.
 func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []byte) net.Conn {
 	c := &Conn{
@@ -67,9 +73,15 @@ func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []
 	copy(c.pass[:], hexPass)
 
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
-		return &netproxy.CloseWriteConn{Conn: c, CloseWriter: cw}
+		return &trojanCloseWriteConn{Conn: c, CloseWriter: cw}
 	}
 	return c
+}
+
+// WriteTo forwards downstream io.WriterTo / splice(2) or pooled 32 KiB copying
+// without falling back to stdlib's unpooled 32 KiB io.Copy buffer.
+func (c *Conn) WriteTo(w io.Writer) (int64, error) {
+	return netproxy.CopyPooledOrSplice(w, c.Conn)
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
@@ -82,11 +94,9 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 	if !c.onceWrite {
 		// Calculate potential header size: Pass(56) + CRLF(2) + Cmd(1) + Addr(max 259) + CRLF(2)
-		// Total max header is around 320 bytes.
-		maxHeaderLen := 56 + 2 + 1 + 259 + 2
-		totalLen := maxHeaderLen + len(b)
-
-		buf := pool.GetBuffer(totalLen)
+		// Total max header is 320 bytes.
+		const maxHeaderLen = 56 + 2 + 1 + 259 + 2
+		buf := pool.GetBuffer(maxHeaderLen)
 		defer pool.PutBuffer(buf)
 
 		// 1. Write Password Hash and CRLF
@@ -106,16 +116,18 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		// 3. Write second CRLF
 		curr += copy(buf[curr:], CRLF)
 
-		// 4. Write Payload (zero-copy from 'b')
-		curr += copy(buf[curr:], b)
-
-		// Send everything in one single syscall. The password hash, command
-		// and address only precede the payload in this first frame, so the
-		// handshake stays uncommitted until every byte is out: a short write
-		// must not let the next Write resend them.
-		if _, err := iout.WriteFull(c.Conn, buf[:curr]); err != nil {
-			c.writeBroken = true
-			return 0, fmt.Errorf("failed to write handshake: %w", err)
+		// 4. Send header + payload without copying b into a large pooled buffer.
+		if len(b) == 0 {
+			if _, err := iout.WriteFull(c.Conn, buf[:curr]); err != nil {
+				c.writeBroken = true
+				return 0, fmt.Errorf("failed to write handshake: %w", err)
+			}
+		} else {
+			bufs := net.Buffers{buf[:curr], b}
+			if _, err := bufs.WriteTo(c.Conn); err != nil {
+				c.writeBroken = true
+				return 0, fmt.Errorf("failed to write handshake: %w", err)
+			}
 		}
 
 		c.onceWrite = true

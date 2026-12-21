@@ -168,7 +168,10 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 }
 
 func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
-	wireBuf := pool.GetBuffer(2048)
+	// Fit caller payload + separate header(16) + fixed body(19) + max padding(900)
+	// + max addr(259) + AEAD tag so large padded/jumbo UDP packets are not truncated.
+	wireSize := min(max(len(b)+16+19+900+259+c.cipherConf.TagLen, 2048), 65535)
+	wireBuf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(wireBuf)
 
 	n, err := c.Conn.Read(wireBuf)
