@@ -122,16 +122,22 @@ func (m *Metadata) PackTo(dst []byte) (n int) {
 	}
 }
 
+// maxMetadataLen covers the longest legal Metadata encoding: 1B type + 1B
+// domain length + 255B hostname + 2B port.
+const maxMetadataLen = 4 + 255
+
 func (m *Metadata) Unpack(r io.Reader) (n int, err error) {
-	// The domain branch reads up to 2+255 hostname bytes plus a 2-byte port
-	// (4+maxDomainLen in total); the buffer must cover the full range or a
-	// legal 253..255 byte hostname panics on the slice below.
-	const (
-		maxDomainLen   = 255
-		maxMetadataLen = 4 + maxDomainLen
-	)
 	buf := pool.GetBuffer(maxMetadataLen)
 	defer pool.PutBuffer(buf)
+	return m.UnpackBuf(r, buf)
+}
+
+// UnpackBuf decodes Metadata from r using caller-provided scratch space buf
+// (must have len >= maxMetadataLen) to avoid a per-packet pool round-trip.
+func (m *Metadata) UnpackBuf(r io.Reader, buf []byte) (n int, err error) {
+	if len(buf) < maxMetadataLen {
+		return 0, fmt.Errorf("juicity: metadata scratch too small: %d < %d", len(buf), maxMetadataLen)
+	}
 	if _, err = io.ReadFull(r, buf[:2]); err != nil {
 		return 0, err
 	}

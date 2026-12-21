@@ -173,6 +173,35 @@ type RealityUConn struct {
 	Verified   bool
 }
 
+// NetConn returns the raw underlying connection, unwrapping any internal
+// realityConnWrapper so XTLS Vision can still splice directly onto *net.TCPConn.
+func (c *RealityUConn) NetConn() net.Conn {
+	nc := c.UConn.NetConn()
+	if w, ok := nc.(*realityConnWrapper); ok {
+		return w.Conn
+	}
+	return nc
+}
+
+// realityConnWrapper lets BuildHandshakeState retries close a rejected uTLS
+// conn (releasing its pooled ClientHello buffer) without closing the freshly
+// dialed TCP underlay when detached is set.
+type realityConnWrapper struct {
+	net.Conn
+	detached atomic.Bool
+}
+
+func (w *realityConnWrapper) Close() error {
+	if w.detached.Load() {
+		return nil
+	}
+	return w.Conn.Close()
+}
+
+func (w *realityConnWrapper) CloseWrite() error {
+	return netproxy.ForwardCloseWrite(w.Conn)
+}
+
 // verifyConnection authenticates the REALITY server through the public uTLS
 // callback: the server's certificate public key must HMAC to the embedded
 // signature under the auth key. Port of the same-shape fix in the dae-next
@@ -327,6 +356,8 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
+	retryHello:
+		wrap := &realityConnWrapper{Conn: c}
 		uConn := &RealityUConn{}
 		utlsConfig := &utls.Config{
 			VerifyConnection:       uConn.verifyConnection,
@@ -341,7 +372,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		// this transport (a coalescer produced giant writes no browser emits,
 		// and production filters blackholed exactly those flows).
 		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-		uConn.UConn = utls.UClient(c, utlsConfig, *x.fingerprint)
+		uConn.UConn = utls.UClient(wrap, utlsConfig, *x.fingerprint)
 		{
 			err = uConn.BuildHandshakeState()
 			if err != nil {
@@ -367,9 +398,13 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 					_ = uConn.Close()
 					return nil, fmt.Errorf("REALITY: fingerprint %s %s does not provide a usable TLS 1.3 key share", x.fingerprint.Client, x.fingerprint.Version)
 				}
+				// Detach the TCP socket before closing uConn so uTLS recycles
+				// its pooled ClientHello buffer without tearing down the
+				// untouched TCP connection.
+				wrap.detached.Store(true)
 				_ = uConn.Close()
 				retry++
-				goto retryHandshake // rebuild the hello with a fresh key share
+				goto retryHello // rebuild the hello on the same TCP connection
 			}
 			uConn.AuthKey, _ = ecdheKey.ECDH(x.publicKey)
 			if uConn.AuthKey == nil {

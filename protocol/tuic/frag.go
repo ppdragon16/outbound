@@ -108,13 +108,9 @@ func writePacketBufInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint
 	return buf[:off]
 }
 
-// buildPacketBufAddrNone builds a tuic packet without address (ATYP_NONE).
-// Used for non-first fragments of a fragmented UDP packet.
-func buildPacketBufAddrNone(connId, pktId uint16, fragTotal, fragId uint8, data []byte) []byte {
-	// header: 2 + 2+2+1+1+2 = 10, plus AtypNone: 1
-	headerSize := 10 + 1
-	totalSize := headerSize + len(data)
-	buf := pool.GetBuffer(totalSize)
+// writePacketBufAddrNoneInto writes a tuic packet without address (ATYP_NONE)
+// into dst (must have len >= 11 + len(data)) and returns the populated subslice.
+func writePacketBufAddrNoneInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, data []byte) []byte {
 	off := 0
 	buf[off] = Ver5
 	off++
@@ -132,13 +128,27 @@ func buildPacketBufAddrNone(connId, pktId uint16, fragTotal, fragId uint8, data 
 	off += 2
 	buf[off] = AtypNone
 	off++
-	copy(buf[off:], data)
-	return buf
+	off += copy(buf[off:], data)
+	return buf[:off]
+}
+
+// buildPacketBufAddrNone builds a tuic packet without address (ATYP_NONE).
+// Used for non-first fragments of a fragmented UDP packet.
+func buildPacketBufAddrNone(connId, pktId uint16, fragTotal, fragId uint8, data []byte) []byte {
+	// header: 2 + 2+2+1+1+2 = 10, plus AtypNone: 1
+	buf := pool.GetBuffer(11 + len(data))
+	return writePacketBufAddrNoneInto(buf, connId, pktId, fragTotal, fragId, data)
 }
 
 // fragWriteNative sends a large UDP packet via multiple QUIC datagrams.
-// Each fragment is built directly into a pool buffer — no *Packet allocations.
 func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.AddrPort, fullPayload []byte, fragSize int) error {
+	return fragWriteNativeInto(quicConn, nil, connId, pktId, addr, fullPayload, fragSize)
+}
+
+// fragWriteNativeInto sends a large UDP packet via multiple QUIC datagrams,
+// reusing caller-owned scratch when len(scratch) >= PacketOverHead + fragSize
+// to avoid per-fragment global pool round-trips.
+func fragWriteNativeInto(quicConn quic.Connection, scratch []byte, connId, pktId uint16, addr netip.AddrPort, fullPayload []byte, fragSize int) error {
 	if fragSize <= 0 {
 		return &quic.DatagramTooLargeError{MaxDataLen: 0}
 	}
@@ -146,6 +156,7 @@ func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.
 	if numFrags > 255 {
 		return &quic.DatagramTooLargeError{MaxDataLen: int64(fragSize)}
 	}
+	useScratch := len(scratch) >= PacketOverHead+fragSize
 	off := 0
 	fragID := uint8(0)
 	fragCount := uint8(numFrags)
@@ -155,7 +166,13 @@ func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.
 		off += payloadSize
 
 		var buf []byte
-		if fragID == 0 {
+		if useScratch {
+			if fragID == 0 {
+				buf = writePacketBufInto(scratch, connId, pktId, fragCount, fragID, chunk, addr)
+			} else {
+				buf = writePacketBufAddrNoneInto(scratch, connId, pktId, fragCount, fragID, chunk)
+			}
+		} else if fragID == 0 {
 			// First fragment: includes full address.
 			buf = buildPacketBuf(connId, pktId, fragCount, fragID, chunk, addr)
 		} else {
@@ -163,7 +180,9 @@ func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.
 			buf = buildPacketBufAddrNone(connId, pktId, fragCount, fragID, chunk)
 		}
 		err := quicConn.SendDatagram(buf)
-		pool.PutBuffer(buf)
+		if !useScratch {
+			pool.PutBuffer(buf)
+		}
 		if err != nil {
 			return err
 		}

@@ -434,7 +434,10 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 		}
 	default: // native
 		if len(p) > q.maxUdpRelayPacketSize {
-			err = fragWriteNative(q.quicConn, q.connId, pktId, ap, p, q.maxUdpRelayPacketSize)
+			if q.maxUdpRelayPacketSize > 0 {
+				q.growScratch(PacketOverHead + q.maxUdpRelayPacketSize)
+			}
+			err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, q.maxUdpRelayPacketSize)
 			if err != nil {
 				return 0, err
 			}
@@ -446,7 +449,11 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 			// use a type assertion instead of errors.As to avoid the per-send
 			// interface-boxing allocation that errors.As(err, &target) incurs.
 			if tooLarge, ok := err.(*quic.DatagramTooLargeError); ok {
-				err = fragWriteNative(q.quicConn, q.connId, pktId, ap, p, int(tooLarge.MaxDataLen)-PacketOverHead)
+				fragSize := int(tooLarge.MaxDataLen) - PacketOverHead
+				if fragSize > 0 {
+					q.growScratch(PacketOverHead + fragSize)
+				}
+				err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, fragSize)
 			}
 			if err != nil {
 				return 0, err

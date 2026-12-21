@@ -29,8 +29,9 @@ type PacketConn struct {
 	writeScratch []byte
 	closed       bool
 	writeMu      sync.Mutex
-	// lenBuf avoids a per-datagram 2-byte pool round-trip in ReadFromAddrPort.
-	lenBuf [2]byte
+	// lenBuf and metaBuf avoid per-datagram pool round-trips in ReadFromAddrPort.
+	lenBuf  [2]byte
+	metaBuf [maxMetadataLen]byte
 }
 
 func (c *PacketConn) Write(b []byte) (int, error) {
@@ -84,7 +85,7 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 // ReadFromAddrPort reads a packet and returns the source address as netip.AddrPort.
 func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
 	m := Metadata{}
-	if _, err = m.Unpack(c.Conn); err != nil {
+	if _, err = m.UnpackBuf(c.Conn, c.metaBuf[:]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 	if m.CachedAddr.IsValid() {

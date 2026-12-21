@@ -105,10 +105,11 @@ var _ netproxy.CloseWriter = (*tcpConn)(nil)
 // copying the payload out); payload is the tunneled UDP payload view (context
 // id stripped); addr is the flow's target, allocated once per flow.
 type datagramMsg struct {
-	data    []byte
-	payload []byte
-	addr    *net.UDPAddr
-	release func([]byte)
+	data     []byte
+	payload  []byte
+	addr     *net.UDPAddr
+	addrPort netip.AddrPort
+	release  func([]byte)
 }
 
 // udpFlow is one CONNECT-UDP stream bound to a fixed UDP target.
@@ -205,7 +206,7 @@ type packetConn struct {
 var _ net.PacketConn = (*packetConn)(nil)
 
 func (pc *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := pc.read(p)
+	n, addr, _, err := pc.read(p)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -214,52 +215,55 @@ func (pc *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 // ReadFromAddrPort is the allocation-free form of ReadFrom.
 func (pc *packetConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
-	n, addr, err := pc.read(p)
+	n, addr, ap, err := pc.read(p)
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	return n, addr.AddrPort(), nil
+	if !ap.IsValid() && addr != nil {
+		ap = addr.AddrPort()
+	}
+	return n, ap, nil
 }
 
-func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, error) {
+func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, netip.AddrPort, error) {
 	if pc.ctx.Err() != nil {
-		return 0, nil, errMasqueClosed
+		return 0, nil, netip.AddrPort{}, errMasqueClosed
 	}
 	dlCh := pc.readDeadline.Wait()
 	select {
 	case <-dlCh:
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	default:
 	}
 	// Fast path: deliver an already-queued datagram without entering the multi-case select.
 	select {
 	case pkt, ok := <-pc.readCh:
 		if !ok {
-			return 0, nil, errMasqueClosed
+			return 0, nil, netip.AddrPort{}, errMasqueClosed
 		}
 		n := copy(p, pkt.payload)
 		if pkt.release != nil {
 			pkt.release(pkt.data)
 		}
-		return n, pkt.addr, nil
+		return n, pkt.addr, pkt.addrPort, nil
 	default:
 	}
 	select {
 	case d, ok := <-pc.readCh:
 		if !ok {
-			return 0, nil, errMasqueClosed
+			return 0, nil, netip.AddrPort{}, errMasqueClosed
 		}
 		n := copy(p, d.payload)
 		if d.release != nil {
 			d.release(d.data)
 		}
-		return n, d.addr, nil
+		return n, d.addr, d.addrPort, nil
 	case <-dlCh:
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	case <-pc.ctx.Done():
 		// Close cancels ctx rather than closing readCh (concurrent flowReadLoop
 		// senders would panic on a closed channel), so wake the reader here.
-		return 0, nil, errMasqueClosed
+		return 0, nil, netip.AddrPort{}, errMasqueClosed
 	}
 }
 
@@ -457,7 +461,7 @@ func (pc *packetConn) flowReadLoop(flow *udpFlow) {
 		}
 		// Hand the pooled buffer to the reader, who releases it after copying
 		// the payload out; nothing on this path allocates.
-		msg := datagramMsg{data: buf, payload: buf[consumed:], addr: flow.udpAddr, release: flow.release}
+		msg := datagramMsg{data: buf, payload: buf[consumed:], addr: flow.udpAddr, addrPort: flow.target, release: flow.release}
 		select {
 		case pc.readCh <- msg:
 		case <-pc.ctx.Done():
