@@ -276,6 +276,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		// before dialing a fresh one. Keeping it would fail every subsequent dial.
 		c.releaseConnLocked()
 	}
+	zeroRTT := c.zeroRTT
 	c.mu.Unlock()
 
 	var qconn quic.Connection
@@ -293,7 +294,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		}
 		quicConf = c.dialQuicConfig(udpAddr)
 		qt := &quic.Transport{Conn: pconn}
-		if c.zeroRTT {
+		if zeroRTT {
 			qconn, err = qt.DialEarly(ctx, udpAddr, c.tlsConf, quicConf)
 		} else {
 			qconn, err = qt.Dial(ctx, udpAddr, c.tlsConf, quicConf)
@@ -318,7 +319,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		}
 		quicConf = c.dialQuicConfig(udpAddr)
 		var qerr error
-		if c.zeroRTT {
+		if zeroRTT {
 			qconn, qerr = quic.DialAddrEarly(ctx, udpAddr.String(), c.tlsConf, quicConf)
 		} else {
 			qconn, qerr = quic.DialAddr(ctx, udpAddr.String(), c.tlsConf, quicConf)

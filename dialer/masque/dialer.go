@@ -29,9 +29,10 @@ type Dialer struct {
 	strict            bool
 	bandwidth         uint64
 
-	mu     sync.Mutex
-	ins    *masque.Client
-	closed bool
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	ins         *masque.Client
+	closed      bool
 }
 
 // NewDialer returns a MASQUE dialer. sni is the TLS SNI (empty = proxy
@@ -126,9 +127,26 @@ func (d *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketCo
 	return client.ListenPacket(ctx)
 }
 
+// Connect connects the parent dialer (if any) and re-opens this dialer after Disconnect.
+func (d *Dialer) Connect() error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if d.ParentDialer != nil {
+		if err := d.ParentDialer.Connect(); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	d.closed = false
+	d.mu.Unlock()
+	return nil
+}
+
 // Disconnect closes the shared MASQUE client (QUIC/H3 connection and underlay
 // UDP socket) and forwards Disconnect to the parent dialer if present.
 func (d *Dialer) Disconnect() error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	d.mu.Lock()
 	d.closed = true
 	ins := d.ins

@@ -28,12 +28,29 @@ type Mux struct {
 	// closes. 0 means sessions live forever.
 	IdleTimeout time.Duration
 
-	mu       sync.Mutex
-	closed   bool
-	sessions []*session
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	closed      bool
+	sessions    []*session
+}
+
+func (s *Mux) Connect() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.ParentDialer != nil {
+		if err := s.ParentDialer.Connect(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.closed = false
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Mux) Disconnect() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
 	sessions := s.sessions

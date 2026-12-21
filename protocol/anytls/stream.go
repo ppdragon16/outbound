@@ -387,18 +387,35 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	c.readDeadline = t
-	if t.IsZero() {
+	if t.IsZero() || c.closed.Load() || c.readEOF || c.readErr != nil {
 		c.stopReadDeadlineTimer()
 		return nil
 	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		c.stopReadDeadlineTimer()
+		c.readCond.Broadcast()
+		return nil
+	}
 	if c.readDeadlineTimer == nil {
-		c.readDeadlineTimer = time.AfterFunc(time.Until(t), func() {
+		c.readDeadlineTimer = time.AfterFunc(dur, func() {
 			c.readMu.Lock()
+			if c.closed.Load() || c.readEOF || c.readErr != nil || c.readDeadline.IsZero() {
+				c.readMu.Unlock()
+				return
+			}
+			if rem := time.Until(c.readDeadline); rem > 0 {
+				if c.readDeadlineTimer != nil {
+					c.readDeadlineTimer.Reset(rem)
+				}
+				c.readMu.Unlock()
+				return
+			}
 			c.readCond.Broadcast()
 			c.readMu.Unlock()
 		})
 	} else {
-		c.readDeadlineTimer.Reset(time.Until(t))
+		c.readDeadlineTimer.Reset(dur)
 	}
 	return nil
 }

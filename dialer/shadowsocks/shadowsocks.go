@@ -78,7 +78,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 	case "v2ray-plugin":
 		// https://github.com/teddysun/v2ray-plugin
 		switch s.Plugin.Opts.Obfs {
-		case "":
+		case "", "websocket":
 			if s.Plugin.Opts.Tls == "tls" {
 				tlsConfig := tls.TLSConfig{
 					Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),

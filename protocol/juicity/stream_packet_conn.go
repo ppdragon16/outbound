@@ -2,6 +2,7 @@ package juicity
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -36,15 +37,25 @@ func (c *PacketConn) Write(b []byte) (int, error) {
 	if c.Conn.Metadata.CachedAddr.IsValid() {
 		return c.WriteToAddrPort(b, netip.AddrPortFrom(c.Conn.Metadata.CachedAddr, c.Conn.Metadata.Port))
 	}
-	ip, err := netip.ParseAddr(c.Conn.Metadata.Hostname)
-	if err != nil {
-		// Fallback for domain names: use WriteTo with string addr
-		return c.WriteTo(b, &net.UDPAddr{
-			IP:   net.ParseIP(c.Conn.Metadata.Hostname),
-			Port: int(c.Conn.Metadata.Port),
-		})
+	if ip, err := netip.ParseAddr(c.Conn.Metadata.Hostname); err == nil {
+		return c.WriteToAddrPort(b, netip.AddrPortFrom(ip, c.Conn.Metadata.Port))
 	}
-	return c.WriteToAddrPort(b, netip.AddrPortFrom(ip, c.Conn.Metadata.Port))
+	if c.Conn.Metadata.Hostname == "" {
+		return 0, errors.New("juicity: invalid destination address")
+	}
+	if len(b) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	metadata := Metadata{
+		Metadata: protocol.Metadata{
+			Type:     protocol.MetadataTypeDomain,
+			Hostname: c.Conn.Metadata.Hostname,
+			Port:     c.Conn.Metadata.Port,
+			IsClient: true,
+		},
+		Network: "udp",
+	}
+	return c.writeMetadata(metadata, b)
 }
 
 func (c *PacketConn) Read(b []byte) (n int, err error) {
@@ -114,6 +125,9 @@ func (c *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err er
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, errors.New("juicity: invalid destination address")
+	}
 	metadata := Metadata{
 		Metadata: protocol.Metadata{
 			Type:       protocol.MetadataTypeIPv4,
@@ -126,6 +140,10 @@ func (c *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err er
 	if addr.Is6() {
 		metadata.Type = protocol.MetadataTypeIPv6
 	}
+	return c.writeMetadata(metadata, p)
+}
+
+func (c *PacketConn) writeMetadata(metadata Metadata, p []byte) (int, error) {
 	need := metadata.Len() + 2 + len(p)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -139,13 +157,16 @@ func (c *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err er
 		c.writeScratch = pool.GetBuffer(need)
 	}
 	buf := SealUDP(metadata, c.writeScratch, p)
-	if _, err = c.Conn.Write(buf); err != nil {
+	if _, err := c.Conn.Write(buf); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
 func (c *PacketConn) Close() error {
+	// Close the underlying QUIC stream first so any WriteToAddrPort parked
+	// inside c.Conn.Write while holding c.writeMu unblocks immediately.
+	err := c.Conn.Close()
 	c.writeMu.Lock()
 	c.closed = true
 	if c.writeScratch != nil {
@@ -153,7 +174,7 @@ func (c *PacketConn) Close() error {
 		c.writeScratch = nil
 	}
 	c.writeMu.Unlock()
-	return c.Conn.Close()
+	return err
 }
 
 // LocalAddr implements net.PacketConn.

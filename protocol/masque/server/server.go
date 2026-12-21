@@ -344,6 +344,10 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 			now = time.Now()
 			lastActive.Store(now.UnixNano())
 			if err := str.SendDatagram(buf[:1+n]); err != nil {
+				var tooLarge *quic.DatagramTooLargeError
+				if errors.As(err, &tooLarge) {
+					continue
+				}
 				return
 			}
 			// Refresh the read deadline at most once per udpPollInterval/2
@@ -413,7 +417,10 @@ func parseTarget(network, addr string, allow func(string, netip.AddrPort) error)
 // /well-known/masque/udp/{percent-escaped host}/{port}/. The host keeps its
 // colons escaped as %3A by the client, so it is unescaped here.
 func parseUDPPath(path string) (string, error) {
-	rest := strings.TrimPrefix(path, udpPathPrefix)
+	rest, ok := strings.CutPrefix(path, udpPathPrefix)
+	if !ok {
+		return "", errors.New("malformed CONNECT-UDP path")
+	}
 	rest = strings.TrimSuffix(rest, "/")
 	sep := strings.LastIndex(rest, "/")
 	if sep <= 0 || sep == len(rest)-1 {

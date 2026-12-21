@@ -409,17 +409,18 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				return nil, 0, err
 			}
 
+			if resp.StatusCode != http.StatusOK {
+				_ = pw.Close()
+				_ = resp.Body.Close()
+				<-done
+				return nil, 0, fmt.Errorf("proxy responded with non 200 code: %v", resp.Status)
+			}
+
 			<-done
 			if pErr != nil {
 				_ = pw.CloseWithError(pErr)
 				_ = resp.Body.Close()
 				return nil, 0, pErr
-			}
-
-			if resp.StatusCode != http.StatusOK {
-				_ = pw.Close()
-				_ = resp.Body.Close()
-				return nil, 0, fmt.Errorf("proxy responded with non 200 code: %v", resp.Status)
 			}
 			return newHTTP2Conn(rawConn, pw, resp.Body), len(payload), nil
 		}

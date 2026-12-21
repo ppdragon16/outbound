@@ -157,6 +157,9 @@ func (pc *PktConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 
 func (pc *PktConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, errors.New("socks5: invalid destination address")
+	}
 	isIPv6 := addr.Is6()
 
 	// SOCKS5 UDP Header Length

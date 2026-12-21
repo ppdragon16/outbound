@@ -105,8 +105,9 @@ type sessionConn struct {
 	// CloseWrite deadline updates so none of them can touch c.conn after the
 	// session is returned to the idle pool.
 	ctrlMu sync.Mutex
-	// finMu serializes sendFin() between CloseWrite and Close so an in-flight
-	// CloseWrite finishes before Close returns the session to the idle pool.
+	// finMu serializes Write, CloseWrite, and Close's writeHadError/sendFin/
+	// removeStream phase so no in-flight Write or CloseWrite can emit frames
+	// after Close sends cmdFIN and returns the session to the idle pool.
 	finMu  sync.Mutex
 	closed bool
 
@@ -348,11 +349,16 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *sessionConn) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		if c.dead.Load() {
+			return 0, net.ErrClosed
+		}
+		return 0, nil
+	}
+	c.finMu.Lock()
+	defer c.finMu.Unlock()
 	if c.dead.Load() {
 		return 0, net.ErrClosed
-	}
-	if len(b) == 0 {
-		return 0, nil
 	}
 	n, err := writeDataFrames(c.session, c.id, b, time.Time{})
 	if err != nil {
@@ -364,15 +370,15 @@ func (c *sessionConn) Write(b []byte) (int, error) {
 func (c *sessionConn) Close() error {
 	var firstErr error
 	c.closeOnce.Do(func() {
-		// Mark dead and evict any parked Read under ctrlMu BEFORE taking
-		// readMu: Read holds readMu across its blocking conn reads, so
-		// locking readMu first would stall Close until the read's idle
-		// timeout expires. Holding ctrlMu across dead=true + SetReadDeadline
+		// Mark dead and evict any parked Read or blocked Write under ctrlMu
+		// BEFORE taking readMu/finMu: Read holds readMu and Write holds finMu
+		// across blocking I/O, so locking first would stall Close until their
+		// deadlines expire. Holding ctrlMu across dead=true + SetDeadline
 		// guarantees no concurrent Set*Deadline or CloseWrite can race after
 		// eviction or mutate c.conn once the session returns to the pool.
 		c.ctrlMu.Lock()
 		c.dead.Store(true)
-		_ = c.conn.SetReadDeadline(time.Now())
+		_ = c.conn.SetDeadline(time.Now())
 		c.ctrlMu.Unlock()
 
 		c.readMu.Lock()
@@ -382,7 +388,7 @@ func (c *sessionConn) Close() error {
 		// closed flag; dead is kept in lockstep for paths that check it.
 		c.closed = true
 
-		// Wait for any in-flight CloseWrite sendFin() to finish before
+		// Wait for any in-flight Write or CloseWrite sendFin() to finish before
 		// deciding whether the session is clean enough to return to the pool.
 		c.finMu.Lock()
 		defer c.finMu.Unlock()

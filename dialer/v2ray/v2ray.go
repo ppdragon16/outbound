@@ -151,6 +151,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			Host:          net.JoinHostPort(s.Add, string(s.Port)),
 			Path:          s.Path,
 			Hostname:      s.Host,
+			Alpn:          s.Alpn,
 			Sni:           sni,
 			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 		}
@@ -181,6 +182,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 				tlsConfig := &tls.TLSConfig{
 					Host:          net.JoinHostPort(s.Add, string(s.Port)),
 					Sni:           sni,
+					Alpn:          s.Alpn,
 					AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 				}
 				d, err = tlsConfig.Dialer(option, d)
@@ -525,7 +527,7 @@ func (s *V2Ray) ExportToURL() string {
 		case "grpc":
 			common.SetValue(&query, "serviceName", s.Path)
 		case "meek":
-			common.SetValue(&query, "url", s.Host)
+			common.SetValue(&query, "url", s.Path)
 		}
 
 		//TODO: QUIC
@@ -550,14 +552,14 @@ func (s *V2Ray) ExportToURL() string {
 			if s.AllowInsecure {
 				common.SetValue(&query, "allowInsecure", "1")
 			}
-			if s.Mux && !s.Smux {
-				common.SetValue(&query, "mux", "1")
-				if s.MuxConcurrency > 0 {
-					common.SetValue(&query, "mux_concurrency", strconv.Itoa(int(s.MuxConcurrency)))
-					if s.MuxIdleTimeout > 0 {
-						common.SetValue(&query, "mux_idle_timeout", strconv.Itoa(int(s.MuxIdleTimeout)))
-					}
-				}
+		}
+		if s.Mux && !s.Smux {
+			common.SetValue(&query, "mux", "1")
+			if s.MuxConcurrency > 0 {
+				common.SetValue(&query, "mux_concurrency", strconv.Itoa(int(s.MuxConcurrency)))
+			}
+			if s.MuxIdleTimeout > 0 {
+				common.SetValue(&query, "mux_idle_timeout", strconv.Itoa(int(s.MuxIdleTimeout)))
 			}
 		}
 

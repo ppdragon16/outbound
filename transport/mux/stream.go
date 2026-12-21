@@ -43,11 +43,11 @@ type stream struct {
 	closed  atomic.Bool
 	finSent atomic.Bool
 
-	// Per-stream deadlines. readDeadline and writeDeadline use atomic
-	// to avoid mutex contention on the hot Read/Write paths.
-	// readTimerMu protects readTimer (the AfterFunc that broadcasts
-	// readCond when the read deadline expires).
-	readDeadline  atomic.Int64 // unix nano, 0 = none
+	// Per-stream deadlines. readDeadline is a time.Time (preserving monotonic
+	// clock) guarded by readMu; readTimerMu protects readTimer (lock order:
+	// readTimerMu -> readMu). writeDeadline uses atomic unix nano on the
+	// hot Write path.
+	readDeadline  time.Time
 	readTimer     *time.Timer
 	readTimerMu   sync.Mutex
 	writeDeadline atomic.Int64 // unix nano, 0 = none
@@ -200,7 +200,7 @@ func (st *stream) Read(b []byte) (n int, err error) {
 
 	st.readMu.Lock()
 	for st.ringCount == 0 && !st.readEOF && st.readErr == nil {
-		if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() >= dl {
+		if !st.readDeadline.IsZero() && !time.Now().Before(st.readDeadline) {
 			st.readMu.Unlock()
 			return 0, &errTimeout{}
 		}
@@ -256,7 +256,7 @@ func (st *stream) WriteTo(w io.Writer) (written int64, err error) {
 		}
 		st.readMu.Lock()
 		for st.ringCount == 0 && !st.readEOF && st.readErr == nil {
-			if dl := st.readDeadline.Load(); dl != 0 && time.Now().UnixNano() >= dl {
+			if !st.readDeadline.IsZero() && !time.Now().Before(st.readDeadline) {
 				st.readMu.Unlock()
 				return written, &errTimeout{}
 			}
@@ -360,9 +360,8 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 		st.readTimer.Stop()
 	}
 
-	dl := deadlineNano(t)
 	st.readMu.Lock()
-	st.readDeadline.Store(dl)
+	st.readDeadline = t
 
 	if t.IsZero() {
 		st.readTimer = nil
@@ -377,7 +376,7 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 		st.readMu.Unlock()
 		return nil
 	}
-	if st.closed.Load() {
+	if st.closed.Load() || st.readEOF || st.readErr != nil {
 		st.readTimer = nil
 		st.readMu.Unlock()
 		return nil
@@ -394,11 +393,21 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 }
 
 func (st *stream) readTimerCallback() {
+	st.readTimerMu.Lock()
+	defer st.readTimerMu.Unlock()
 	st.readMu.Lock()
-	dl := st.readDeadline.Load()
-	if dl != 0 && time.Now().UnixNano() >= dl {
-		st.readCond.Broadcast()
+	if st.closed.Load() || st.readEOF || st.readErr != nil || st.readDeadline.IsZero() {
+		st.readMu.Unlock()
+		return
 	}
+	if rem := time.Until(st.readDeadline); rem > 0 {
+		st.readMu.Unlock()
+		if st.readTimer != nil {
+			st.readTimer.Reset(rem)
+		}
+		return
+	}
+	st.readCond.Broadcast()
 	st.readMu.Unlock()
 }
 

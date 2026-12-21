@@ -54,9 +54,14 @@ func NewTrojan(link string) (dialer.Dialer, *dialer.Property, error) {
 func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
 	var err error
 	if s.Type != "grpc" { // grpc contains tls
+		var alpn string
+		if s.Type == "ws" || s.Type == "httpupgrade" {
+			alpn = "http/1.1"
+		}
 		tlsConfig := tls.TLSConfig{
 			Host:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 			Sni:           s.Sni,
+			Alpn:          alpn,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 		}
 		if parentDialer, err = tlsConfig.Dialer(option, parentDialer); err != nil {
