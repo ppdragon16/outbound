@@ -505,7 +505,11 @@ func GetBuffer(size int) []byte {
 			markCreditsDirty()
 			return unsafe.Slice(ptr, class)[:size]
 		}
+		hasCredit := sh.credit > 0
 		sh.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 
 		stat := &p.shards[idx]
 		var stash [maxMagCap]*byte
@@ -523,7 +527,11 @@ func GetBuffer(size int) []byte {
 						sh.n += push
 						sh.lastSec = coarseSec.Load()
 					}
+					hasCredit := sh.credit > 0
 					sh.mu.Unlock()
+					if hasCredit {
+						markCreditsDirty()
+					}
 					if push < nStash {
 						p.putBatchPaid(i, stash[push:nStash])
 					}
@@ -547,7 +555,11 @@ func GetBuffer(size int) []byte {
 					sh.n += push
 					sh.lastSec = coarseSec.Load()
 				}
+				hasCredit := sh.credit > 0
 				sh.mu.Unlock()
+				if hasCredit {
+					markCreditsDirty()
+				}
 				if push < nStash {
 					p.putBatchPaid(i, stash[push:nStash])
 				}
@@ -591,10 +603,15 @@ func PutBuffer(buf []byte) {
 	creditDirty := false
 	if sh.credit >= need {
 		sh.credit -= need
+		creditDirty = sh.credit > 0
 	} else if ok, surplus := acquireCreditNoReclaim(&sh.credit, need, p.shQ); ok {
 		creditDirty = surplus
 	} else {
+		hasCredit := sh.credit > 0
 		sh.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 		// Budget appears tight: reclaim idle credits WITHOUT holding sh.mu
 		// so concurrent Ps are not stalled during the scan.
 		if reclaimIdleCredits() > 0 {
@@ -603,43 +620,18 @@ func PutBuffer(buf []byte) {
 				p.pushL1Locked(i, sh, ptr, surplus)
 				return
 			}
+			hasCredit = sh.credit > 0
 			sh.mu.Unlock()
+			if hasCredit {
+				markCreditsDirty()
+			}
 		}
 		if !p.tryReplaceExpiredHead(i, ptr) {
 			pools[i].Put(ptr)
 		}
 		return
 	}
-	nowSec := coarseSec.Load()
-	if sh.n < p.magCap {
-		sh.ptrs[sh.n] = ptr
-		sh.n++
-		sh.lastSec = nowSec
-		sh.mu.Unlock()
-		if creditDirty {
-			markCreditsDirty()
-		}
-		return
-	}
-	// Shard full: detach oldest half into a stack batch, shift newest half + ptr
-	// down, unlock sh.mu BEFORE touching p.mu, then push the already-paid batch
-	// into the L2 ring.
-	half := max(p.magCap/2, 1)
-	var batch [maxMagCap]*byte
-	copy(batch[:half], sh.ptrs[:half])
-	rem := sh.n - half
-	copy(sh.ptrs[:rem], sh.ptrs[half:sh.n])
-	sh.ptrs[rem] = ptr
-	for j := rem + 1; j < sh.n; j++ {
-		sh.ptrs[j] = nil
-	}
-	sh.n = rem + 1
-	sh.lastSec = nowSec
-	sh.mu.Unlock()
-	if creditDirty {
-		markCreditsDirty()
-	}
-	p.putBatchPaid(i, batch[:half])
+	p.pushL1Locked(i, sh, ptr, creditDirty)
 }
 
 // pushL1Locked inserts an already-paid ptr into sh (with sh.mu held), unlocking
@@ -859,13 +851,21 @@ func (p *classPool) tryReplaceExpiredHead(i int, ptr *byte) bool {
 		p.putSecs[p.head] = nowSec
 		p.head = (p.head + 1) & p.mask
 		p.syncHeadPutSec()
+		hasCredit := p.credit > 0
 		p.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 		p.shards[0].demoted.Add(1)
 		pools[i].Put(evicted)
 		return true
 	}
 	p.syncHeadPutSec()
+	hasCredit := p.credit > 0
 	p.mu.Unlock()
+	if hasCredit {
+		markCreditsDirty()
+	}
 	return false
 }
 
@@ -876,7 +876,11 @@ func (p *classPool) tryReplaceExpiredHead(i int, ptr *byte) bool {
 func (p *classPool) getBatch(stash *[maxMagCap]*byte) (*byte, int) {
 	p.mu.Lock()
 	if p.n == 0 {
+		hasCredit := p.credit > 0
 		p.mu.Unlock()
+		if hasCredit {
+			markCreditsDirty()
+		}
 		return nil, 0
 	}
 	want := max(p.magCap/2, 1)
@@ -956,8 +960,9 @@ func (p *classPool) putBatchPaid(i int, batch []*byte) {
 	}
 	p.l2n.Store(int32(p.n))
 	p.syncHeadPutSec()
+	dirty := released > 0 || p.credit > 0
 	p.mu.Unlock()
-	if released > 0 {
+	if dirty {
 		markCreditsDirty()
 	}
 
@@ -1068,13 +1073,18 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	}
 	p.l2n.Store(int32(p.n))
 	p.syncHeadPutSec()
+	pHasCredit := p.credit > 0
 	p.mu.Unlock()
+	if pHasCredit {
+		markCreditsDirty()
+	}
 	if sweepLockHold != nil {
 		sweepLockHold(time.Since(holdStart))
 	}
 
-	for _, ptr := range scratch {
+	for j, ptr := range scratch {
 		pools[i].Put(ptr)
+		scratch[j] = nil
 	}
 
 	// Sweep idle L1 shards independently (never nested with p.mu): demote
@@ -1110,7 +1120,11 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 				retainedBytes.Add(-flush)
 				continue
 			}
+			shHasCredit := sh.credit > 0
 			sh.mu.Unlock()
+			if shHasCredit {
+				markCreditsDirty()
+			}
 		}
 	}
 }
@@ -1365,6 +1379,9 @@ func (p *classPool) classStats() ClassStats {
 	c := p.cap
 	credits := p.credit
 	p.mu.Unlock()
+	if credits > 0 {
+		markCreditsDirty()
+	}
 
 	var l1n int
 	var l1Cap int
@@ -1375,11 +1392,15 @@ func (p *classPool) classStats() ClassStats {
 			sh := &p.l1[s]
 			sh.mu.Lock()
 			l1n += sh.n
-			credits += sh.credit
+			shCredit := sh.credit
+			credits += shCredit
 			gets += sh.gets
 			puts += sh.puts
 			l1Hit += sh.l1Hit
 			sh.mu.Unlock()
+			if shCredit > 0 {
+				markCreditsDirty()
+			}
 		}
 	}
 
