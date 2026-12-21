@@ -78,7 +78,9 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	if t.quicConn != nil {
 		select {
 		case <-t.quicConn.Context().Done():
+			deadConn := t.quicConn
 			t.quicConn = nil
+			t.forceCloseLocked(deadConn, common.ErrClientClosed)
 			return nil, common.ErrClientClosed
 		default:
 		}
@@ -404,8 +406,14 @@ func (t *clientImpl) deferQuicConn(quicConn quic.Connection, err error) {
 
 func (t *clientImpl) forceClose(quicConn quic.Connection, err error) {
 	t.connMutex.Lock()
+	t.forceCloseLocked(quicConn, err)
+	t.connMutex.Unlock()
+}
+
+// forceCloseLocked marks the client closed, triggers onClose, and schedules
+// delayed resource teardown. Caller must hold t.connMutex.
+func (t *clientImpl) forceCloseLocked(quicConn quic.Connection, err error) {
 	if t.closed.Load() {
-		t.connMutex.Unlock()
 		return
 	}
 	t.closed.Store(true)
@@ -413,7 +421,6 @@ func (t *clientImpl) forceClose(quicConn quic.Connection, err error) {
 		go t.onClose()
 		t.onClose = nil
 	}
-	t.connMutex.Unlock()
 	// Give 10s for closing.
 	time.AfterFunc(10*time.Second, func() {
 		t.connMutex.Lock()

@@ -83,7 +83,11 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, fmt.Errorf("dial to %v error: %w", d.addr, err)
 		}
-		return NewUdpConn(c.(PacketConn), ciph, target, d.addr), nil
+		pc, ok := c.(PacketConn)
+		if !ok {
+			pc = &connPacketAdapter{Conn: c}
+		}
+		return NewUdpConn(pc, ciph, target, d.addr), nil
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
@@ -112,11 +116,21 @@ func (d *Dialer) DialUdpTransport(ctx context.Context, magicNetwork string) (Pac
 	}
 	udpConn, ok := conn.(*UdpConn)
 	if !ok {
+		_ = conn.Close()
 		return nil, fmt.Errorf("dialed conn is not *UdpConn")
 	}
 	return &UdpTransportConn{UdpConn: udpConn}, nil
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	return d.ParentDialer.ListenPacket(ctx, addr)
+	conn, err := d.DialContext(ctx, "udp", TransportMagicAddr)
+	if err != nil {
+		return nil, err
+	}
+	udpConn, ok := conn.(*UdpConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, fmt.Errorf("dialed conn is not *UdpConn")
+	}
+	return &netPacketConn{UdpConn: udpConn}, nil
 }

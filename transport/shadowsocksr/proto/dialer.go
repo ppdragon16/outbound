@@ -33,7 +33,31 @@ func (d *Dialer) Disconnect() error {
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
-	return d.NextDialer.ListenPacket(ctx, address)
+	var addr socks.Addr
+	if address != "" {
+		if parsed, err := socks.ParseAddr(address); err == nil {
+			addr = parsed
+		}
+	}
+	nextDialer, ok := d.NextDialer.(*shadowsocks_stream.Dialer)
+	if !ok {
+		return nil, fmt.Errorf("unsupported inner dialer: %T", d.NextDialer)
+	}
+	c, err := nextDialer.DialUdpTransport(ctx, "udp")
+	if err != nil {
+		return nil, err
+	}
+	proto, err := d.protocolFromInnerConn(c, addr)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	pc, err := NewPacketConn(c, proto, address)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return &netPacketConn{PacketConn: pc}, nil
 }
 
 func (d *Dialer) protocolFromInnerConn(conn interface{}, addr socks.Addr) (proto IProtocol, err error) {

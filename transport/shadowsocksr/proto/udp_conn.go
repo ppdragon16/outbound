@@ -99,3 +99,36 @@ func (c *PacketConn) WriteTo(b []byte, to string) (n int, err error) {
 
 	return len(b), err
 }
+
+// netPacketConn adapts *PacketConn to net.PacketConn and
+// netproxy.AddrPortPacketConn so SSR ListenPacket tunnels UDP through the
+// ShadowsocksR protocol layer rather than leaking plaintext directly.
+type netPacketConn struct {
+	*PacketConn
+}
+
+func (c *netPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, ap, err := c.PacketConn.ReadFrom(p)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (c *netPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, fmt.Errorf("shadowsocksr: nil destination address")
+	}
+	return c.PacketConn.WriteTo(p, addr.String())
+}
+
+func (c *netPacketConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	return c.PacketConn.ReadFrom(p)
+}
+
+func (c *netPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (int, error) {
+	if !ap.IsValid() {
+		return 0, fmt.Errorf("shadowsocksr: invalid destination address")
+	}
+	return c.PacketConn.WriteTo(p, ap.String())
+}

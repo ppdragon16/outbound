@@ -197,6 +197,10 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	st := newStream(s, id)
 
 	s.streamsMu.Lock()
+	if s.closed.Load() {
+		s.streamsMu.Unlock()
+		return nil, io.ErrClosedPipe
+	}
 	s.streams[id] = st
 	s.streamsMu.Unlock()
 

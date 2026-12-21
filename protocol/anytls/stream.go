@@ -344,7 +344,9 @@ func (c *stream) remoteClose() {
 
 func (c *stream) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
-		c.session.removeStream(c.id)
+		// Unblock session.run() before writing FIN so a full readRing cannot
+		// stall the session read loop while FIN blocks up to frameWriteTimeout.
+		c.closeRead()
 		if c.finSent.CompareAndSwap(false, true) {
 			frame := newFrame(cmdFIN, c.id)
 			// Carry its own deadline: a naked write inherits the conn's
@@ -353,7 +355,9 @@ func (c *stream) Close() error {
 			// stream (its relay parked on a never-closing upstream).
 			_, _ = writeFrameWithDeadline(c.session, frame, time.Now().Add(frameWriteTimeout))
 		}
-		c.closeRead()
+		// Remove the stream only after FIN has been sent so the session is not
+		// recycled or closed as idle before the peer receives cmdFIN.
+		c.session.removeStream(c.id)
 	}
 	return nil
 }

@@ -132,7 +132,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 		}
 
 		if d.flow == XRV {
-			if d.xudp {
+			if network == "udp" && d.xudp {
 				pc, err := vision.NewPacketConn(vConn, d.key, network, addr)
 				if err != nil {
 					vConn.Close()

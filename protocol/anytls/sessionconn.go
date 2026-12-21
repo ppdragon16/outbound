@@ -262,7 +262,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 			}
 		case cmdHeartRequest:
 			frame := newFrame(cmdHeartResponse, sid)
-			if _, err := writeFrame(c.session, frame); err != nil {
+			if _, err := writeFrameWithDeadline(c.session, frame, time.Now().Add(frameWriteTimeout)); err != nil {
 				return c.fatal(fmt.Errorf("anytls: reply heartbeat: %w", err))
 			}
 		case cmdHeartResponse:

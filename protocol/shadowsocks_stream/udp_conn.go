@@ -97,6 +97,9 @@ func (c *UdpConn) WriteTo(p []byte, to string) (n int, err error) {
 }
 
 func (c *UdpConn) Write(b []byte) (n int, err error) {
+	if len(c.defaultAddr) == 0 {
+		return 0, fmt.Errorf("shadowsocks_stream: default target address is empty")
+	}
 	return c.writeTo(b, c.defaultAddr)
 }
 
@@ -162,4 +165,52 @@ func (c *UdpTransportConn) Read(b []byte) (n int, err error) {
 func (c *UdpTransportConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
 	n, err = c.UdpConn.ReadTransport(b)
 	return n, netip.AddrPort{}, err
+}
+
+// connPacketAdapter adapts a connected UDP net.Conn (bound to the proxy server)
+// to the package-local PacketConn interface without triggering EISCONN on WriteTo.
+type connPacketAdapter struct {
+	net.Conn
+}
+
+func (a *connPacketAdapter) ReadFrom(p []byte) (int, netip.AddrPort, error) {
+	n, err := a.Conn.Read(p)
+	return n, netip.AddrPort{}, err
+}
+
+func (a *connPacketAdapter) WriteTo(p []byte, _ string) (int, error) {
+	return a.Conn.Write(p)
+}
+
+// netPacketConn adapts *UdpConn to standard net.PacketConn and
+// netproxy.AddrPortPacketConn so ListenPacket tunnels encrypted UDP through
+// the Shadowsocks stream proxy instead of bypassing it directly.
+type netPacketConn struct {
+	*UdpConn
+}
+
+func (c *netPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, ap, err := c.UdpConn.ReadFrom(p)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (c *netPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, fmt.Errorf("shadowsocks_stream: nil destination address")
+	}
+	return c.UdpConn.WriteTo(p, addr.String())
+}
+
+func (c *netPacketConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	return c.UdpConn.ReadFrom(p)
+}
+
+func (c *netPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (int, error) {
+	if !ap.IsValid() {
+		return 0, fmt.Errorf("shadowsocks_stream: invalid destination address")
+	}
+	return c.UdpConn.WriteTo(p, ap.String())
 }
