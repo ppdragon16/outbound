@@ -72,6 +72,9 @@ type clientImpl struct {
 func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, dialFn common.DialFunc) (quic.Connection, error) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
+	if t.closed.Load() {
+		return nil, common.ErrClientClosed
+	}
 	if t.quicConn != nil {
 		select {
 		case <-t.quicConn.Context().Done():

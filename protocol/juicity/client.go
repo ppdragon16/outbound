@@ -103,6 +103,9 @@ type clientImpl struct {
 func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, dialFn common.DialFunc) (quic.Connection, error) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
+	if t.Ctx.Err() != nil {
+		return nil, common.ErrClientClosed
+	}
 	if t.quicConn != nil {
 		// Detect stale cached connections: if the QUIC connection's context
 		// is already done (server-side close, network loss, etc.), clean up

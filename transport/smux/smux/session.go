@@ -92,9 +92,10 @@ var (
 
 // writeRequest represents a request to write a frame
 type writeRequest struct {
-	class  CLASSID
-	frame  Frame
-	result chan writeResult
+	class    CLASSID
+	frame    Frame
+	result   chan writeResult
+	ownedBuf []byte // non-nil when writeFrameInternal copied caller data into a pooled buffer
 }
 
 // writeResult represents the result of a write request
@@ -692,6 +693,20 @@ func (s *Session) sendLoop() {
 	batch := make([]writeRequest, 0, maxWriteBatchFrames)
 	var carry writeRequest
 	var hasCarry bool
+	defer func() {
+		if hasCarry && carry.ownedBuf != nil {
+			pool.PutBuffer(carry.ownedBuf)
+		}
+		for {
+			req, ok := s.sq.Pop()
+			if !ok {
+				return
+			}
+			if req.ownedBuf != nil {
+				pool.PutBuffer(req.ownedBuf)
+			}
+		}
+	}()
 
 EVENT_LOOP:
 	for {
@@ -749,6 +764,9 @@ EVENT_LOOP:
 					batch[0] = writeRequest{}
 					buf := getBufferWithRequestHeader(len(request.frame.data), request)
 					copy(buf[headerSize:], request.frame.data)
+					if request.ownedBuf != nil {
+						pool.PutBuffer(request.ownedBuf)
+					}
 					n, err = s.conn.Write(buf)
 					pool.PutBuffer(buf)
 					n -= headerSize
@@ -780,6 +798,9 @@ EVENT_LOOP:
 					binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
 					binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
 					copy(frame[headerSize:], request.frame.data)
+					if request.ownedBuf != nil {
+						pool.PutBuffer(request.ownedBuf)
+					}
 					off += len(frame)
 				}
 				n, err = s.conn.Write(buf[:total])
@@ -826,20 +847,39 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	// get result channel from pool
 	resultCh := resultChanPool.Get().(chan writeResult)
 
+	// When a write deadline is active, writeFrameInternal may return ErrTimeout
+	// while sendLoop still holds req; copy payload into a pooled buffer owned by
+	// sendLoop so caller buffer reuse never races with sendLoop.
+	var ownedBuf []byte
+	if deadline != nil && len(f.data) > 0 {
+		ownedBuf = pool.GetBuffer(len(f.data))
+		copy(ownedBuf, f.data)
+		f.data = ownedBuf
+	}
 	req := writeRequest{
-		class:  class,
-		frame:  f,
-		result: resultCh,
+		class:    class,
+		frame:    f,
+		result:   resultCh,
+		ownedBuf: ownedBuf,
 	}
 	select {
 	case s.shaper <- req:
 	case <-s.die:
+		if ownedBuf != nil {
+			pool.PutBuffer(ownedBuf)
+		}
 		resultChanPool.Put(resultCh)
 		return 0, io.ErrClosedPipe
 	case <-s.chSocketWriteError:
+		if ownedBuf != nil {
+			pool.PutBuffer(ownedBuf)
+		}
 		resultChanPool.Put(resultCh)
 		return 0, s.socketWriteError.Load().(error)
 	case <-deadline:
+		if ownedBuf != nil {
+			pool.PutBuffer(ownedBuf)
+		}
 		resultChanPool.Put(resultCh)
 		return 0, ErrTimeout
 	}

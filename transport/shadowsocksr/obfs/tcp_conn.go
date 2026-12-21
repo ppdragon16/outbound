@@ -82,16 +82,23 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	}
 readAgain:
 	n, err = c.Conn.Read(b)
-	if err != nil {
-		return n, err
+	if n == 0 && err != nil {
+		return 0, err
 	}
+	readErr := err
 	decodedData, needSendBack, err := c.Obfs.Decode(b[:n])
 	if err != nil {
 		return 0, err
 	}
 	if needSendBack {
 		c.Write(nil)
+		if readErr != nil {
+			return 0, readErr
+		}
 		goto readAgain
+	}
+	if len(decodedData) == 0 && readErr != nil {
+		return 0, readErr
 	}
 	if len(decodedData) == 0 {
 		goto readAgain

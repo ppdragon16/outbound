@@ -382,6 +382,11 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 		st.readMu.Unlock()
 		return nil
 	}
+	if st.closed.Load() {
+		st.readTimer = nil
+		st.readMu.Unlock()
+		return nil
+	}
 	st.readMu.Unlock()
 
 	if st.readTimer == nil {

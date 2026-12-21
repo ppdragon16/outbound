@@ -29,7 +29,23 @@ type Mux struct {
 	IdleTimeout time.Duration
 
 	mu       sync.Mutex
+	closed   bool
 	sessions []*session
+}
+
+func (s *Mux) Disconnect() error {
+	s.mu.Lock()
+	s.closed = true
+	sessions := s.sessions
+	s.sessions = nil
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		_ = sess.Close()
+	}
+	if s.ParentDialer != nil {
+		return s.ParentDialer.Disconnect()
+	}
+	return nil
 }
 
 func (s *Mux) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
@@ -75,22 +91,45 @@ func (s *Mux) ListenPacket(ctx context.Context, addr string) (net.PacketConn, er
 
 func (s *Mux) getSession(ctx context.Context) (*session, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Find an alive session that isn't full.
-	for _, sess := range s.sessions {
-		if !sess.IsClosed() && !sess.IsWriteFailed() && (s.Concurrency <= 0 || sess.ActiveStreams() < s.Concurrency) {
-			return sess, nil
-		}
+	if s.closed {
+		s.mu.Unlock()
+		return nil, net.ErrClosed
 	}
 
-	// No available session — create a new one.
+	// Prune closed/failed sessions while searching for a usable one.
+	alive := s.sessions[:0]
+	var candidate *session
+	for _, sess := range s.sessions {
+		if sess.IsClosed() {
+			continue
+		}
+		alive = append(alive, sess)
+		if candidate == nil && !sess.IsWriteFailed() && (s.Concurrency <= 0 || sess.ActiveStreams() < s.Concurrency) {
+			candidate = sess
+		}
+	}
+	clear(s.sessions[len(alive):])
+	s.sessions = alive
+	if candidate != nil {
+		s.mu.Unlock()
+		return candidate, nil
+	}
+	s.mu.Unlock()
+
+	// No available session — dial outside s.mu so other callers are not blocked.
 	conn, err := s.ParentDialer.DialContext(ctx, "tcp", s.Addr)
 	if err != nil {
 		return nil, err
 	}
 
 	sess := newSession(conn, s.IdleTimeout)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = sess.Close()
+		return nil, net.ErrClosed
+	}
 	s.sessions = append(s.sessions, sess)
+	s.mu.Unlock()
 	return sess, nil
 }

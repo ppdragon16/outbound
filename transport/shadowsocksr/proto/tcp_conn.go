@@ -55,12 +55,13 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	defer pool.PutBuffer(buf)
 readAgain:
 	n, err = c.Conn.Read(buf)
-	if err != nil {
+	if n == 0 && err != nil {
 		return 0, err
 	}
 	if n == 0 && err == nil {
 		goto readAgain
 	}
+	readErr := err
 
 	// append buf to c.underPostdecryptBuf
 	c.underPostdecryptBuf.Write(buf[:n])
@@ -70,6 +71,9 @@ readAgain:
 		return 0, err
 	}
 	if length == 0 {
+		if readErr != nil {
+			return 0, readErr
+		}
 		// Not enough to postDecrypt yet. Keep reading so callers never see
 		// (0, nil), which many treat as EOF; the next iteration appends
 		// fresh wire bytes to the accumulator before re-decoding.

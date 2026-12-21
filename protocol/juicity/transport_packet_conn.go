@@ -46,6 +46,8 @@ type TransportPacketConn struct {
 	// deadline is carried by a context instead.
 	readDeadlineMu sync.Mutex
 	readDeadline   time.Time
+	readEpoch      uint64
+	readCancel     context.CancelFunc
 	writeDeadline  time.Time
 	closed         bool
 	closeCtx       context.Context
@@ -63,6 +65,11 @@ func (c *TransportPacketConn) LocalAddr() net.Addr {
 func (c *TransportPacketConn) SetDeadline(t time.Time) error {
 	c.readDeadlineMu.Lock()
 	c.readDeadline = t
+	c.readEpoch++
+	if c.readCancel != nil {
+		c.readCancel()
+		c.readCancel = nil
+	}
 	c.writeDeadline = t
 	c.readDeadlineMu.Unlock()
 	if c.sharedTransport {
@@ -75,30 +82,39 @@ func (c *TransportPacketConn) SetDeadline(t time.Time) error {
 func (c *TransportPacketConn) SetReadDeadline(t time.Time) error {
 	c.readDeadlineMu.Lock()
 	c.readDeadline = t
+	c.readEpoch++
+	if c.readCancel != nil {
+		c.readCancel()
+		c.readCancel = nil
+	}
 	c.readDeadlineMu.Unlock()
 	return nil
 }
 
 // readContext returns a context that expires with the stored read deadline or
-// when Close is called, so ReadNonQUICPacket can be released cleanly even when
-// sharing a transport. Zero deadline means cancel-on-close only.
-func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc, error) {
+// when Close/SetReadDeadline is called, so ReadNonQUICPacket wakes promptly.
+func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc, uint64, error) {
 	c.readDeadlineMu.Lock()
+	defer c.readDeadlineMu.Unlock()
 	if c.closed {
-		c.readDeadlineMu.Unlock()
-		return nil, nil, net.ErrClosed
+		return nil, nil, 0, net.ErrClosed
+	}
+	if !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now()) {
+		return nil, nil, 0, os.ErrDeadlineExceeded
 	}
 	if c.closeCtx == nil {
 		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
 	}
-	baseCtx := c.closeCtx
-	deadline := c.readDeadline
-	c.readDeadlineMu.Unlock()
-	if deadline.IsZero() {
-		return baseCtx, func() {}, nil
+	epoch := c.readEpoch
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if c.readDeadline.IsZero() {
+		ctx, cancel = context.WithCancel(c.closeCtx)
+	} else {
+		ctx, cancel = context.WithDeadline(c.closeCtx, c.readDeadline)
 	}
-	ctx, cancel := context.WithDeadline(baseCtx, deadline)
-	return ctx, cancel, nil
+	c.readCancel = cancel
+	return ctx, cancel, epoch, nil
 }
 
 // SetWriteDeadline implements net.PacketConn.
@@ -141,22 +157,39 @@ func (c *TransportPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 
 // ReadFromAddrPort reads a packet and returns the source address as netip.AddrPort.
 func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
-	ctx, cancel, err := c.readContext()
-	if err != nil {
-		return 0, netip.AddrPort{}, err
-	}
-	defer cancel()
 	buf := pool.GetBuffer(len(p) + CipherConf.SaltLen + CipherConf.TagLen)
 	defer pool.PutBuffer(buf)
-	n, _, err = c.Transport.ReadNonQUICPacket(ctx, buf)
-	if err != nil {
-		c.readDeadlineMu.Lock()
-		closed := c.closed
-		c.readDeadlineMu.Unlock()
-		if closed && errors.Is(err, context.Canceled) {
-			return 0, netip.AddrPort{}, net.ErrClosed
+	for {
+		ctx, cancel, epoch, rerr := c.readContext()
+		if rerr != nil {
+			return 0, netip.AddrPort{}, rerr
 		}
-		return 0, netip.AddrPort{}, err
+		n, _, err = c.Transport.ReadNonQUICPacket(ctx, buf)
+		c.readDeadlineMu.Lock()
+		if c.readEpoch == epoch {
+			c.readCancel = nil
+		}
+		closed := c.closed
+		epochChanged := c.readEpoch != epoch
+		expired := !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now())
+		c.readDeadlineMu.Unlock()
+		cancel()
+		if err != nil {
+			if closed {
+				return 0, netip.AddrPort{}, net.ErrClosed
+			}
+			if epochChanged {
+				if expired {
+					return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+				}
+				continue
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+			}
+			return 0, netip.AddrPort{}, err
+		}
+		break
 	}
 	plain, err := decryptJuicityUDP(c.masterKey, buf[:n], CipherConf)
 	if err != nil {

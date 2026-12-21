@@ -72,10 +72,12 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 		c.cipher.Decrypt(b[:n], b[:n])
 	} else {
 		n, err = c.Conn.Read(b)
+		if n > 0 {
+			c.cipher.Decrypt(b[:n], b[:n])
+		}
 		if err != nil {
 			return n, err
 		}
-		c.cipher.Decrypt(b[:n], b[:n])
 	}
 	return n, nil
 }

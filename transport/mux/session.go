@@ -2,6 +2,7 @@ package mux
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -100,7 +101,7 @@ func (s *session) run() {
 			return
 		}
 		mLen := binary.BigEndian.Uint16(hdr[0:2])
-		if mLen > 512 {
+		if mLen < 4 || mLen > 512 {
 			return
 		}
 		sid := binary.BigEndian.Uint16(hdr[2:4])
@@ -189,6 +190,13 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 			b = append(b, ip.To16()...)
 		}
 	} else {
+		if len(host) > 255 {
+			pool.PutBuffer(b)
+			s.streamsMu.Lock()
+			delete(s.streams, id)
+			s.streamsMu.Unlock()
+			return nil, fmt.Errorf("mux: domain name too long: %d", len(host))
+		}
 		b = append(b, 0x02) // domain
 		b = append(b, byte(len(host)))
 		b = append(b, []byte(host)...)
@@ -197,14 +205,15 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 
 	s.writeMu.Lock()
 	s.refreshWriteDeadlineLocked()
-	_, err := s.conn.Write(b)
+	_, err := iout.WriteFull(s.conn, b)
 	s.writeMu.Unlock()
 	pool.PutBuffer(b)
 	if err != nil {
 		s.streamsMu.Lock()
 		delete(s.streams, id)
 		s.streamsMu.Unlock()
-		s.writeFailed.Store(true) // prevent reuse, but don't kill active streams
+		s.writeFailed.Store(true)
+		_ = s.Close()
 		return nil, err
 	}
 
@@ -225,7 +234,10 @@ func (s *session) removeStream(id uint16) {
 
 // onStreamsEmpty starts the idle timer if configured.
 func (s *session) onStreamsEmpty() {
-	s.writeFailed.Store(false) // all streams finished normally, session is healthy
+	if s.writeFailed.Load() {
+		_ = s.Close()
+		return
+	}
 	if s.idleTimeout > 0 {
 		s.startIdleTimer()
 	}
@@ -234,6 +246,9 @@ func (s *session) onStreamsEmpty() {
 func (s *session) startIdleTimer() {
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
+	if s.closed.Load() {
+		return
+	}
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 	}
@@ -299,9 +314,10 @@ func (s *session) writeData(id uint16, data []byte) (int, error) {
 		s.writeMu.Unlock()
 		pool.PutBuffer(frame)
 		if err != nil {
+			s.writeFailed.Store(true)
+			_ = s.Close()
 			return written, err
 		}
-		s.writeFailed.Store(false)
 		written += chunkLen
 		data = data[chunkLen:]
 	}
@@ -317,10 +333,11 @@ func (s *session) writeEnd(id uint16) error {
 
 	s.writeMu.Lock()
 	s.refreshWriteDeadlineLocked()
-	_, err := s.conn.Write(frame[:])
+	_, err := iout.WriteFull(s.conn, frame[:])
 	s.writeMu.Unlock()
-	if err == nil {
-		s.writeFailed.Store(false)
+	if err != nil {
+		s.writeFailed.Store(true)
+		_ = s.Close()
 	}
 	return err
 }

@@ -86,7 +86,25 @@ type Smux struct {
 	closed       atomic.Bool
 	replenishing atomic.Bool
 
-	idleTimers sync.Map // *pooledSession → *time.Timer
+	// ctx/cancel bound background replenish dials to the dialer's lifetime;
+	// guarded by s.mu.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// idleTimers maps idle pooledSessions to their reclamation timer.
+	// Guarded by its own leaf mutex idleTimerMu (never acquires s.mu or
+	// session.streamLock while held) because onIdle calls cancelIdleTimer
+	// while holding session.streamLock.
+	idleTimerMu sync.Mutex
+	idleTimers  map[*pooledSession]*time.Timer
+}
+
+// dialerContextLocked returns a context canceled by Disconnect. Caller holds s.mu.
+func (s *Smux) dialerContextLocked() context.Context {
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	return s.ctx
 }
 
 type SmuxConfig struct {
@@ -101,7 +119,13 @@ func (s *SmuxConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dial
 }
 
 func (s *Smux) Connect() (err error) {
+	s.mu.Lock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.closed.Store(false)
+	s.mu.Unlock()
 	// Pre-warm spare sessions in the background.
 	s.maybeReplenish()
 	return nil
@@ -110,6 +134,17 @@ func (s *Smux) Connect() (err error) {
 func (s *Smux) Disconnect() error {
 	s.closed.Store(true)
 	s.mu.Lock()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+		s.ctx = nil
+	}
+	s.idleTimerMu.Lock()
+	for ps, timer := range s.idleTimers {
+		timer.Stop()
+		delete(s.idleTimers, ps)
+	}
+	s.idleTimerMu.Unlock()
 	for _, ps := range s.sessions {
 		ps.Close()
 	}
@@ -318,24 +353,41 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 		s.mu.Unlock()
 		return
 	}
-	s.mu.Unlock()
 
 	// Spare pool full or pre-warming disabled: let IdleTimeout reclaim it.
-	if s.IdleTimeout > 0 {
-		timer := time.AfterFunc(s.IdleTimeout, func() {
-			s.idleTimers.Delete(ps)
-			s.mu.Lock()
-			if ps.IsClosed() || ps.NumStreams() > 0 || ps.reserved > 0 {
-				// Still in use, or reserved for a stream about to open.
-				s.mu.Unlock()
-				return
+	// Arm and store the timer under idleTimerMu (leaf lock) so it cannot race
+	// with cancelIdleTimer or Disconnect and never inverts streamLock <-> s.mu.
+	if s.IdleTimeout > 0 && !s.closed.Load() {
+		s.idleTimerMu.Lock()
+		if !s.closed.Load() {
+			if prev, ok := s.idleTimers[ps]; ok {
+				prev.Stop()
 			}
-			s.removeSessionLocked(ps)
-			s.mu.Unlock()
-			ps.Close()
-		})
-		s.idleTimers.Store(ps, timer)
+			if s.idleTimers == nil {
+				s.idleTimers = make(map[*pooledSession]*time.Timer)
+			}
+			var timer *time.Timer
+			timer = time.AfterFunc(s.IdleTimeout, func() {
+				s.idleTimerMu.Lock()
+				if cur, ok := s.idleTimers[ps]; ok && cur == timer {
+					delete(s.idleTimers, ps)
+				}
+				s.idleTimerMu.Unlock()
+				s.mu.Lock()
+				if ps.IsClosed() || ps.NumStreams() > 0 || ps.reserved > 0 {
+					// Still in use, or reserved for a stream about to open.
+					s.mu.Unlock()
+					return
+				}
+				s.removeSessionLocked(ps)
+				s.mu.Unlock()
+				ps.Close()
+			})
+			s.idleTimers[ps] = timer
+		}
+		s.idleTimerMu.Unlock()
 	}
+	s.mu.Unlock()
 }
 
 // countSpareLocked returns the number of live spare sessions. Caller must hold
@@ -385,13 +437,14 @@ func (s *Smux) replenish() {
 			return
 		}
 		s.mu.Lock()
-		if s.countSpareLocked() >= s.MinSpare {
+		if s.closed.Load() || s.countSpareLocked() >= s.MinSpare {
 			s.mu.Unlock()
 			return
 		}
+		parentCtx := s.dialerContextLocked()
 		s.mu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), spareDialTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, spareDialTimeout)
 		ps, err := s.dialSession(ctx)
 		cancel()
 		if err != nil {
@@ -461,9 +514,12 @@ func (s *Smux) failOpenStream(ps *pooledSession) {
 
 // cancelIdleTimer stops the pending idle timeout for a session, if any.
 func (s *Smux) cancelIdleTimer(ps *pooledSession) {
-	if timer, ok := s.idleTimers.LoadAndDelete(ps); ok {
-		timer.(*time.Timer).Stop()
+	s.idleTimerMu.Lock()
+	if timer, ok := s.idleTimers[ps]; ok {
+		timer.Stop()
+		delete(s.idleTimers, ps)
 	}
+	s.idleTimerMu.Unlock()
 }
 
 func (s *Smux) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {

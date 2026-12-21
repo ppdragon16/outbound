@@ -428,12 +428,17 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 					}
 				}()
 				client := &http.Client{
+					Timeout: 10 * time.Second,
 					Transport: &http2.Transport{
 						DialTLSContext: func(ctx context.Context, network, addr string, cfg *xtls.Config) (net.Conn, error) {
 							return uConn, nil
 						},
 					},
 				}
+				defer func() {
+					client.CloseIdleConnections()
+					_ = uConn.Close()
+				}()
 				prefix := []byte("https://" + uConn.ServerName)
 				paths, firstPath := spiderPathsFor(uConn.ServerName, x.spiderX)
 				firstURL := string(prefix) + firstPath
@@ -492,12 +497,24 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				}
 				get(true)
 				concurrency := int(randBetween(x.spiderY[2], x.spiderY[3]))
+				var wg sync.WaitGroup
 				for range concurrency {
-					go get(false)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						get(false)
+					}()
 				}
-				// Do not close the connection
+				wg.Wait()
 			}()
-			time.Sleep(time.Duration(randBetween(x.spiderY[8], x.spiderY[9])) * time.Millisecond) // return
+			if delay := time.Duration(randBetween(x.spiderY[8], x.spiderY[9])) * time.Millisecond; delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
 			return nil, errors.New("REALITY: processed invalid connection")
 		}
 		x.pqHybrid.Store(hybridHello)

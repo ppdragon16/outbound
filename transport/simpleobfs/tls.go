@@ -60,10 +60,10 @@ func (to *TLSObfs) read(b []byte, discardN int) (int, error) {
 		}
 		if length > len(b) {
 			n, err := to.Conn.Read(b)
+			to.remain = length - n
 			if err != nil {
 				return n, err
 			}
-			to.remain = length - n
 			return n, nil
 		}
 
@@ -108,7 +108,7 @@ func (to *TLSObfs) Write(b []byte) (int, error) {
 
 		n, err := to.write(b[i:end])
 		if err != nil {
-			return n, err
+			return i + n, err
 		}
 	}
 	return length, nil
@@ -119,7 +119,10 @@ func (to *TLSObfs) write(b []byte) (int, error) {
 		helloMsg := makeClientHelloMsg(b, to.server)
 		_, err := to.Conn.Write(helloMsg)
 		to.firstRequest = false
-		return len(b), err
+		if err != nil {
+			return 0, err
+		}
+		return len(b), nil
 	}
 	buf := pool.GetBuffer(5 + len(b))[:0]
 	buf = append(buf, 0x17, 0x03, 0x03)
@@ -127,7 +130,10 @@ func (to *TLSObfs) write(b []byte) (int, error) {
 	buf = append(buf, b...)
 	_, err := to.Conn.Write(buf)
 	pool.PutBuffer(buf)
-	return len(b), err
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // NewTLSObfs return a SimpleObfs
