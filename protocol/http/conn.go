@@ -395,7 +395,9 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		// connectHttp2Bounded bounds the h2 CONNECT setup. A cancelable context
 		// aborts only this CONNECT stream on timeout without tearing down the
 		// shared H2 underlay used by other active streams; on success it is
-		// kept alive until http2Conn.Close.
+		// kept alive until http2Conn.Close. An unbuffered result channel paired
+		// with done guarantees unambiguous ownership transfer: either the main
+		// goroutine receives the conn, or the worker sees <-done and closes it.
 		connectHttp2Bounded := func(rawConn net.Conn, h2clientConn *http2.ClientConn, req *http.Request) (conn *http2Conn, n int, err error) {
 			type result struct {
 				conn *http2Conn
@@ -404,21 +406,22 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			}
 			reqCtx, reqCancel := context.WithCancel(context.Background())
 			req = req.WithContext(reqCtx)
-			var timedOut atomic.Bool
-			ch := make(chan result, 1)
+			ch := make(chan result)
+			done := make(chan struct{})
 			go func() {
 				conn, n, err := connectHttp2(rawConn, h2clientConn, req)
 				if conn != nil {
 					conn.cancel = reqCancel
 				}
-				if timedOut.Load() {
+				select {
+				case ch <- result{conn, n, err}:
+				case <-done:
 					if conn != nil {
 						_ = conn.Close()
 					} else {
 						reqCancel()
 					}
 				}
-				ch <- result{conn, n, err}
 			}()
 			timer := time.NewTimer(httpConnectHandshakeTimeout)
 			defer timer.Stop()
@@ -429,7 +432,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				return r.conn, r.n, r.err
 			case <-timer.C:
-				timedOut.Store(true)
+				close(done)
 				reqCancel()
 				return nil, 0, errors.New("http proxy CONNECT over h2 timed out")
 			}
@@ -609,6 +612,7 @@ type poolIdent struct {
 }
 type h2ConnsPool struct {
 	mu           sync.Mutex
+	closed       bool
 	h2ConnsPool  map[string]*lockedList
 	h2Conn2Ident map[*http2.ClientConn]*poolIdent
 	addr2Dialer  sync.Map
@@ -622,6 +626,48 @@ func newH2ConnsPool() *h2ConnsPool {
 		h2Conn2Ident: make(map[*http2.ClientConn]*poolIdent),
 		addr2Dialer:  sync.Map{},
 	}
+}
+
+func (p *h2ConnsPool) Reset() {
+	p.mu.Lock()
+	p.closed = false
+	p.mu.Unlock()
+}
+
+// Close closes every pooled HTTP/2 client connection and its underlying raw
+// connection, stopping their readLoop goroutines on proxy disconnect/reload.
+func (p *h2ConnsPool) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	var toClose []*h2Conn
+	for _, conns := range p.h2ConnsPool {
+		conns.mu.Lock()
+		for e := conns.l.Front(); e != nil; e = e.Next() {
+			if hc, ok := e.Value.(*h2Conn); ok && hc != nil {
+				toClose = append(toClose, hc)
+			}
+		}
+		conns.l.Init()
+		conns.mu.Unlock()
+	}
+	p.h2ConnsPool = make(map[string]*lockedList)
+	p.h2Conn2Ident = make(map[*http2.ClientConn]*poolIdent)
+	p.mu.Unlock()
+
+	var firstErr error
+	for _, hc := range toClose {
+		if hc.h2Conn != nil {
+			if err := hc.h2Conn.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if hc.rawConn != nil {
+			if err := hc.rawConn.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func (p *h2ConnsPool) registerAddrToDialerMapping(addr string, dialer netproxy.Dialer) {
@@ -643,6 +689,10 @@ func (p *h2ConnsPool) GetUnderlayConn(c *http2.ClientConn) (net.Conn, error) {
 
 func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetwork string) (net.Conn, *http2.ClientConn, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, nil, net.ErrClosed
+	}
 	if p.h2ConnsPool[addr] == nil {
 		p.h2ConnsPool[addr] = newLockedList()
 	}
@@ -704,13 +754,23 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 			_ = rawConn.Close()
 			return nil, nil, err
 		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = h2clientConn.Close()
+			_ = rawConn.Close()
+			return nil, nil, net.ErrClosed
+		}
+		if p.h2ConnsPool[addr] == nil {
+			p.h2ConnsPool[addr] = newLockedList()
+		}
+		conns = p.h2ConnsPool[addr]
 		conns.mu.Lock()
 		ele := conns.l.PushFront(&h2Conn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
 		})
 		conns.mu.Unlock()
-		p.mu.Lock()
 		p.h2Conn2Ident[h2clientConn] = &poolIdent{
 			ele:  ele,
 			addr: addr,

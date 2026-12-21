@@ -303,7 +303,7 @@ func (st *stream) Write(b []byte) (n int, err error) {
 		return 0, &errTimeout{}
 	}
 
-	n, err = st.session.writeData(st.id, b)
+	n, err = st.session.writeDataWithDeadline(st.id, b, &st.writeDeadline)
 	return n, err
 }
 

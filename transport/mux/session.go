@@ -324,11 +324,20 @@ func (s *session) refreshWriteDeadlineLocked() {
 }
 
 func (s *session) writeData(id uint16, data []byte) (int, error) {
+	return s.writeDataWithDeadline(id, data, nil)
+}
+
+func (s *session) writeDataWithDeadline(id uint16, data []byte, deadline *atomic.Int64) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
 	written := 0
 	for len(data) > 0 {
+		if deadline != nil {
+			if dl := deadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+				return written, &errTimeout{}
+			}
+		}
 		chunkLen := min(len(data), maxMuxWriteChunkSize)
 		frame := pool.GetBuffer(8 + chunkLen)
 		binary.BigEndian.PutUint16(frame[0:2], 4)

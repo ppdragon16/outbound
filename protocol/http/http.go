@@ -80,6 +80,25 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 	return s, nil
 }
 
+func (s *HttpProxy) Connect() error {
+	if s.h2Pool != nil {
+		s.h2Pool.Reset()
+	}
+	return s.StatelessDialer.Connect()
+}
+
+func (s *HttpProxy) Disconnect() error {
+	var poolErr error
+	if s.h2Pool != nil {
+		poolErr = s.h2Pool.Close()
+	}
+	err := s.StatelessDialer.Disconnect()
+	if err != nil {
+		return err
+	}
+	return poolErr
+}
+
 func (s *HttpProxy) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
