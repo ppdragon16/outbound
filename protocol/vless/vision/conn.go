@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"reflect"
 	"sync"
 
 	"github.com/daeuniverse/outbound/common/iout"
@@ -152,41 +151,6 @@ func (vc *Conn) CloseWrite() error {
 	return nil
 }
 
-func isTCPConnUnixConn(conn any) bool {
-	if _, ok := conn.(*net.TCPConn); ok {
-		return true
-	} else if _, ok := conn.(*net.UnixConn); ok {
-		return true
-	}
-	return false
-}
-
-// getUnderlayTCPConnUnixConn gets the underlay TCPConn and UnixConn.
-// Use it carefully!
-func getUnderlayTCPConnUnixConn(conn any) (any, bool) {
-	if conn == nil {
-		return nil, false
-	}
-	val := reflect.ValueOf(conn)
-	for {
-		if !val.IsValid() || !val.CanInterface() {
-			return conn, false
-		}
-		if isTCPConnUnixConn(val.Interface()) {
-			return val.Interface(), true
-		}
-		val = reflect.Indirect(val)
-		if !val.IsValid() || val.Kind() != reflect.Struct {
-			return conn, false
-		}
-		field := val.FieldByName("Conn")
-		if !field.IsValid() || field.IsZero() || !field.CanInterface() {
-			return conn, false
-		}
-		val = field
-	}
-}
-
 func (vc *Conn) readMode() (toDirect, directRead bool) {
 	vc.muRead.Lock()
 	toDirect = vc.toReadDirect
@@ -232,23 +196,10 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 		n += _n
 		return n, err
 	}
-	// It is safe to unwrap the underlay TCP/Unix conn here because directRead == true.
-	if conn, ok := getUnderlayTCPConnUnixConn(vc.Conn); ok {
-		if r, ok := conn.(io.Reader); ok {
-			dst := w
-			if w_, ok := getUnderlayTCPConnUnixConn(w); ok {
-				if unwrapped, ok := w_.(io.Writer); ok {
-					dst = unwrapped
-				}
-			}
-			// CopyPooledOrSplice calls io.Copy(dst, r) when r is *net.TCPConn /
-			// *net.UnixConn, triggering Linux splice(2) via (*net.TCPConn).ReadFrom
-			// when dst is also a TCP socket, and pooled 32 KiB copy otherwise.
-			_n, err := netproxy.CopyPooledOrSplice(dst, r)
-			n += _n
-			return n, err
-		}
-	}
+	// directRead == true: delegate cleanly to vc.Conn without unsafe reflection
+	// unwrapping so chained proxy or buffered/metered wrappers are never bypassed.
+	// Safe wrappers (e.g. *netproxy.BufferedConn, *tls.FragmentConn) implement
+	// io.WriterTo via CopyPooledOrSplice and still achieve Linux splice(2).
 	_n, err := netproxy.CopyPooledOrSplice(w, vc.Conn)
 	n += _n
 	return n, err

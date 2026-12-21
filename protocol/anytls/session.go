@@ -41,6 +41,7 @@ type session struct {
 	seq             uint64
 	sid             atomic.Uint32
 	closed          atomic.Bool
+	writeBroken     atomic.Bool
 	closeStreamChan chan uint32
 	doneCh          chan struct{}
 
@@ -396,6 +397,7 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 	}
 	n, err = s.writeConnLocked(b)
 	if err != nil {
+		s.writeBroken.Store(true)
 		return n, err
 	}
 	// Drain the TLS record coalescer so the burst leaves in one socket
@@ -403,6 +405,7 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 	// records sit in the coalescing buffer.
 	if s.flusher != nil {
 		if ferr := s.flusher.Flush(); ferr != nil {
+			s.writeBroken.Store(true)
 			return n, ferr
 		}
 	}

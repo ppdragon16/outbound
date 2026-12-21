@@ -493,7 +493,8 @@ func (d *Dialer) manageSession(s *session, seq uint64) {
 	for {
 		select {
 		case <-s.closeStreamChan:
-			if s.closed.Load() {
+			if s.closed.Load() || s.writeBroken.Load() {
+				s.Close()
 				goto dead
 			}
 			if d.minIdleSession <= 0 {
@@ -503,7 +504,7 @@ func (d *Dialer) manageSession(s *session, seq uint64) {
 				goto dead
 			}
 			d.mu.Lock()
-			if d.ctx.Err() == nil && !s.closed.Load() {
+			if d.ctx.Err() == nil && !s.closed.Load() && !s.writeBroken.Load() {
 				s.idleSince = time.Now()
 				d.idleSessions[seq] = s
 			}

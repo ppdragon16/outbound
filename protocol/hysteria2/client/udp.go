@@ -138,6 +138,11 @@ func (u *udpConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err erro
 			// Defragger, so interleaved fragments of different packets do not
 			// discard each other (unlike the old single-slot Defragger).
 			u.receiveMu.Lock()
+			if u.ctx.Err() != nil {
+				u.receiveMu.Unlock()
+				u.sm.conn.ReleaseDatagram(datagram)
+				return 0, netip.AddrPort{}, io.ErrClosedPipe
+			}
 			n, ok = u.feedDefrag(&msg, p)
 			u.receiveMu.Unlock()
 			if !ok {
@@ -290,6 +295,7 @@ func (u *udpConn) retireStalledConnection() {
 }
 
 func (u *udpConn) Close() error {
+	u.readDeadline.Set(time.Time{})
 	u.cancel()
 	u.sm.connMap.Delete(u.ID)
 	u.receiveMu.Lock()

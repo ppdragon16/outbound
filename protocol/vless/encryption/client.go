@@ -167,11 +167,11 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 			_ = conn.SetDeadline(time.Now())
 		})
 	}
+	success := false
 	defer func() {
-		if stopCancel != nil {
+		if !success && stopCancel != nil {
 			stopCancel()
 		}
-		_ = conn.SetDeadline(time.Time{})
 	}()
 
 	paddingLens[0] = ivAndRealysLength + pfsKeyExchangeLength + paddingLens[0]
@@ -249,5 +249,10 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 	if i.XorMode == 2 {
 		c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), NewCTR(c.UnitedKey, encryptedTicket[:16]), 0, length)
 	}
+	if stopCancel != nil && !stopCancel() {
+		return nil, ctx.Err()
+	}
+	_ = conn.SetDeadline(time.Time{})
+	success = true
 	return c, nil
 }

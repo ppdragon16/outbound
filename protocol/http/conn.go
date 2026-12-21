@@ -207,9 +207,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		defer c.cancelShakeFinished()
 		_, firstLine, _ := bufio.ScanLines(b, true)
 		isHttpReq := httpReqLineRe.Match(firstLine)
+		plainHTTPForward := isHttpReq && !c.proxy.https
 
 		var req *http.Request
-		if isHttpReq && !c.proxy.https {
+		if plainHTTPForward {
 			// HTTP Request
 
 			req, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(b)))
@@ -284,7 +285,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				return 0, err
 			}
 
-			if isHttpReq {
+			if plainHTTPForward {
 				// Clear the handshake deadline before publishConn replays any
 				// caller-installed pre-handshake deadlines.
 				_ = rawConn.SetDeadline(time.Time{})

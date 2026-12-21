@@ -387,17 +387,39 @@ func (c *Client) tryConnectStream(ctx context.Context, op string, req func() *ht
 	if err != nil {
 		return nil, nil, err
 	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = str.SetDeadline(dl)
+	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			str.CancelRead(0)
+			str.CancelWrite(0)
+		})
+	}
 	if err := str.SendRequestHeader(req()); err != nil {
+		if stopCancel != nil {
+			stopCancel()
+		}
 		str.CancelRead(0)
 		str.CancelWrite(0)
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 		return nil, nil, fmt.Errorf("masque: send %s: %w", op, err)
 	}
 	rsp, err := str.ReadResponse()
+	if stopCancel != nil && !stopCancel() {
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		return nil, nil, ctx.Err()
+	}
 	if err != nil {
 		str.CancelRead(0)
 		str.CancelWrite(0)
 		return nil, nil, fmt.Errorf("masque: read %s response: %w", op, err)
 	}
+	_ = str.SetDeadline(time.Time{})
 	return str, rsp, nil
 }
 

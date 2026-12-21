@@ -90,7 +90,11 @@ func (d *Dialer) handshakeEncryption(ctx context.Context, conn net.Conn) (net.Co
 	if d.encClient == nil {
 		return conn, nil
 	}
-	return d.encClient.HandshakeContext(ctx, conn)
+	encConn, err := d.encClient.HandshakeContext(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	return encConn, nil
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
@@ -107,10 +111,12 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, fmt.Errorf("dial proxy: %w", err)
 		}
 
-		if conn, err = d.handshakeEncryption(ctx, conn); err != nil {
-			conn.Close()
+		encConn, err := d.handshakeEncryption(ctx, conn)
+		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("vless encryption handshake: %w", err)
 		}
+		conn = encConn
 
 		vConn, err := NewConn(conn, Metadata{
 			Metadata: vmess.Metadata{
@@ -166,10 +172,12 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		return nil, fmt.Errorf("dial proxy: %w", err)
 	}
 
-	if conn, err = d.handshakeEncryption(ctx, conn); err != nil {
-		conn.Close()
+	encConn, err := d.handshakeEncryption(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("vless encryption handshake: %w", err)
 	}
+	conn = encConn
 
 	vConn, err := NewConn(conn, Metadata{
 		Metadata: vmess.Metadata{

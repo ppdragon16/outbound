@@ -377,7 +377,7 @@ func (c *sessionConn) Close() error {
 		//   - pendRemaining > 0: the direct-read design left an oversized
 		//     payload's tail on the TCP stream and the caller gave up
 		//     before consuming it.
-		if c.writeHadError.Load() {
+		if c.writeHadError.Load() || c.session.writeBroken.Load() {
 			c.markDead()
 			return
 		}

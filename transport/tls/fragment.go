@@ -2,6 +2,7 @@ package tls
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -55,6 +56,10 @@ func (f *FragmentConn) Read(b []byte) (n int, err error) {
 
 func (f *FragmentConn) CloseWrite() error {
 	return netproxy.ForwardCloseWrite(f.Conn)
+}
+
+func (f *FragmentConn) WriteTo(w io.Writer) (int64, error) {
+	return netproxy.CopyPooledOrSplice(w, f.Conn)
 }
 
 func (f *FragmentConn) Write(b []byte) (n int, err error) {

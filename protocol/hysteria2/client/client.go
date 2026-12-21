@@ -268,14 +268,6 @@ func (c *Client) Connect() (err error) {
 	// Registered before the teardown defer, so it runs after err is final.
 	defer c.reportConnect(err == nil)
 
-	// Candidate list for this attempt: refreshed per TTL / after a failed
-	// connect when the server address is re-resolvable, otherwise the
-	// build-time snapshot.
-	addrs, aerr := c.candidates()
-	if aerr != nil {
-		return aerr
-	}
-
 	// Declared before the defer so the cleanup can do the generational
 	// pointer check against this attempt's outcome.
 	var outcome dialOutcome
@@ -299,6 +291,15 @@ func (c *Client) Connect() (err error) {
 		}
 		c.mu.Unlock()
 	}()
+
+	// Candidate list for this attempt: refreshed per TTL / after a failed
+	// connect when the server address is re-resolvable, otherwise the
+	// build-time snapshot.
+	addrs, aerr := c.candidates()
+	if aerr != nil {
+		err = aerr
+		return err
+	}
 
 	var derr error
 	if addrs[0].Network() != "udphop" {

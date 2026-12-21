@@ -128,7 +128,7 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			},
 			TlsConfig: &utls.Config{
 				ServerName:         s.Sni,
-				InsecureSkipVerify: s.Insecure,
+				InsecureSkipVerify: s.Insecure || (option != nil && option.AllowInsecure),
 			},
 		})
 }
