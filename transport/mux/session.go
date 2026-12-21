@@ -366,6 +366,11 @@ func (s *session) writeDataWithDeadline(id uint16, data []byte, deadline *atomic
 		}
 		written += chunkLen
 		data = data[chunkLen:]
+		if deadline != nil {
+			if dl := deadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+				return written, &errTimeout{}
+			}
+		}
 	}
 	return written, nil
 }

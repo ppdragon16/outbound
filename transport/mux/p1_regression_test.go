@@ -3,6 +3,7 @@ package mux
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -124,5 +125,66 @@ func TestStreamSetReadDeadlineNoLostWakeup(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("iter %d: Read missed deadline wakeup and deadlocked", i)
 		}
+	}
+}
+
+type slowWriteConn struct {
+	net.Conn
+	delay time.Duration
+	err   error
+}
+
+func (c *slowWriteConn) Write(p []byte) (int, error) {
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	if c.err != nil {
+		return 0, c.err
+	}
+	return len(p), nil
+}
+
+func (c *slowWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestStreamWriteDeadlineExpiredDuringSingleChunkWrite(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	// Single chunk whose deadline expires while blocked in WriteFull:
+	// returns (len(payload), timeout) without killing the shared session.
+	s := newSession(&slowWriteConn{Conn: c1, delay: 40 * time.Millisecond}, 0)
+	defer s.Close()
+	st := newStream(s, 11)
+	defer st.Close()
+
+	payload := []byte("hello-mux-single-chunk")
+	_ = st.SetWriteDeadline(time.Now().Add(10 * time.Millisecond))
+	n, err := st.Write(payload)
+	if n != len(payload) {
+		t.Fatalf("Write n = %d, want %d", n, len(payload))
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("Write err = %v, want timeout", err)
+	}
+	if s.IsClosed() {
+		t.Fatal("shared mux session should remain alive after a completed frame write exceeds stream deadline")
+	}
+
+	// Fatal underlying write error must NOT be masked as a timeout even if
+	// the stream deadline expired during the failed write.
+	fatalErr := errors.New("underlying tcp reset")
+	c3, c4 := net.Pipe()
+	defer c3.Close()
+	defer c4.Close()
+	s2 := newSession(&slowWriteConn{Conn: c3, delay: 30 * time.Millisecond, err: fatalErr}, 0)
+	defer s2.Close()
+	st2 := newStream(s2, 12)
+	defer st2.Close()
+
+	_ = st2.SetWriteDeadline(time.Now().Add(10 * time.Millisecond))
+	_, err = st2.Write(payload)
+	if !errors.Is(err, fatalErr) {
+		t.Fatalf("Write err = %v, want fatal error %v (must not be masked as timeout)", err, fatalErr)
 	}
 }
