@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"github.com/daeuniverse/outbound/ciphers"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
@@ -132,30 +133,30 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 
 	// Minimum length: Salt + ATYP + Port + Tag
 	if n < c.cipherConf.SaltLen+c.cipherConf.TagLen+3 {
-		return 0, netip.AddrPort{}, fmt.Errorf("packet too short")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
 	}
 
 	// 1. Replay Protection
 	salt := wireBuf[:c.cipherConf.SaltLen]
 	if c.bloom != nil && c.bloom.ExistOrAdd(salt) {
-		return 0, netip.AddrPort{}, protocol.ErrReplayAttack
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(protocol.ErrReplayAttack)
 	}
 
 	// 2. Creates cipher
 	ciph, err := CreateCipher(c.masterKey, salt, c.cipherConf)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
 	decrypted, err := ciph.Open(wireBuf[c.cipherConf.SaltLen:c.cipherConf.SaltLen],
 		ciphers.ZeroNonce[:c.cipherConf.NonceLen],
 		wireBuf[c.cipherConf.SaltLen:n], nil)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
 	if len(decrypted) < 1 {
-		return 0, netip.AddrPort{}, fmt.Errorf("empty payload")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("empty payload"))
 	}
 
 	// 3. Parse Address Header (Zero-allocation)
@@ -166,19 +167,19 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	switch atyp {
 	case socks5.AddressTypeIPv4:
 		if len(decrypted) < 7 {
-			return 0, netip.AddrPort{}, fmt.Errorf("short ipv4")
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("short ipv4"))
 		}
 		// Direct array conversion to prevent slice escape
 		addr = netip.AddrFrom4(*(*[4]byte)(decrypted[1:5]))
 		portOffset = 5
 	case socks5.AddressTypeIPv6:
 		if len(decrypted) < 19 {
-			return 0, netip.AddrPort{}, fmt.Errorf("short ipv6")
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("short ipv6"))
 		}
 		addr = netip.AddrFrom16(*(*[16]byte)(decrypted[1:17]))
 		portOffset = 17
 	default:
-		return 0, netip.AddrPort{}, fmt.Errorf("unsupported atyp: %v", atyp)
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("unsupported atyp: %v", atyp))
 	}
 
 	port := binary.BigEndian.Uint16(decrypted[portOffset : portOffset+2])

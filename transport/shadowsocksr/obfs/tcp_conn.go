@@ -115,7 +115,10 @@ readAgain:
 		return 0, err
 	}
 	if needSendBack {
-		if _, werr := c.Write(nil); werr != nil {
+		if werr := c.writeSendBack(); werr != nil {
+			if len(decodedData) > 0 {
+				c.readLater = bytes.NewReader(append([]byte(nil), decodedData...))
+			}
 			return 0, werr
 		}
 		if len(decodedData) == 0 {
@@ -150,20 +153,40 @@ func (c *Conn) encode(b []byte) (outData []byte, err error) {
 	return c.Obfs.Encode(b)
 }
 
-func (c *Conn) Write(b []byte) (n int, err error) {
+func (c *Conn) writeEncoded(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.writeBroken {
-		return 0, net.ErrClosed
+		return net.ErrClosed
 	}
 	// Conn Write: obfs<-ss<-proto
 	data, err := c.encode(b)
 	if err != nil {
 		c.writeBroken = true
-		return 0, err
+		return err
 	}
 	if _, err = iout.WriteFull(c.Conn, data); err != nil {
 		c.writeBroken = true
+		return err
+	}
+	return nil
+}
+
+func (c *Conn) writeSendBack() error {
+	return c.writeEncoded(nil)
+}
+
+func (c *Conn) Write(b []byte) (n int, err error) {
+	if len(b) == 0 {
+		c.writeMu.Lock()
+		broken := c.writeBroken
+		c.writeMu.Unlock()
+		if broken {
+			return 0, net.ErrClosed
+		}
+		return 0, nil
+	}
+	if err := c.writeEncoded(b); err != nil {
 		return 0, err
 	}
 	return len(b), nil

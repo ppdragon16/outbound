@@ -8,6 +8,7 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"errors"
+	"sync"
 
 	"github.com/daeuniverse/outbound/common"
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -221,11 +222,13 @@ var streamCipherMethod = map[string]*cipherInfo{
 }
 
 type StreamCipher struct {
-	enc  cipher.Stream
-	dec  cipher.Stream
-	key  []byte
-	info *cipherInfo
-	iv   []byte
+	enc   cipher.Stream
+	dec   cipher.Stream
+	key   []byte
+	info  *cipherInfo
+	ivMu  sync.Mutex
+	encIV []byte
+	decIV []byte
 }
 
 // NewStreamCipher creates a cipher that can be used in Dial() etc.
@@ -261,18 +264,21 @@ func (c *StreamCipher) DecryptInited() bool {
 // InitEncrypt initializes the block cipher with CFB mode, returns IV.
 func (c *StreamCipher) InitEncrypt() (iv []byte, err error) {
 	if c.EncryptInited() {
-		return c.iv, nil
+		return c.EncIV(), nil
 	}
-	if c.iv == nil {
+	c.ivMu.Lock()
+	iv = c.encIV
+	c.ivMu.Unlock()
+	if iv == nil {
 		iv = make([]byte, c.info.ivLen)
 		rand.Read(iv)
-		c.iv = iv
-	} else {
-		iv = c.iv
 	}
 	if c.enc, err = c.info.newStream(c.key, iv, Encrypt); err != nil {
 		return nil, err
 	}
+	c.ivMu.Lock()
+	c.encIV = iv
+	c.ivMu.Unlock()
 	return iv, nil
 }
 
@@ -318,15 +324,14 @@ func (c *StreamCipher) Clone() *StreamCipher {
 	// because the current implementation is not highly optimized, or this is
 	// the nature of the algorithm.)
 
-	nc := *c
-	nc.enc = nil
-	nc.dec = nil
-	// Drop the IV too: keeping it would make InitEncrypt reuse the parent's
-	// IV, encrypting two streams under the same key/IV pair (fatal for CTR,
-	// OFB and CFB). A nil IV also stops the clone from aliasing the parent's
-	// backing array.
-	nc.iv = nil
-	return &nc
+	// Construct a fresh StreamCipher without copying ivMu or any per-stream
+	// encryption/decryption state or IVs: keeping an IV would make InitEncrypt
+	// reuse the parent's IV, encrypting two streams under the same key/IV pair
+	// (fatal for CTR, OFB and CFB).
+	return &StreamCipher{
+		key:  c.key,
+		info: c.info,
+	}
 }
 
 func (c *StreamCipher) Key() []byte {
@@ -334,11 +339,32 @@ func (c *StreamCipher) Key() []byte {
 }
 
 func (c *StreamCipher) IV() []byte {
-	return c.iv
+	c.ivMu.Lock()
+	iv := c.encIV
+	if iv == nil {
+		iv = c.decIV
+	}
+	c.ivMu.Unlock()
+	return iv
+}
+
+func (c *StreamCipher) EncIV() []byte {
+	c.ivMu.Lock()
+	iv := c.encIV
+	c.ivMu.Unlock()
+	return iv
 }
 
 func (c *StreamCipher) SetIV(iv []byte) {
-	c.iv = iv
+	c.ivMu.Lock()
+	c.encIV = iv
+	c.ivMu.Unlock()
+}
+
+func (c *StreamCipher) SetDecIV(iv []byte) {
+	c.ivMu.Lock()
+	c.decIV = iv
+	c.ivMu.Unlock()
 }
 
 func (c *StreamCipher) SetKey(key []byte) {

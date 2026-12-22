@@ -141,14 +141,14 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 							alpn.AlpnProtocols = s.utlsConfig.NextProtos
 						}
 					}
-					uConn = utls.UClient(rc, s.utlsConfig, utls.HelloCustom)
+					uConn = utls.UClient(rc, s.utlsConfig.Clone(), utls.HelloCustom)
 					if err := uConn.ApplyPreset(&spec); err != nil {
 						uConn.Close()
 						rc.Close()
 						return nil, err
 					}
 				} else {
-					uConn = utls.UClient(rc, s.utlsConfig, *s.utlsID)
+					uConn = utls.UClient(rc, s.utlsConfig.Clone(), *s.utlsID)
 					if err := uConn.BuildHandshakeState(); err != nil {
 						uConn.Close()
 						rc.Close()
@@ -167,7 +167,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 				}
 				tlsConn = uConn
 			} else {
-				tlsConn = utls.UClient(rc, s.utlsConfig, *s.utlsID)
+				tlsConn = utls.UClient(rc, s.utlsConfig.Clone(), *s.utlsID)
 			}
 
 		default:

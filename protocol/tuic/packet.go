@@ -403,8 +403,22 @@ func (q *quicStreamPacketConn) releaseDeFraggers() {
 // WriteToAddrPort writes a packet to the given netip.AddrPort.
 func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
 	if len(p) > 0xffff { // uint16 max
-		return 0, &quic.DatagramTooLargeError{MaxDataLen: 0xffff}
+		return 0, netproxy.DatagramDropped(&quic.DatagramTooLargeError{MaxDataLen: 0xffff})
 	}
+	if q.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	select {
+	case <-q.writeDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
+	// Serialize into the conn-private scratch (H3): one pooled-buffer round
+	// trip per datagram removed. Guarded by writeMu.
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
+	// Recheck closed and deadline under writeMu BEFORE arming deferQuicConnFn
+	// so local association close/timeout never tears down the shared QUIC conn.
 	if q.closed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -417,20 +431,6 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 		defer func() {
 			q.deferQuicConnFn(q.quicConn, err)
 		}()
-	}
-	// Serialize into the conn-private scratch (H3): one pooled-buffer round
-	// trip per datagram removed. Guarded by writeMu.
-	q.writeMu.Lock()
-	defer q.writeMu.Unlock()
-	// Recheck closed under writeMu so a Close() that already drained
-	// writeScratch cannot be raced by a post-Close growScratch allocation.
-	if q.closed.Load() {
-		return 0, net.ErrClosed
-	}
-	select {
-	case <-q.writeDeadline.Wait():
-		return 0, os.ErrDeadlineExceeded
-	default:
 	}
 	pktId := uint16(fastrand.Uint32())
 	switch q.udpRelayMode {
@@ -448,10 +448,22 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 		}
 	default: // native
 		if len(p) > q.maxUdpRelayPacketSize {
-			if q.maxUdpRelayPacketSize > 0 {
-				q.growScratch(PacketOverHead + q.maxUdpRelayPacketSize)
+			fragSize := q.maxUdpRelayPacketSize - PacketOverHead
+			if fragSize > 0 {
+				q.growScratch(PacketOverHead + fragSize)
 			}
-			err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, q.maxUdpRelayPacketSize)
+			err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, fragSize)
+			if tooLarge, ok := err.(*quic.DatagramTooLargeError); ok {
+				newFragSize := int(tooLarge.MaxDataLen) - PacketOverHead
+				if newFragSize > 0 && newFragSize < fragSize {
+					pktId = uint16(fastrand.Uint32())
+					q.growScratch(PacketOverHead + newFragSize)
+					err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, newFragSize)
+				}
+				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
+					err = netproxy.DatagramDropped(err)
+				}
+			}
 			if err != nil {
 				return 0, err
 			}
@@ -468,6 +480,9 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 					q.growScratch(PacketOverHead + fragSize)
 				}
 				err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, fragSize)
+				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
+					err = netproxy.DatagramDropped(err)
+				}
 			}
 			if err != nil {
 				return 0, err

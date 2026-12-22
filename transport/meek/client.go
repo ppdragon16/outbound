@@ -152,6 +152,16 @@ func (s *assemblerClientSession) runOnce() {
 				break copyFromWriterLoop
 			}
 		}
+	} else {
+	drainWriterLoop:
+		for sendBuffer.Len() < int(s.assembler.config.MaxWriteSize) {
+			select {
+			case data := <-s.writerChan:
+				sendBuffer.Write(data)
+			default:
+				break drainWriterLoop
+			}
+		}
 	}
 
 	firstRound := true

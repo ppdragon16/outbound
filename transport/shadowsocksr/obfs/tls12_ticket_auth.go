@@ -35,6 +35,7 @@ type tls12TicketAuth struct {
 	ServerInfo
 	data            *tlsAuthData
 	handshakeStatus atomic.Int32
+	serverHelloDone atomic.Bool
 	sendSaver       bytes.Buffer
 	recvBuffer      bytes.Buffer
 	fastAuth        bool
@@ -265,7 +266,7 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 		return data, false, nil
 	}
 	t.decodeBuf.Reset()
-	if status == 8 {
+	if status == 8 || t.serverHelloDone.Load() {
 		t.recvBuffer.Write(data)
 		out, err := t.decodeAppDataRecords()
 		return out, false, err
@@ -304,6 +305,13 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 				t.recvBuffer.Reset()
 				return nil, false, proto.ErrTLS12TicketAuthHMACError
 			}
+		} else if recType == 0x17 {
+			// Minimal peer omitted CCS/Finished and jumped straight to
+			// application data. Finish the handshake flight immediately without
+			// waiting for the full 0x17 record body; decodeAppDataRecords
+			// handles partial application-data records.
+			flightComplete = true
+			break
 		}
 		if len(raw)-off < 5+recLen {
 			return nil, false, nil
@@ -344,6 +352,7 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 		}
 	}
 
+	t.serverHelloDone.Store(true)
 	t.recvBuffer.Next(off)
 	if t.recvBuffer.Len() > 0 {
 		out, err := t.decodeAppDataRecords()

@@ -249,6 +249,10 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 				return 0, errors.New("shadow-tls: application data verification failed")
 			}
 			c.pending = frame[tlsHMACHeaderSize:]
+			if len(c.pending) == 0 {
+				c.readPending(nil)
+				continue
+			}
 			return c.readPending(p), nil
 		default:
 			c.sendAlert()

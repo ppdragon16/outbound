@@ -52,11 +52,9 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 			return 0, err
 		}
 
-		if c.cipher.IV() == nil {
-			// Copy: iv may alias the pooled scratch buffer or the caller's
-			// slice, both of which get reused after Read returns.
-			c.cipher.SetIV(append([]byte(nil), iv...))
-		}
+		// Copy into the dedicated receive IV slot so concurrent Write/InitEncrypt
+		// can never race with or reuse the peer's IV (preventing two-time pad).
+		c.cipher.SetDecIV(append([]byte(nil), iv...))
 		if n == ivLen {
 			// The first read may stop exactly at the IV boundary. Returning
 			// (0, nil) here violates the io.Reader contract for non-empty
@@ -91,15 +89,17 @@ func (c *TcpConn) Write(b []byte) (n int, err error) {
 	lenToWrite := len(b)
 	ivLen := 0
 	firstWrite := !c.init
+	var iv []byte
 	if !c.cipher.EncryptInited() {
-		_, err = c.cipher.InitEncrypt()
+		iv, err = c.cipher.InitEncrypt()
 		if err != nil {
 			return 0, err
 		}
 	}
-	var iv []byte
 	if firstWrite {
-		iv = c.cipher.IV()
+		if iv == nil {
+			iv = c.cipher.EncIV()
+		}
 		ivLen = len(iv)
 	}
 	// Always encrypt into a separate pooled buffer so the caller's slice b is

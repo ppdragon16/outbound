@@ -23,6 +23,13 @@ type session struct {
 	conn     net.Conn
 	connLock sync.Mutex
 
+	// writeDeadlineMu protects userWriteDeadline and serializes deadline
+	// updates/restorations on s.conn so internal control writes (Probe, FIN,
+	// heartbeat replies) and per-stream deadlined writes never leave a stale
+	// deadline behind to poison subsequent caller writes.
+	writeDeadlineMu   sync.Mutex
+	userWriteDeadline time.Time
+
 	// flusher, when set, drains the TLS record coalescer sitting under
 	// conn after each framed write burst and before the raw close, so a
 	// burst leaves in one socket write and no record sits buffered past
@@ -76,7 +83,7 @@ func (s *session) newStream(addr string) (*stream, error) {
 	// Clear any stale deadline left by another goroutine before
 	// session re-entry. DAE sets its own deadlines on the returned
 	// stream afterwards.
-	_ = s.conn.SetDeadline(time.Time{})
+	s.clearDeadlines()
 
 	tgtAddr, err := socks.ParseAddr(addr)
 	if err != nil {
@@ -147,7 +154,7 @@ func (s *session) removeStream(sid uint32) {
 	s.streamLock.Unlock()
 
 	// Clear any deadlines the stream set on the underlying connection.
-	_ = s.conn.SetDeadline(time.Time{})
+	s.clearDeadlines()
 
 	if s.closed.Load() {
 		return
@@ -370,6 +377,19 @@ func (s *session) GetPadding() *paddingFactory {
 	return s.padding.Load()
 }
 
+func (s *session) setUserWriteDeadline(t time.Time) error {
+	s.writeDeadlineMu.Lock()
+	s.userWriteDeadline = t
+	err := s.conn.SetWriteDeadline(t)
+	s.writeDeadlineMu.Unlock()
+	return err
+}
+
+func (s *session) clearDeadlines() {
+	_ = s.conn.SetReadDeadline(time.Time{})
+	_ = s.setUserWriteDeadline(time.Time{})
+}
+
 func (s *session) writeConn(b []byte) (n int, err error) {
 	return s.writeConnWithDeadline(b, time.Time{})
 }
@@ -387,18 +407,24 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 		if !deadline.After(time.Now()) {
 			return 0, os.ErrDeadlineExceeded
 		}
-		if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		s.writeDeadlineMu.Lock()
+		err := s.conn.SetWriteDeadline(deadline)
+		s.writeDeadlineMu.Unlock()
+		if err != nil {
 			return 0, err
 		}
-		// Deliberately no defer-clear here. The deadline belongs to this
-		// write and lingers until the next explicitly-deadlined write
-		// overrides it. Clearing it on the way out would disarm an
-		// in-flight writer that armed its own deadline and is queued
-		// behind connLock (the write-side twin of the original probe
-		// leak). Every writer either carries its own deadline (Probe,
-		// sendFin, writeConnWithDeadline callers) or follows dae's
-		// set-conn-deadline-then-Write pattern (sessionConn.Write), so a
-		// lingering future deadline is always overridden before reuse.
+		// Always restore the session's tracked caller write deadline before
+		// releasing connLock:
+		// - If the caller had no write deadline (zero), Probe/FIN's 5s deadline
+		//   is cleared so it cannot expire later and kill an active session.
+		// - If the caller armed a write deadline (including concurrently while
+		//   we held connLock), that exact deadline is preserved rather than
+		//   wiped or overwritten.
+		defer func() {
+			s.writeDeadlineMu.Lock()
+			_ = s.conn.SetWriteDeadline(s.userWriteDeadline)
+			s.writeDeadlineMu.Unlock()
+		}()
 	}
 	n, err = s.writeConnLocked(b)
 	if err != nil {

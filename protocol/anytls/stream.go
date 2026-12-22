@@ -161,6 +161,11 @@ type stream struct {
 	readDeadline      time.Time
 	readDeadlineTimer *time.Timer
 
+	// writeDeadline stores per-stream write deadline as unix nanos (0 = none)
+	// so multiplexed streams (e.g. UDP packetStreams sharing d.udpSession)
+	// never clobber the underlying session connection's write deadline.
+	writeDeadline atomic.Int64
+
 	closed  atomic.Bool
 	finSent atomic.Bool
 }
@@ -188,7 +193,14 @@ func (c *stream) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 
-	return writeDataFrames(c.session, c.id, b, time.Time{})
+	return writeDataFrames(c.session, c.id, b, c.getWriteDeadline())
+}
+
+func (c *stream) getWriteDeadline() time.Time {
+	if ns := c.writeDeadline.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
 }
 
 func (c *stream) Read(b []byte) (n int, err error) {
@@ -382,8 +394,8 @@ func (c *stream) RemoteAddr() net.Addr {
 }
 
 func (c *stream) SetDeadline(t time.Time) error {
-	c.SetReadDeadline(t)
-	return c.conn.SetWriteDeadline(t)
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
 }
 
 // SetReadDeadline arms a timer that signals the read condition variable when
@@ -431,7 +443,12 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 }
 
 func (c *stream) SetWriteDeadline(t time.Time) error {
-	return c.conn.SetWriteDeadline(t)
+	if t.IsZero() {
+		c.writeDeadline.Store(0)
+	} else {
+		c.writeDeadline.Store(t.UnixNano())
+	}
+	return nil
 }
 
 type packetStream struct {
@@ -584,7 +601,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 			}
 			binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
 			copy(data[1+tgtAddrLen+2:], p)
-			if _, err := ps.session.writeConn(buf); err != nil {
+			if _, err := ps.session.writeConnWithDeadline(buf, ps.getWriteDeadline()); err != nil {
 				return 0, err
 			}
 			ps.udpWriteAddr = true
@@ -607,7 +624,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
 		copy(data[1+tgtAddrLen+2:], p)
 
-		if _, err := writeDataFrames(ps.session, ps.id, data, time.Time{}); err != nil {
+		if _, err := writeDataFrames(ps.session, ps.id, data, ps.getWriteDeadline()); err != nil {
 			return 0, err
 		}
 		ps.udpWriteAddr = true
@@ -624,7 +641,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
 		binary.BigEndian.PutUint16(buf[headerOverHeadSize:], uint16(len(p)))
 		copy(buf[headerOverHeadSize+2:], p)
-		if _, err := ps.session.writeConn(buf); err != nil {
+		if _, err := ps.session.writeConnWithDeadline(buf, ps.getWriteDeadline()); err != nil {
 			return 0, err
 		}
 		return len(p), nil
@@ -635,7 +652,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	binary.BigEndian.PutUint16(data, uint16(len(p)))
 	copy(data[2:], p)
 
-	if _, err := writeDataFrames(ps.session, ps.id, data, time.Time{}); err != nil {
+	if _, err := writeDataFrames(ps.session, ps.id, data, ps.getWriteDeadline()); err != nil {
 		return 0, err
 	}
 	return len(p), nil

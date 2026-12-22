@@ -69,12 +69,6 @@ type stream struct {
 	readDeadline  atomic.Int64
 	writeDeadline atomic.Int64
 
-	// reusable timers to avoid per-call heap allocation from time.NewTimer.
-	// Each timer is used exclusively by one goroutine: readTimer by the
-	// Read path (waitRead/sendWindowUpdate), writeTimer by the Write path.
-	readTimer  *time.Timer
-	writeTimer *time.Timer
-
 	// v2 stream fields(flow control)
 	numRead    uint32 // count num of bytes read
 	numWritten uint32 // count num of bytes written
@@ -450,37 +444,33 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 	}
 }
 
-// resetTimer safely stops and resets t, draining its channel if needed.
-// If t is nil it is created; otherwise it is reused.
-func resetTimer(t **time.Timer, d time.Duration) *time.Timer {
-	if *t == nil {
-		*t = time.NewTimer(d)
-		return *t
+var timerPool sync.Pool
+
+func getTimer(d time.Duration) *time.Timer {
+	if v := timerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
 	}
-	if !(*t).Stop() {
-		select {
-		case <-(*t).C:
-		default:
-		}
+	return time.NewTimer(d)
+}
+
+func putTimer(t *time.Timer) {
+	if t == nil {
+		return
 	}
-	(*t).Reset(d)
-	return *t
+	stopTimer(t)
+	timerPool.Put(t)
 }
 
 // sendWindowUpdate sends a window update command to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
-	var deadline <-chan time.Time
-	if d := s.readDeadline.Load(); d > 0 {
-		deadline = resetTimer(&s.readTimer, time.Until(time.Unix(0, d))).C
-		defer s.readTimer.Stop()
-	}
-
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
 	var hdr updHeader
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
-	_, err := s.sess.writeFrameInternal(frame, deadline, CLSCTRL) // <-- NOTE(x): use control channel
+	_, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.readDeadline, s.chReaderWakeup, nil, s.die, CLSCTRL) // <-- NOTE(x): use control channel
 	return err
 }
 
@@ -488,8 +478,13 @@ func (s *stream) sendWindowUpdate(consumed uint32) error {
 func (s *stream) waitRead() error {
 	var deadline <-chan time.Time
 	if d := s.readDeadline.Load(); d > 0 {
-		deadline = resetTimer(&s.readTimer, time.Until(time.Unix(0, d))).C
-		defer s.readTimer.Stop()
+		rem := time.Until(time.Unix(0, d))
+		if rem <= 0 {
+			return ErrTimeout
+		}
+		t := getTimer(rem)
+		defer putTimer(t)
+		deadline = t.C
 	}
 
 	select {
@@ -562,13 +557,6 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 		return 0, err
 	}
 
-	// create write deadline timer
-	var deadline <-chan time.Time
-	if d := s.writeDeadline.Load(); d > 0 {
-		deadline = resetTimer(&s.writeTimer, time.Until(time.Unix(0, d))).C
-		defer s.writeTimer.Stop()
-	}
-
 	// frame split and transmit
 	sent := 0
 	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
@@ -579,7 +567,7 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 		}
 
 		frame.data = b[:size]
-		n, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
+		n, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
 		atomic.AddUint32(&s.numWritten, uint32(size))
 		sent += n
 		if err != nil {
@@ -608,21 +596,12 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 	sent := 0
 	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
 
-	// Reuse the per-stream writeTimer (like writeV1) instead of a per-call
-	// local timer, so a Write with a deadline doesn't allocate a new timer.
+	var waitTimer *time.Timer
 	defer func() {
-		stopTimer(s.writeTimer)
+		putTimer(waitTimer)
 	}()
 
 	for {
-		deadline := (<-chan time.Time)(nil)
-		if d := s.writeDeadline.Load(); d > 0 {
-			dur := max(time.Until(time.Unix(0, d)), 0)
-			deadline = resetTimer(&s.writeTimer, dur).C
-		} else {
-			stopTimer(s.writeTimer)
-		}
-
 		// per stream sliding window control
 		// [.... [consumed... numWritten] ... win... ]
 		// [.... [consumed...................+rmtwnd]]
@@ -658,7 +637,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				// transmit of frame
-				nw, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
+				nw, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
 				atomic.AddUint32(&s.numWritten, uint32(size))
 				sent += nw
 				if err != nil {
@@ -674,6 +653,23 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		// all data has been sent
 		if len(b) <= 0 {
 			return sent, nil
+		}
+
+		var deadline <-chan time.Time
+		if d := s.writeDeadline.Load(); d > 0 {
+			rem := time.Until(time.Unix(0, d))
+			if rem <= 0 {
+				return sent, ErrTimeout
+			}
+			if waitTimer == nil {
+				waitTimer = getTimer(rem)
+			} else {
+				stopTimer(waitTimer)
+				waitTimer.Reset(rem)
+			}
+			deadline = waitTimer.C
+		} else {
+			stopTimer(waitTimer)
 		}
 
 		// If there is remaining data to be sent,

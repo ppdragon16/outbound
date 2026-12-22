@@ -69,37 +69,50 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 			// an oversized header), and deliver the body bytes with the read.
 			buf := pool.GetBuffer(1 << 15)
 			n, err := ho.Conn.Read(buf)
-			if err != nil {
-				pool.PutBuffer(buf)
-				ho.headerBuf = nil
-				return 0, err
+			if n > 0 {
+				ho.headerBuf = append(ho.headerBuf, buf[:n]...)
 			}
-			ho.headerBuf = append(ho.headerBuf, buf[:n]...)
 			pool.PutBuffer(buf)
-			idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
-			if idx == -1 {
+			if n > 0 {
+				idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
+				if idx != -1 {
+					orig := ho.headerBuf
+					ho.headerBuf = nil
+					ho.firstResponse = false
+					body := orig[idx+4:]
+					if len(body) > 0 {
+						copied := copy(b, body)
+						if len(body) > copied {
+							ho.buf = orig
+							ho.offset = idx + 4 + copied
+						}
+						return copied, nil
+					}
+					if err != nil {
+						return 0, err
+					}
+					break
+				}
 				if len(ho.headerBuf) > maxResponseHeaderSize {
 					ho.headerBuf = nil
 					return 0, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
 				}
-				continue
 			}
-			ho.firstResponse = false
-			body := ho.headerBuf[idx+4:]
-			if len(body) == 0 {
-				ho.headerBuf = nil
-				break
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					truncated := len(ho.headerBuf) > 0
+					ho.headerBuf = nil
+					if truncated {
+						return 0, io.ErrUnexpectedEOF
+					}
+					return 0, io.EOF
+				}
+				var ne net.Error
+				if !(errors.As(err, &ne) && ne.Timeout()) {
+					ho.headerBuf = nil
+				}
+				return 0, err
 			}
-			n = copy(b, body)
-			if len(body) > n {
-				ho.buf = ho.headerBuf
-				ho.headerBuf = nil
-				ho.offset = idx + 4 + n
-			} else {
-				// headerBuf is append-grown heap storage, never pooled.
-				ho.headerBuf = nil
-			}
-			return n, nil
 		}
 	}
 	return ho.Conn.Read(b)

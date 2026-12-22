@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -19,8 +20,10 @@ type Conn struct {
 	udp        bool
 	packetAddr bool
 
-	onceRead  bool
-	onceWrite bool
+	onceRead    bool
+	onceWrite   bool
+	writeBroken bool
+	writeMu     sync.Mutex
 }
 
 func ReadResponse(conn net.Conn) error {
@@ -94,6 +97,11 @@ func WriteStreamRequest(buf *pool.PooledBuffer, streamRequest *StreamRequest) er
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeBroken {
+		return 0, net.ErrClosed
+	}
 	if !c.onceWrite {
 		buf := pool.NewPooledBuffer()
 		defer buf.Reset()
@@ -103,12 +111,22 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			PacketAddr:  c.packetAddr,
 		})
 		if err != nil {
-			return
+			return 0, err
+		}
+		hdrLen := buf.Len()
+		buf.Write(b)
+		written, werr := c.Conn.Write(buf.Bytes())
+		if werr != nil {
+			if written > 0 {
+				c.writeBroken = true
+			}
+			if written > hdrLen {
+				return written - hdrLen, werr
+			}
+			return 0, werr
 		}
 		c.onceWrite = true
-		buf.Write(b)
-		_, err = c.Conn.Write(buf.Bytes())
-		return len(b), err
+		return len(b), nil
 	}
 	return c.Conn.Write(b)
 }

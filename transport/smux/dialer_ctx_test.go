@@ -9,15 +9,19 @@ import (
 )
 
 // failingDialer models an unreachable node: every session dial fails at once.
-type failingDialer struct{}
+type failingDialer struct {
+	calls int
+}
 
-func (failingDialer) Alive() bool       { return true }
-func (failingDialer) Connect() error    { return nil }
-func (failingDialer) Disconnect() error { return nil }
-func (failingDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+func (*failingDialer) Alive() bool       { return true }
+func (*failingDialer) Connect() error    { return nil }
+func (*failingDialer) Disconnect() error { return nil }
+func (f *failingDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	f.calls++
 	return nil, errors.New("node unreachable")
 }
-func (failingDialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
+func (f *failingDialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
+	f.calls++
 	return nil, errors.New("node unreachable")
 }
 
@@ -54,24 +58,30 @@ func dialWithWatchdog(t *testing.T, s *Smux, ctx context.Context) error {
 
 var errDialDidNotReturn = errors.New("DialContext did not return")
 
-// TestDialContextHonoursContextWhenEverySessionDialFails pins netproxy.Dialer's
-// contract — "Must return while the context is cancelled. Otherwise, everything
-// will be blocked." — for the retry loop in getSession. Every session dial
-// failing (node unreachable) used to loop forever without re-checking ctx, so
-// DialContext never returned: the connectivity check that calls it never
-// finished (hence no per-network-type log lines and never alive), and any real
-// caller hung instead of getting a timeout.
+// TestDialContextHonoursContextWhenEverySessionDialFails verifies that when
+// session dialing fails, DialContext returns the dial error promptly without
+// spinning in a tight retry loop, and honours an already-cancelled context.
 func TestDialContextHonoursContextWhenEverySessionDialFails(t *testing.T) {
-	s := &Smux{Dialer: failingDialer{}}
+	fd := &failingDialer{}
+	s := &Smux{Dialer: fd}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
 	err := dialWithWatchdog(t, s, ctx)
 	if errors.Is(err, errDialDidNotReturn) {
-		t.Fatal("DialContext never returned although every dial failed and the context expired")
+		t.Fatal("DialContext never returned although every dial failed")
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("DialContext returned %v, want context.DeadlineExceeded", err)
+	if err == nil {
+		t.Fatal("DialContext returned nil error on failingDialer")
+	}
+	if fd.calls != 1 {
+		t.Fatalf("failingDialer called %d times, want 1 (no tight spin)", fd.calls)
+	}
+
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := dialWithWatchdog(t, s, cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DialContext on cancelled ctx returned %v, want context.Canceled", err)
 	}
 }
 

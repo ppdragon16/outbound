@@ -153,11 +153,11 @@ func fragWriteNative(quicConn quic.Connection, connId, pktId uint16, addr netip.
 // to avoid per-fragment global pool round-trips.
 func fragWriteNativeInto(quicConn quic.Connection, scratch []byte, connId, pktId uint16, addr netip.AddrPort, fullPayload []byte, fragSize int) error {
 	if fragSize <= 0 {
-		return &quic.DatagramTooLargeError{MaxDataLen: 0}
+		return netproxy.DatagramDropped(&quic.DatagramTooLargeError{MaxDataLen: 0})
 	}
 	numFrags := (len(fullPayload) + fragSize - 1) / fragSize
 	if numFrags > 255 {
-		return &quic.DatagramTooLargeError{MaxDataLen: int64(fragSize)}
+		return netproxy.DatagramDropped(&quic.DatagramTooLargeError{MaxDataLen: int64(fragSize)})
 	}
 	useScratch := len(scratch) >= PacketOverHead+fragSize
 	off := 0

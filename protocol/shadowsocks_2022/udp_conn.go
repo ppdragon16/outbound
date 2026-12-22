@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,7 @@ type UdpConn struct {
 	bloom          *disk_bloom.FilterGroup
 
 	writeCipher       cipher.AEAD
+	lastReadMu        sync.Mutex
 	lastReadCipher    cipher.AEAD
 	lastReadSessionID [8]byte
 }
@@ -181,7 +183,7 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		return 0, netip.AddrPort{}, err
 	}
 	if n < 16+c.cipherConf.TagLen {
-		return 0, netip.AddrPort{}, errors.New("short packet")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("short packet"))
 	}
 
 	// Get SessionID from Separate Header
@@ -189,44 +191,55 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	sessionID := wireBuf[:8]
 	nonce := wireBuf[4:16]
 
-	// Payload (AEAD)
+	// Payload (AEAD): read cache under lastReadMu and only update it AFTER
+	// AEAD authentication succeeds so spoofed packets cannot poison the cache
+	// and concurrent reads cannot data-race on lastReadSessionID/lastReadCipher.
 	var ciph cipher.AEAD
-	if bytes.Equal(sessionID, c.lastReadSessionID[:]) && c.lastReadCipher != nil {
+	var cacheHit bool
+	c.lastReadMu.Lock()
+	if c.lastReadCipher != nil && bytes.Equal(sessionID, c.lastReadSessionID[:]) {
 		ciph = c.lastReadCipher
-	} else {
+		cacheHit = true
+	}
+	c.lastReadMu.Unlock()
+	if !cacheHit {
 		ciph, err = CreateCipher(c.uPSK, sessionID, c.cipherConf)
 		if err != nil {
-			return 0, netip.AddrPort{}, err
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 		}
-		copy(c.lastReadSessionID[:], sessionID)
-		c.lastReadCipher = ciph
 	}
 
 	// Decrypt Message in-place
 	decrypted, err := ciph.Open(wireBuf[16:16], nonce, wireBuf[16:n], nil)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
+	}
+	if !cacheHit {
+		c.lastReadMu.Lock()
+		copy(c.lastReadSessionID[:], sessionID)
+		c.lastReadCipher = ciph
+		c.lastReadMu.Unlock()
 	}
 
 	// Message header must contain at least type(1) + time(8) + paddingLen(2)
 	if len(decrypted) < 19 {
-		return 0, netip.AddrPort{}, errors.New("decrypted message too short")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("decrypted message too short"))
 	}
 
 	if decrypted[0] != HeaderTypeServerStream {
-		return 0, netip.AddrPort{}, fmt.Errorf("unexpected header type: %d", decrypted[0])
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("unexpected header type: %d", decrypted[0]))
 	}
 
 	// Timestamp
 	ts := binary.BigEndian.Uint64(decrypted[1:9])
 	if !timestampInWindow(ts, time.Now()) {
-		return 0, netip.AddrPort{}, protocol.ErrReplayAttack
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(protocol.ErrReplayAttack)
 	}
 
 	// SIP022 §3.2.2: verify the echoed 8-byte client_session_id binds this
 	// server packet to our client session.
 	if !bytes.Equal(decrypted[9:17], c.sessionID[:]) {
-		return 0, netip.AddrPort{}, protocol.ErrFailAuth
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(protocol.ErrFailAuth)
 	}
 
 	// Padding length follows client_session_id (bytes 17..19).
@@ -234,7 +247,7 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 
 	// ATYP + ADDR + PORT
 	if len(decrypted) < offset+1 {
-		return 0, netip.AddrPort{}, errors.New("malformed address field")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("malformed address field"))
 	}
 
 	atyp := socks5.AddressType(decrypted[offset])
@@ -244,20 +257,20 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	switch atyp {
 	case socks5.AddressTypeIPv4:
 		if len(decrypted) < offset+7 {
-			return 0, netip.AddrPort{}, io.ErrUnexpectedEOF
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrUnexpectedEOF)
 		}
 		// Uses array pointer to avoid escape to heap
 		ipAddr = netip.AddrFrom4(*(*[4]byte)(decrypted[offset+1 : offset+5]))
 		addrFieldLen = 1 + 4 + 2
 	case socks5.AddressTypeIPv6:
 		if len(decrypted) < offset+19 {
-			return 0, netip.AddrPort{}, io.ErrUnexpectedEOF
+			return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrUnexpectedEOF)
 		}
 		// Uses array pointer to avoid escape to heap
 		ipAddr = netip.AddrFrom16(*(*[16]byte)(decrypted[offset+1 : offset+17]))
 		addrFieldLen = 1 + 16 + 2
 	default:
-		return 0, netip.AddrPort{}, fmt.Errorf("unsupported atyp: %v", atyp)
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("unsupported atyp: %v", atyp))
 	}
 
 	port := binary.BigEndian.Uint16(decrypted[offset+addrFieldLen-2 : offset+addrFieldLen])

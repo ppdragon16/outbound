@@ -252,14 +252,40 @@ func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 	err = u.WritePacket(buf, msg)
 	errTooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err)
 	if ok {
+		maxLen := int(errTooLarge.MaxDataLen)
 		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
-		fMsgs, fragErr := frag.FragUDPMessage(msg, int(errTooLarge.MaxDataLen))
+		fMsgs, fragErr := frag.FragUDPMessage(msg, maxLen)
 		if fragErr != nil {
-			return 0, oops.Wrapf(fragErr, "failed to fragment datagram")
+			return 0, netproxy.DatagramDropped(oops.Wrapf(fragErr, "failed to fragment datagram"))
 		}
-		for _, fMsg := range fMsgs {
+		for i, fMsg := range fMsgs {
 			err := u.WritePacket(buf, fMsg)
 			if err != nil {
+				// If the initial DatagramTooLargeError came from our 4096B
+				// scratch buffer (msg.Serialize < 0), fMsgs[0] can still exceed
+				// the real QUIC path MTU. Re-fragment once using the smaller
+				// QUIC MaxDataLen with a fresh PacketID.
+				if i == 0 {
+					if errTooLarge2, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok && int(errTooLarge2.MaxDataLen) < maxLen {
+						msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+						fMsgs2, fragErr2 := frag.FragUDPMessage(msg, int(errTooLarge2.MaxDataLen))
+						if fragErr2 != nil {
+							return 0, netproxy.DatagramDropped(oops.Wrapf(fragErr2, "failed to fragment datagram"))
+						}
+						for _, fMsg2 := range fMsgs2 {
+							if err2 := u.WritePacket(buf, fMsg2); err2 != nil {
+								if _, ok := errors.AsType[*quic.DatagramTooLargeError](err2); ok {
+									return 0, netproxy.DatagramDropped(oops.Wrapf(err2, "failed to send fragment"))
+								}
+								return 0, oops.Wrapf(err2, "failed to send fragment")
+							}
+						}
+						return len(b), nil
+					}
+				}
+				if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+					return 0, netproxy.DatagramDropped(oops.Wrapf(err, "failed to send fragment"))
+				}
 				return 0, oops.Wrapf(err, "failed to send fragment")
 			}
 		}

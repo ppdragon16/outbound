@@ -2,6 +2,7 @@ package ws
 
 import (
 	"io"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/outbound/pkg/oops"
@@ -10,7 +11,9 @@ import (
 
 type conn struct {
 	*websocket.Conn
-	reader io.Reader
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+	reader  io.Reader
 }
 
 func newConn(wsc *websocket.Conn) *conn {
@@ -20,6 +23,8 @@ func newConn(wsc *websocket.Conn) *conn {
 }
 
 func (c *conn) Read(b []byte) (n int, err error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	for {
 		if c.reader == nil {
 			_, r, err := c.Conn.NextReader()
@@ -41,6 +46,8 @@ func (c *conn) Read(b []byte) (n int, err error) {
 }
 
 func (c *conn) Write(b []byte) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if err = c.Conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
 		return 0, err
 	}

@@ -130,7 +130,7 @@ func (s *session) newDirectConn(addr string) (*sessionConn, error) {
 	}
 	// Clear any stale deadline left by another goroutine before
 	// session re-entry.
-	_ = s.conn.SetDeadline(time.Time{})
+	s.clearDeadlines()
 
 	tgtAddr, err := socks.ParseAddr(addr)
 	if err != nil {
@@ -165,11 +165,14 @@ func (s *session) newDirectConn(addr string) (*sessionConn, error) {
 }
 
 func (c *sessionConn) Read(b []byte) (n int, err error) {
-	// Any transport error (EOF excepted) leaves the frame stream at an
-	// untrusted position: record it once, here, instead of at every error
-	// return below. Close uses this to keep the session out of the pool.
+	// Any transport error — including an underlying transport io.EOF when no
+	// cmdFIN or cmdSYNACK refusal was received — leaves the session dead or
+	// at an untrusted frame position. Only explicit protocol-level EOFs set
+	// cleanEOF = true; everything else flags readHadError so Close destroys
+	// the session instead of returning a dead TLS conn to idleSessions.
+	cleanEOF := false
 	defer func() {
-		if err != nil && err != io.EOF && !errors.Is(err, ErrStreamRefused) {
+		if err != nil && !cleanEOF && !errors.Is(err, ErrStreamRefused) {
 			c.readHadError.Store(true)
 		}
 	}()
@@ -191,6 +194,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	if c.eof {
+		cleanEOF = true
 		return 0, io.EOF
 	}
 	// Resume the unread tail of an oversized payload left on the TCP stream
@@ -258,6 +262,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 		case cmdFIN:
 			if sid == c.id {
 				c.eof = true
+				cleanEOF = true
 				return 0, io.EOF
 			}
 		case cmdHeartRequest:
@@ -294,6 +299,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 					if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 						logger.Logger.Debugf("anytls: server refused stream: %s", msg)
 					}
+					cleanEOF = true
 					return 0, io.EOF
 				}
 				pool.PutBuffer(buf)
@@ -378,7 +384,9 @@ func (c *sessionConn) Close() error {
 		// eviction or mutate c.conn once the session returns to the pool.
 		c.ctrlMu.Lock()
 		c.dead.Store(true)
-		_ = c.conn.SetDeadline(time.Now())
+		now := time.Now()
+		_ = c.conn.SetReadDeadline(now)
+		_ = c.session.setUserWriteDeadline(now)
 		c.ctrlMu.Unlock()
 
 		c.readMu.Lock()
@@ -540,7 +548,7 @@ func (c *sessionConn) SetWriteDeadline(t time.Time) error {
 	if c.dead.Load() {
 		return net.ErrClosed
 	}
-	return c.conn.SetWriteDeadline(t)
+	return c.session.setUserWriteDeadline(t)
 }
 
 // discard skips a payload. An interrupted discard loses bytes that have no

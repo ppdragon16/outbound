@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -297,10 +298,10 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 		if err != nil {
 			return err
 		}
-		go func(stream quic.ReceiveStream) (err error) {
+		go func(stream quic.ReceiveStream) {
 			var assocId uint16
+			var err error
 			defer func() {
-				t.deferQuicConn(quicConn, err)
 				if err != nil && assocId != 0 {
 					if val, loaded := t.udpIncomingPacketsMap.LoadAndDelete(assocId); loaded {
 						val.(*Packets).Close()
@@ -316,7 +317,7 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 			}()
 			var headBuf [2]byte
 			if _, err = io.ReadFull(reader, headBuf[:]); err != nil {
-				return err
+				return
 			}
 			commandHead := CommandHead{
 				VER:  headBuf[0],
@@ -343,7 +344,6 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 					packet.Release()
 				}
 			}
-			return nil
 		}(stream)
 	}
 }
@@ -390,14 +390,20 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 }
 
 func (t *clientImpl) deferQuicConn(quicConn quic.Connection, err error) {
-	if err == nil || errors.Is(err, common.ErrTooManyOpenStreams) {
+	if err == nil ||
+		errors.Is(err, common.ErrTooManyOpenStreams) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, context.Canceled) {
 		return
 	}
+	var datagramDropped *netproxy.ErrDatagramDropped
 	var streamLimitErr *quic.StreamLimitReachedError
 	var streamLimitVal quic.StreamLimitReachedError
 	var streamErr *quic.StreamError
 	var dgramTooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &streamLimitErr) || errors.As(err, &streamLimitVal) ||
+	if errors.As(err, &datagramDropped) ||
+		errors.As(err, &streamLimitErr) || errors.As(err, &streamLimitVal) ||
 		errors.As(err, &streamErr) || errors.As(err, &dgramTooLarge) {
 		return
 	}
