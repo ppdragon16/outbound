@@ -287,7 +287,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("masque: dial udp: %w", err)
 		}
-		udpAddr, err := direct.ResolveUDPAddr(c.addr)
+		udpAddr, err := direct.ResolveUDPAddrContext(ctx, c.addr)
 		if err != nil {
 			_ = pconn.Close()
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
@@ -313,7 +313,7 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		// Resolve the proxy ourselves instead of leaving it to quic.DialAddr,
 		// so the lookup uses the dae mark and the configured fallback resolver
 		// (and the QUIC dial gets an IPv4-first address, as before).
-		udpAddr, err := direct.ResolveUDPAddr(c.addr)
+		udpAddr, err := direct.ResolveUDPAddrContext(ctx, c.addr)
 		if err != nil {
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}

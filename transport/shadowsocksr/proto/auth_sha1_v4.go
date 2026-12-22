@@ -21,6 +21,7 @@ type authSHA1v4 struct {
 	hasSentHeader bool
 	encodeBuf     bytes.Buffer
 	decodeBuf     bytes.Buffer
+	packScratch   []byte
 }
 
 func NewAuthSHA1v4() IProtocol {
@@ -58,7 +59,10 @@ func (a *authSHA1v4) packData(data []byte) (outData []byte) {
 	}
 
 	outLength := randLength + dataLength + 8
-	outData = make([]byte, outLength)
+	if cap(a.packScratch) < outLength {
+		a.packScratch = make([]byte, outLength)
+	}
+	outData = a.packScratch[:outLength]
 	// 0~1, out length
 	binary.BigEndian.PutUint16(outData[0:2], uint16(outLength&0xFFFF))
 	// 2~3, crc of out length

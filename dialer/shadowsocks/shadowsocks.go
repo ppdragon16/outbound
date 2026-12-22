@@ -194,7 +194,10 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 	// try to parse the ss:// link, if it fails, base64 decode first
 	if v, ok = parse(content); !ok {
 		// 进行base64解码，并unmarshal到VmessInfo上
-		t := content[5:]
+		_, t, hasScheme := strings.Cut(content, "://")
+		if !hasScheme {
+			return nil, fmt.Errorf("%w: unrecognized ss address", dialer.InvalidParameterErr)
+		}
 		var l, r string
 		if ind := strings.Index(t, "#"); ind > -1 {
 			l = t[:ind]

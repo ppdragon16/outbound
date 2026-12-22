@@ -79,10 +79,6 @@ func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err er
 func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if len(b) == 0 {
-		_, err = c.Conn.Write(nil)
-		return 0, err
-	}
 	if len(b) > math.MaxUint16 {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}

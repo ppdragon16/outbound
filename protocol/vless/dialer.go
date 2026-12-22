@@ -118,7 +118,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 		}
 		conn = encConn
 
-		vConn, err := NewConn(conn, Metadata{
+		vConn, err := NewConnContext(ctx, conn, Metadata{
 			Metadata: vmess.Metadata{
 				Metadata: mdata,
 				Network:  network,
@@ -179,7 +179,7 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	}
 	conn = encConn
 
-	vConn, err := NewConn(conn, Metadata{
+	vConn, err := NewConnContext(ctx, conn, Metadata{
 		Metadata: vmess.Metadata{
 			Metadata: mdata,
 			Network:  "udp",

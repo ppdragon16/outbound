@@ -30,6 +30,8 @@ type authChainA struct {
 	randomServer crypto.Shift128plusContext
 	recvInfo
 	encodeBuf      bytes.Buffer
+	packScratch    []byte
+	decScratch     []byte
 	tcpMss         atomic.Int32
 	cipher         *ciphers.StreamCipher
 	hasSentHeader  bool
@@ -165,7 +167,13 @@ func (a *authChainA) packData(outData []byte, data []byte, randLength int) {
 	}
 
 	keyLen := a.userKeyLen + 4
-	key := make([]byte, keyLen)
+	var keyStack [64]byte
+	var key []byte
+	if keyLen <= len(keyStack) {
+		key = keyStack[:keyLen]
+	} else {
+		key = make([]byte, keyLen)
+	}
 	copy(key, a.userKey)
 	a.chunkID++
 	binary.LittleEndian.PutUint32(key[a.userKeyLen:], a.chunkID)
@@ -339,7 +347,10 @@ func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
 	}
 	for dataLength > unitSize {
 		dataLen, randLength := a.packedDataLen(plainData[offset : offset+unitSize])
-		b := make([]byte, dataLen)
+		if cap(a.packScratch) < dataLen {
+			a.packScratch = make([]byte, dataLen)
+		}
+		b := a.packScratch[:dataLen]
 		a.packData(b, plainData[offset:offset+unitSize], randLength)
 		a.encodeBuf.Write(b)
 		dataLength -= unitSize
@@ -347,7 +358,10 @@ func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
 	}
 	if dataLength > 0 {
 		dataLen, randLength := a.packedDataLen(plainData[offset:])
-		b := make([]byte, dataLen)
+		if cap(a.packScratch) < dataLen {
+			a.packScratch = make([]byte, dataLen)
+		}
+		b := a.packScratch[:dataLen]
 		a.packData(b, plainData[offset:], randLength)
 		a.encodeBuf.Write(b)
 	}
@@ -356,7 +370,17 @@ func (a *authChainA) Encode(plainData []byte) (outData []byte, err error) {
 
 func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error) {
 	a.buffer.Reset()
-	key := make([]byte, len(a.userKey)+4)
+	if a.cipher == nil || len(a.lastServerHash) < 16 {
+		return nil, 0, ErrAuthChainDataLengthError
+	}
+	keyLen := len(a.userKey) + 4
+	var keyStack [64]byte
+	var key []byte
+	if keyLen <= len(keyStack) {
+		key = keyStack[:keyLen]
+	} else {
+		key = make([]byte, keyLen)
+	}
 	readlenth := 0
 	copy(key, a.userKey)
 	for len(plainData) > 4 {
@@ -385,7 +409,10 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 		if dataPos+dataLen > length-2 {
 			return nil, 0, ErrAuthChainDataLengthError
 		}
-		b := make([]byte, dataLen)
+		if cap(a.decScratch) < dataLen {
+			a.decScratch = make([]byte, dataLen)
+		}
+		b := a.decScratch[:dataLen]
 		a.cipher.Decrypt(b, plainData[dataPos:dataPos+dataLen])
 		a.buffer.Write(b)
 		if a.recvID == 1 {

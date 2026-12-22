@@ -176,6 +176,12 @@ func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, 
 	return flow, nil
 }
 
+type masqueWriteReq struct {
+	flow *udpFlow
+	buf  []byte
+	res  chan error
+}
+
 // packetConn multiplexes UDP targets onto CONNECT-UDP streams of the shared
 // H3 connection.
 type packetConn struct {
@@ -194,13 +200,40 @@ type packetConn struct {
 	writeDeadline atomic.Int64
 
 	// Write path state, guarded by writeMu: the reusable context-id buffer,
-	// one timer and one result channel, so a write carrying a deadline does
-	// not allocate. Only one WriteTo runs at a time (the deadline machinery
-	// assumes it).
+	// one timer, one result channel, and a lazily-started persistent writer
+	// goroutine so deadlined UDP sends never spawn a goroutine per datagram.
 	writeMu sync.Mutex
 	wbuf    []byte
 	wtimer  *time.Timer
 	wres    chan error
+	wreqCh  chan masqueWriteReq
+}
+
+func (pc *packetConn) ensureWriterLocked() (chan masqueWriteReq, error) {
+	if pc.wreqCh != nil {
+		return pc.wreqCh, nil
+	}
+	pc.mu.Lock()
+	if pc.closed {
+		pc.mu.Unlock()
+		return nil, errMasqueClosed
+	}
+	pc.flowWG.Add(1)
+	pc.mu.Unlock()
+	ch := make(chan masqueWriteReq)
+	pc.wreqCh = ch
+	go func() {
+		defer pc.flowWG.Done()
+		for {
+			select {
+			case req := <-ch:
+				req.res <- req.flow.str.SendDatagram(req.buf)
+			case <-pc.ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch, nil
 }
 
 var _ net.PacketConn = (*packetConn)(nil)
@@ -332,12 +365,19 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	pc.wbuf = append(pc.wbuf[:0], 0)
 	pc.wbuf = append(pc.wbuf, p...)
 
-	var timeout <-chan time.Time
-	var res chan error
-	if d := pc.writeDeadline.Load(); d != 0 {
+	// Send without a deadline inline; with one, dispatch to the persistent
+	// per-conn writer goroutine and race against the deadline.
+	var sendErr error
+	if d := pc.writeDeadline.Load(); d == 0 {
+		sendErr = flow.str.SendDatagram(pc.wbuf)
+	} else {
 		rem := time.Duration(d - time.Now().UnixNano())
 		if rem <= 0 {
 			return 0, os.ErrDeadlineExceeded
+		}
+		reqCh, werr := pc.ensureWriterLocked()
+		if werr != nil {
+			return 0, werr
 		}
 		if pc.wtimer == nil {
 			pc.wtimer = time.NewTimer(rem)
@@ -345,39 +385,33 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 			stopAndDrain(pc.wtimer)
 			pc.wtimer.Reset(rem)
 		}
-		timeout = pc.wtimer.C
+		timeout := pc.wtimer.C
 		defer stopAndDrain(pc.wtimer)
 		if pc.wres == nil {
 			pc.wres = make(chan error, 1)
 		}
-		res = pc.wres
-		// Pass wbuf and res by value so abandoning on timeout (which nils
-		// pc.wbuf and pc.wres) never races with or receives stale errors from
-		// the in-flight sender goroutine.
-		buf := pc.wbuf
-		go func(buf []byte, res chan<- error) { res <- flow.str.SendDatagram(buf) }(buf, res)
-	}
-
-	// Send without a deadline inline; with one, race the send against the
-	// deadline. (A plain select-with-default here would fall through
-	// immediately and silently drop the datagram.)
-	var sendErr error
-	if timeout == nil {
-		sendErr = flow.str.SendDatagram(pc.wbuf)
-	} else {
+		res := pc.wres
+		req := masqueWriteReq{flow: flow, buf: pc.wbuf, res: res}
 		select {
-		case err := <-res:
-			sendErr = err
+		case reqCh <- req:
+			select {
+			case err := <-res:
+				sendErr = err
+			case <-timeout:
+				sendErr = os.ErrDeadlineExceeded
+				// The writer goroutine still owns buf and res; force the next
+				// write onto fresh allocations instead of racing them.
+				pc.wbuf = nil
+				pc.wres = nil
+			case <-pc.ctx.Done():
+				sendErr = errMasqueClosed
+				pc.wbuf = nil
+				pc.wres = nil
+			}
 		case <-timeout:
 			sendErr = os.ErrDeadlineExceeded
-			// The abandoned sender still owns buf and res; force the next
-			// write onto fresh allocations instead of racing them.
-			pc.wbuf = nil
-			pc.wres = nil
 		case <-pc.ctx.Done():
 			sendErr = errMasqueClosed
-			pc.wbuf = nil
-			pc.wres = nil
 		}
 	}
 	if sendErr == nil {

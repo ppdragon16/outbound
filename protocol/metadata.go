@@ -123,6 +123,9 @@ func ParseMetadata(tgt string) (mdata Metadata, err error) {
 	var typ MetadataType
 	var cachedAddr netip.Addr
 	if err != nil {
+		if len(host) == 0 || len(host) > 255 {
+			return mdata, fmt.Errorf("invalid domain name length: %d", len(host))
+		}
 		typ = MetadataTypeDomain
 	} else if tgtIP.Is4() {
 		typ = MetadataTypeIPv4

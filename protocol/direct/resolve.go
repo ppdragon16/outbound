@@ -60,7 +60,13 @@ func ResolveUDPAddrsContext(ctx context.Context, address string) ([]net.Addr, er
 // ResolveUDPAddr resolves address (host:port) to a single UDP address, IPv4
 // first.
 func ResolveUDPAddr(address string) (*net.UDPAddr, error) {
-	addrs, err := ResolveUDPAddrs(address)
+	return ResolveUDPAddrContext(context.Background(), address)
+}
+
+// ResolveUDPAddrContext resolves address (host:port) to a single UDP address,
+// IPv4 first, honouring ctx.
+func ResolveUDPAddrContext(ctx context.Context, address string) (*net.UDPAddr, error) {
+	addrs, err := ResolveUDPAddrsContext(ctx, address)
 	if err != nil {
 		return nil, err
 	}

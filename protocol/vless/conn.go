@@ -4,6 +4,7 @@
 package vless
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -84,6 +85,10 @@ func (c *Conn) Close() error {
 }
 
 func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err error) {
+	return NewConnContext(context.Background(), conn, metadata, cmdKey)
+}
+
+func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err error) {
 
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
 	key := make([]byte, len(cmdKey))
@@ -95,7 +100,7 @@ func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err erro
 	}
 	c.readWrapper = netproxy.ReadWrapper{ReadFunc: c.read}
 	if metadata.Network == "udp" && metadata.Flow != XRV {
-		proxyAddrIp, err := common.ResolveUDPAddr(net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
+		proxyAddrIp, err := common.ResolveUDPAddrContext(ctx, net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
 		if err != nil {
 			return nil, err
 		}

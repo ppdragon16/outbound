@@ -423,7 +423,7 @@ func parseAddrPortBytes(b []byte) (netip.AddrPort, error) {
 		for end < len(ipBytes) && ipBytes[end] != '.' {
 			end++
 		}
-		if end == start {
+		if end == start || (i < 3 && end == len(ipBytes)) || (i == 3 && end != len(ipBytes)) {
 			return netip.AddrPort{}, fmt.Errorf("malformed ipv4 address: %s", string(b))
 		}
 		val, err := parseUint8(ipBytes[start:end])
@@ -437,25 +437,37 @@ func parseAddrPortBytes(b []byte) (netip.AddrPort, error) {
 }
 
 func parseUint16(b []byte) (uint16, error) {
-	var n uint16
+	if len(b) == 0 {
+		return 0, fmt.Errorf("invalid port: empty")
+	}
+	var n uint32
 	for _, c := range b {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid port: %s", string(b))
 		}
-		n = n*10 + uint16(c-'0')
+		n = n*10 + uint32(c-'0')
+		if n > 0xffff {
+			return 0, fmt.Errorf("port out of range: %s", string(b))
+		}
 	}
-	return n, nil
+	return uint16(n), nil
 }
 
 func parseUint8(b []byte) (byte, error) {
-	var n byte
+	if len(b) == 0 {
+		return 0, fmt.Errorf("invalid number: empty")
+	}
+	var n uint32
 	for _, c := range b {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid number: %s", string(b))
 		}
-		n = n*10 + byte(c-'0')
+		n = n*10 + uint32(c-'0')
+		if n > 0xff {
+			return 0, fmt.Errorf("number out of range: %s", string(b))
+		}
 	}
-	return n, nil
+	return byte(n), nil
 }
 
 func ParseUDPMessage(msg []byte, m *UDPMessage) error {

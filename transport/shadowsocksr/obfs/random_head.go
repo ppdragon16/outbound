@@ -77,5 +77,5 @@ func (r *randomHead) Decode(data []byte) (decodedData []byte, needSendBack bool,
 		return data, false, nil
 	}
 	r.rawTransReceived = true
-	return data, true, nil
+	return nil, true, nil
 }

@@ -126,7 +126,10 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 		}
 		return v, true
 	}
-	content := u[6:]
+	_, content, hasScheme := strings.Cut(u, "://")
+	if !hasScheme {
+		return nil, fmt.Errorf("%w: unrecognized ssr address", dialer.InvalidParameterErr)
+	}
 	var (
 		info ShadowsocksR
 		ok   bool

@@ -41,6 +41,7 @@ type authAES128 struct {
 	*ServerInfo
 	recvInfo
 	encodeBuf     bytes.Buffer
+	packScratch   []byte
 	data          *AuthData
 	hasSentHeader bool
 	packID        uint32
@@ -86,11 +87,21 @@ func (a *authAES128) packData(data []byte) (outData []byte) {
 	}
 
 	outLength := randLength + dataLength + 8
-	outData = make([]byte, outLength)
+	if cap(a.packScratch) < outLength {
+		a.packScratch = make([]byte, outLength)
+	}
+	outData = a.packScratch[:outLength]
 	// 0~1, out length
 	binary.LittleEndian.PutUint16(outData[0:], uint16(outLength&0xFFFF))
 	// 2~3, hmac
-	key := make([]byte, len(a.userKey)+4)
+	keyLen := len(a.userKey) + 4
+	var keyStack [64]byte
+	var key []byte
+	if keyLen <= len(keyStack) {
+		key = keyStack[:keyLen]
+	} else {
+		key = make([]byte, keyLen)
+	}
 	copy(key, a.userKey)
 	binary.LittleEndian.PutUint32(key[len(key)-4:], a.packID)
 	h := a.hmac(key, outData[0:2])
@@ -244,7 +255,14 @@ func (a *authAES128) Decode(plainData []byte) ([]byte, int, error) {
 	a.buffer.Reset()
 	plainLength := len(plainData)
 	readlenth := 0
-	key := make([]byte, len(a.userKey)+4)
+	keyLen := len(a.userKey) + 4
+	var keyStack [64]byte
+	var key []byte
+	if keyLen <= len(keyStack) {
+		key = keyStack[:keyLen]
+	} else {
+		key = make([]byte, keyLen)
+	}
 	copy(key, a.userKey)
 	for plainLength > 4 {
 		binary.LittleEndian.PutUint32(key[len(key)-4:], a.recvID)

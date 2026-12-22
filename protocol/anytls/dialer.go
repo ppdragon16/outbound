@@ -101,6 +101,13 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var serverName string
+	var insecureSkipVerify bool
+	if header.TlsConfig != nil {
+		serverName = header.TlsConfig.ServerName
+		insecureSkipVerify = header.TlsConfig.InsecureSkipVerify
+	}
+
 	d := &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: ParentDialer,
@@ -108,8 +115,8 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		proxyAddress: header.ProxyAddress,
 		key:          sum[:],
 		tlsConfig: &utls.Config{
-			ServerName:         header.TlsConfig.ServerName,
-			InsecureSkipVerify: header.TlsConfig.InsecureSkipVerify,
+			ServerName:         serverName,
+			InsecureSkipVerify: insecureSkipVerify,
 			// Only use X25519 for key exchange. The default includes
 			// X25519MLKEM768 which triggers expensive ML-KEM-768
 			// post-quantum key generation (~1184-byte key share and

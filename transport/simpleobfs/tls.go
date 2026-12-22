@@ -24,6 +24,7 @@ type TLSObfs struct {
 	net.Conn
 	server        string
 	remain        int
+	hdrOff        int
 	firstRequest  bool
 	firstResponse bool
 	rMu           sync.Mutex
@@ -40,38 +41,10 @@ func (to *TLSObfs) CloseWrite() error {
 	return nil
 }
 
-func (to *TLSObfs) read(b []byte, discardN int) (int, error) {
-	// Combine discardN prefix + 2-byte length into a single ReadFull (5B steady-state, 107B first response).
-	hdrLen := discardN + 2
-	if _, err := io.ReadFull(to.Conn, to.hdrBuf[:hdrLen]); err != nil {
-		return 0, err
-	}
-	length := int(binary.BigEndian.Uint16(to.hdrBuf[discardN:hdrLen]))
-	for {
-		if length == 0 {
-			// A zero-length record makes no progress; returning (0, nil)
-			// here would spin relay loops until the peer sends real data.
-			// Skip it and read the next 5-byte record header instead.
-			if _, err := io.ReadFull(to.Conn, to.hdrBuf[:5]); err != nil {
-				return 0, err
-			}
-			length = int(binary.BigEndian.Uint16(to.hdrBuf[3:5]))
-			continue
-		}
-		if length > len(b) {
-			n, err := to.Conn.Read(b)
-			to.remain = length - n
-			if err != nil {
-				return n, err
-			}
-			return n, nil
-		}
-
-		return io.ReadFull(to.Conn, b[:length])
-	}
-}
-
 func (to *TLSObfs) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
 	to.rMu.Lock()
 	defer to.rMu.Unlock()
 	if to.remain > 0 {
@@ -85,16 +58,43 @@ func (to *TLSObfs) Read(b []byte) (int, error) {
 		return n, err
 	}
 
-	if to.firstResponse {
-		// type + ver + lensize + 91 = 96
-		// type + ver + lensize + 1 = 6
-		// type + ver = 3
+	for {
+		// Combine prefix + 2-byte length into a single ReadFull (5B steady-state,
+		// 107B first response). Preserve hdrOff and firstResponse across short
+		// reads / read timeouts so a retry resumes cleanly without losing framing.
+		hdrLen := 5
+		if to.firstResponse {
+			// type + ver + lensize + 91 = 96
+			// type + ver + lensize + 1 = 6
+			// type + ver = 3; plus 2-byte length = 107
+			hdrLen = 107
+		}
+		if to.hdrOff < hdrLen {
+			n, err := io.ReadFull(to.Conn, to.hdrBuf[to.hdrOff:hdrLen])
+			to.hdrOff += n
+			if err != nil {
+				return 0, err
+			}
+		}
+		length := int(binary.BigEndian.Uint16(to.hdrBuf[hdrLen-2 : hdrLen]))
+		to.hdrOff = 0
 		to.firstResponse = false
-		return to.read(b, 105)
+		if length == 0 {
+			// A zero-length record makes no progress; skip it and read the
+			// next 5-byte record header instead.
+			continue
+		}
+		if length > len(b) {
+			n, err := to.Conn.Read(b)
+			to.remain = length - n
+			return n, err
+		}
+		n, err := io.ReadFull(to.Conn, b[:length])
+		if n < length {
+			to.remain = length - n
+		}
+		return n, err
 	}
-
-	// type + ver = 3
-	return to.read(b, 3)
 }
 func (to *TLSObfs) Write(b []byte) (int, error) {
 	to.wMu.Lock()
