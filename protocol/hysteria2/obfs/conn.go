@@ -8,6 +8,7 @@
 package obfs
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"net"
@@ -455,7 +456,7 @@ func (c *obfsPacketConnOOB) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oo
 	defer c.writeMutex.Unlock()
 
 	var wire []byte
-	segSize, segmented, err := udpSegmentSize(oob)
+	segSize, segOffset, segmented, err := udpSegmentInfo(oob)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -468,9 +469,9 @@ func (c *obfsPacketConnOOB) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oo
 		if wire, err = c.obfuscateSegments(b, segSize); err != nil {
 			return 0, 0, err
 		}
-		if oob, err = c.withUDPSegmentSize(oob, uint16(segSize+c.Obfs.Overhead())); err != nil {
-			return 0, 0, err
-		}
+		c.writeOOB = append(c.writeOOB[:0], oob...)
+		binary.NativeEndian.PutUint16(c.writeOOB[segOffset:segOffset+2], uint16(segSize+c.Obfs.Overhead()))
+		oob = c.writeOOB
 	} else if wire, err = c.obfuscatePacket(b); err != nil {
 		return 0, 0, err
 	}

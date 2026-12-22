@@ -27,12 +27,11 @@ type Conn struct {
 }
 
 func ReadResponse(conn net.Conn) error {
-	var status uint8
-	err := binary.Read(conn, binary.BigEndian, &status)
-	if err != nil {
+	var status [1]byte
+	if _, err := io.ReadFull(conn, status[:]); err != nil {
 		return err
 	}
-	if status == statusError {
+	if status[0] == statusError {
 		message, err := io.ReadAll(io.LimitReader(conn, 4096))
 		if err != nil {
 			return err
@@ -92,7 +91,9 @@ func WriteStreamRequest(buf *pool.PooledBuffer, streamRequest *StreamRequest) er
 	if streamRequest.PacketAddr {
 		flags |= flagAddr
 	}
-	binary.Write(buf, binary.BigEndian, flags)
+	var fb [2]byte
+	binary.BigEndian.PutUint16(fb[:], flags)
+	_, _ = buf.Write(fb[:])
 	return socks5.WriteAddr(streamRequest.Destination, buf)
 }
 

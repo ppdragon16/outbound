@@ -25,9 +25,14 @@ type Dialer struct {
 
 	EncryptMethod   string
 	EncryptPassword string
+	protoCipher     *ciphers.StreamCipher
 }
 
 func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
+	protoCipher, err := ciphers.NewStreamCipher(header.Cipher, header.Password)
+	if err != nil {
+		return nil, err
+	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
@@ -35,7 +40,15 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		addr:            header.ProxyAddress,
 		EncryptMethod:   header.Cipher,
 		EncryptPassword: header.Password,
+		protoCipher:     protoCipher,
 	}, nil
+}
+
+func (d *Dialer) newCipher() (*ciphers.StreamCipher, error) {
+	if d.protoCipher != nil {
+		return d.protoCipher.Clone(), nil
+	}
+	return ciphers.NewStreamCipher(d.EncryptMethod, d.EncryptPassword)
 }
 
 // Addr returns forwarder's address
@@ -74,7 +87,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			}
 		}
 
-		ciph, err := ciphers.NewStreamCipher(d.EncryptMethod, d.EncryptPassword)
+		ciph, err := d.newCipher()
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +107,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 }
 
 func (d *Dialer) DialTcpTransport(ctx context.Context, magicNetwork string) (net.Conn, error) {
-	ciph, err := ciphers.NewStreamCipher(d.EncryptMethod, d.EncryptPassword)
+	ciph, err := d.newCipher()
 	if err != nil {
 		return nil, err
 	}

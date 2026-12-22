@@ -107,17 +107,30 @@ func (c *UdpConn) Write(b []byte) (n int, err error) {
 	return c.writeTo(b, c.defaultAddr)
 }
 
+// InfoIVLen returns the stream cipher IV length needed for in-place transport writes.
+func (c *UdpConn) InfoIVLen() int {
+	return c.cipher.InfoIVLen()
+}
+
+// WriteTransportInPlace encrypts buf[ivLen:] in place (writing the random IV
+// into buf[:ivLen]) and sends buf as a single UDP datagram, avoiding an extra
+// pooled buffer and payload copy when the caller already owns the headroom.
+func (c *UdpConn) WriteTransportInPlace(buf []byte, ivLen int) error {
+	enc, err := c.cipher.NewEncryptor(buf)
+	if err != nil {
+		return err
+	}
+	enc.XORKeyStream(buf[ivLen:], buf[ivLen:])
+	_, err = c.PacketConn.WriteTo(buf, c.proxyAddr)
+	return err
+}
+
 func (c *UdpConn) WriteTransport(p []byte) (n int, err error) {
 	infoIvLen := c.cipher.InfoIVLen()
 	buf := pool.GetBuffer(infoIvLen + len(p))
 	defer pool.PutBuffer(buf)
-	enc, err := c.cipher.NewEncryptor(buf)
-	if err != nil {
-		return 0, err
-	}
 	copy(buf[infoIvLen:], p)
-	enc.XORKeyStream(buf[infoIvLen:], buf[infoIvLen:])
-	if _, err = c.PacketConn.WriteTo(buf, c.proxyAddr); err != nil {
+	if err = c.WriteTransportInPlace(buf, infoIvLen); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -128,27 +141,36 @@ func (c *UdpConn) Read(b []byte) (n int, err error) {
 	return n, err
 }
 
+// ReadTransportInPlace reads one UDP datagram into wireBuf, decrypts it in
+// place, and returns the plaintext slice aliasing wireBuf[ivLen:n].
+func (c *UdpConn) ReadTransportInPlace(wireBuf []byte) ([]byte, error) {
+	ivLen := c.cipher.InfoIVLen()
+	n, _, err := c.PacketConn.ReadFrom(wireBuf)
+	if err != nil {
+		return nil, err
+	}
+	if n < ivLen {
+		return nil, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
+	}
+	dec, err := c.cipher.NewDecryptor(wireBuf[:ivLen])
+	if err != nil {
+		return nil, netproxy.DatagramDropped(err)
+	}
+	data := wireBuf[ivLen:n]
+	dec.XORKeyStream(data, data)
+	return data, nil
+}
+
 func (c *UdpConn) ReadTransport(b []byte) (n int, err error) {
 	ivLen := c.cipher.InfoIVLen()
 	wireSize := min(len(b)+ivLen+1, 65535)
 	wireBuf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(wireBuf)
 
-	n, _, err = c.PacketConn.ReadFrom(wireBuf)
+	data, err := c.ReadTransportInPlace(wireBuf)
 	if err != nil {
 		return 0, err
 	}
-
-	if n < ivLen {
-		return 0, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
-	}
-	dec, err := c.cipher.NewDecryptor(wireBuf[:ivLen])
-	if err != nil {
-		return 0, netproxy.DatagramDropped(err)
-	}
-	data := wireBuf[ivLen:n]
-	dec.XORKeyStream(data, data)
-
 	if len(data) > len(b) {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}

@@ -240,7 +240,9 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		_, cerr := io.Copy(up, str)
+		buf := pool.GetBuffer(32 << 10)
+		defer pool.PutBuffer(buf)
+		_, cerr := io.CopyBuffer(up, str, buf)
 		if tc, isTCP := up.(*net.TCPConn); isTCP {
 			_ = tc.CloseWrite()
 		}
@@ -252,7 +254,9 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 			_ = up.Close()
 		}
 	}()
-	_, uerr := io.Copy(str, up)
+	downBuf := pool.GetBuffer(32 << 10)
+	_, uerr := io.CopyBuffer(str, up, downBuf)
+	pool.PutBuffer(downBuf)
 	// The upstream finished (or died): send the client a FIN.
 	_ = str.Close()
 	if uerr == nil {

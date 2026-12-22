@@ -9,6 +9,10 @@ package obfs
 // udpSegmentSize reports no UDP GSO request: UDP_SEGMENT is a Linux control
 // message, so a batched request never reaches this build and WriteMsgUDP
 // obfuscates its payload as one datagram.
+func udpSegmentInfo([]byte) (size, dataOffset int, present bool, err error) {
+	return 0, 0, false, nil
+}
+
 func udpSegmentSize([]byte) (size int, present bool, err error) {
 	return 0, false, nil
 }
