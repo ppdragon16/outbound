@@ -38,6 +38,7 @@ type TransportPacketConn struct {
 	masterKey       []byte
 	firstIv         []byte
 	mu              sync.Mutex
+	readMu          sync.Mutex
 
 	// readDeadline is the deadline installed by SetDeadline/SetReadDeadline.
 	// It is deliberately NOT armed on the shared UDP socket: that socket is
@@ -158,6 +159,8 @@ func (c *TransportPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 
 // ReadFromAddrPort reads a packet and returns the source address as netip.AddrPort.
 func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	wireSize := min(len(p)+CipherConf.SaltLen+CipherConf.TagLen+1, 65535)
 	buf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(buf)

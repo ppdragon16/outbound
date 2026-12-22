@@ -499,32 +499,40 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	// tcpConn.Read validates the status before handing over any data, and
 	// turns 0-RTT off if the proxy rejected the early data.
 	if !c.strictConnect {
-		str, err := c.openRequestStream(ctx)
-		if err != nil {
-			return nil, err
+		for attempt := 0; ; attempt++ {
+			str, err := c.openRequestStream(ctx)
+			if err != nil {
+				if attempt == 0 && ctx.Err() == nil && c.abandonEarlyData(err) {
+					continue
+				}
+				return nil, err
+			}
+			stop := context.AfterFunc(ctx, func() {
+				str.CancelRead(0)
+				str.CancelWrite(0)
+			})
+			err = str.SendRequestHeader(req())
+			stop()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				str.CancelRead(0)
+				str.CancelWrite(0)
+				return nil, ctxErr
+			}
+			if err != nil {
+				str.CancelRead(0)
+				str.CancelWrite(0)
+				if attempt == 0 && c.abandonEarlyData(err) {
+					continue
+				}
+				return nil, fmt.Errorf("masque: send CONNECT: %w", err)
+			}
+			return &tcpConn{
+				RequestStream: str,
+				localAddr:     &net.TCPAddr{},
+				remoteAddr:    &net.TCPAddr{},
+				cli:           c,
+			}, nil
 		}
-		stop := context.AfterFunc(ctx, func() {
-			str.CancelRead(0)
-			str.CancelWrite(0)
-		})
-		err = str.SendRequestHeader(req())
-		stop()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			str.CancelRead(0)
-			str.CancelWrite(0)
-			return nil, ctxErr
-		}
-		if err != nil {
-			str.CancelRead(0)
-			str.CancelWrite(0)
-			return nil, fmt.Errorf("masque: send CONNECT: %w", err)
-		}
-		return &tcpConn{
-			RequestStream: str,
-			localAddr:     &net.TCPAddr{},
-			remoteAddr:    &net.TCPAddr{},
-			cli:           c,
-		}, nil
 	}
 	str, rsp, err := c.openConnectStream(ctx, "CONNECT", req)
 	if err != nil {

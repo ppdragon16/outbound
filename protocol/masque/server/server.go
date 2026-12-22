@@ -207,7 +207,11 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("tcp target rejected", "target", r.Host, "err", err)
 		return
 	}
-	up, err := net.DialTimeout("tcp", target, dialTimeout)
+	dialCtx, dialCancel := context.WithTimeout(r.Context(), dialTimeout)
+	stopDialServer := context.AfterFunc(s.ctx, dialCancel)
+	up, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", target)
+	stopDialServer()
+	dialCancel()
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		s.log.Warn("tcp dial failed", "target", target, "err", err)
@@ -219,6 +223,13 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+
+	stopClose := context.AfterFunc(s.ctx, func() {
+		_ = up.Close()
+		str.CancelRead(0)
+		str.CancelWrite(0)
+	})
+	defer stopClose()
 
 	// Client half-close (a FIN on the stream) must become a TCP FIN, and a
 	// TCP FIN must finish the stream - otherwise either side lingers until
@@ -281,7 +292,11 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("udp target rejected", "target", target, "err", err)
 		return
 	}
-	up, err := net.DialTimeout("udp", addr, dialTimeout)
+	dialCtx, dialCancel := context.WithTimeout(r.Context(), dialTimeout)
+	stopDialServer := context.AfterFunc(s.ctx, dialCancel)
+	up, err := (&net.Dialer{}).DialContext(dialCtx, "udp", addr)
+	stopDialServer()
+	dialCancel()
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		s.log.Warn("udp dial failed", "target", addr, "err", err)

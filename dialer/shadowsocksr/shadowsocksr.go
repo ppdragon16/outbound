@@ -155,17 +155,17 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 
 func (s *ShadowsocksR) ExportToURL() string {
 	/* ssr://server:port:proto:method:obfs:URLBASE64(password)/?remarks=URLBASE64(remarks)&protoparam=URLBASE64(protoparam)&obfsparam=URLBASE64(obfsparam)) */
-	return fmt.Sprintf("ssr://%v", strings.TrimSuffix(base64.URLEncoding.EncodeToString([]byte(
+	return fmt.Sprintf("ssr://%v", base64.RawURLEncoding.EncodeToString([]byte(
 		fmt.Sprintf(
 			"%v:%v:%v:%v:%v/?remarks=%v&protoparam=%v&obfsparam=%v",
 			net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 			s.Proto,
 			s.Cipher,
 			s.Obfs,
-			base64.URLEncoding.EncodeToString([]byte(s.Password)),
-			base64.URLEncoding.EncodeToString([]byte(s.Name)),
-			base64.URLEncoding.EncodeToString([]byte(s.ProtoParam)),
-			base64.URLEncoding.EncodeToString([]byte(s.ObfsParam)),
+			base64.RawURLEncoding.EncodeToString([]byte(s.Password)),
+			base64.RawURLEncoding.EncodeToString([]byte(s.Name)),
+			base64.RawURLEncoding.EncodeToString([]byte(s.ProtoParam)),
+			base64.RawURLEncoding.EncodeToString([]byte(s.ObfsParam)),
 		),
-	)), "="))
+	)))
 }

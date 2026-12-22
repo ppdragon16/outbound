@@ -22,7 +22,7 @@ func NewPacketConn(conn net.Conn, userUUID []byte, network string, addr string) 
 	if err != nil {
 		return nil, err
 	}
-	return &PacketConn{c, network, addr}, nil
+	return &PacketConn{Conn: c, network: network, addr: addr}, nil
 }
 
 func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {

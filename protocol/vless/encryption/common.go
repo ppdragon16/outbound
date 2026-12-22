@@ -47,9 +47,11 @@ type CommonConn struct {
 	closeErr   error
 	readClosed atomic.Bool
 	reader     *iout.AdaptiveReader
-	leftBuf    []byte // pooled ciphertext/plaintext buffer when caller's b was smaller than a record
-	leftData   []byte // unread plaintext slice backed by leftBuf
-	peerHeader [5]byte
+	leftBuf         []byte // pooled ciphertext/plaintext buffer when caller's b was smaller than a record
+	leftData        []byte // unread plaintext slice backed by leftBuf
+	peerHeader      [5]byte
+	serverRandomBuf [16]byte
+	serverRandomOff int
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -186,13 +188,18 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if c.PeerAEAD == nil { // client's 0-RTT
 		// Read directly from c.Conn (NOT AdaptiveReader) so XorConn's 16-byte
 		// InSkip finishes and PeerCTR is installed before any read-ahead occurs.
-		var serverRandom [16]byte
-		if _, err := io.ReadFull(c.Conn, serverRandom[:]); err != nil {
-			return 0, err
+		// Persist partial progress across read timeouts so a subsequent Read
+		// never loses already-received bytes or leaves XorConn without PeerCTR.
+		for c.serverRandomOff < len(c.serverRandomBuf) {
+			n, err := c.Conn.Read(c.serverRandomBuf[c.serverRandomOff:])
+			c.serverRandomOff += n
+			if err != nil {
+				return 0, err
+			}
 		}
-		c.PeerAEAD = NewAEAD(serverRandom[:], c.UnitedKey, c.UseAES)
+		c.PeerAEAD = NewAEAD(c.serverRandomBuf[:], c.UnitedKey, c.UseAES)
 		if xorConn, ok := c.Conn.(*XorConn); ok {
-			xorConn.PeerCTR = NewCTR(c.UnitedKey, serverRandom[:])
+			xorConn.PeerCTR = NewCTR(c.UnitedKey, c.serverRandomBuf[:])
 		}
 	}
 	if len(c.leftData) > 0 {

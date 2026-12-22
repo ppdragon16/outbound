@@ -393,8 +393,6 @@ func (s *session) setUserWriteDeadline(t time.Time) error {
 	var err error
 	if s.activeWriteDeadline.IsZero() {
 		err = s.conn.SetWriteDeadline(t)
-	} else if !t.IsZero() && t.Before(s.activeWriteDeadline) {
-		err = s.conn.SetWriteDeadline(t)
 	}
 	s.writeDeadlineMu.Unlock()
 	return err

@@ -2,6 +2,7 @@ package mux
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -189,18 +190,29 @@ func (s *session) run() {
 func (s *session) openStream(network string, host string, port int) (*stream, error) {
 	s.cancelIdleTimer()
 
-	id := uint16(s.nextID.Add(1))
-	if id == 0 {
-		id = uint16(s.nextID.Add(1))
-	}
-
-	st := newStream(s, id)
-
 	s.streamsMu.Lock()
 	if s.closed.Load() {
 		s.streamsMu.Unlock()
 		return nil, io.ErrClosedPipe
 	}
+	var id uint16
+	var allocated bool
+	for range 65535 {
+		cand := uint16(s.nextID.Add(1))
+		if cand == 0 {
+			cand = uint16(s.nextID.Add(1))
+		}
+		if _, exists := s.streams[cand]; !exists {
+			id = cand
+			allocated = true
+			break
+		}
+	}
+	if !allocated {
+		s.streamsMu.Unlock()
+		return nil, errors.New("mux: stream ID space exhausted")
+	}
+	st := newStream(s, id)
 	s.streams[id] = st
 	s.streamsMu.Unlock()
 

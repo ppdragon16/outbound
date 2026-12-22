@@ -45,6 +45,8 @@ type Conn struct {
 	writeMutex      sync.Mutex
 	readMutex       sync.Mutex
 	onceWrite       bool
+	writeBroken     bool
+	writeErr        error
 	readInitialized bool
 	readInitErr     error
 	timerMu     sync.Mutex
@@ -192,29 +194,49 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *Conn) write(b []byte) (n int, err error) {
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	if !c.onceWrite {
 		if c.metadata.IsClient {
 			header := c.reqHeader()
 			defer pool.PutBuffer(header)
 			if len(b) == 0 {
-				if _, err = iout.WriteFull(c.Conn, header); err != nil {
-					return 0, fmt.Errorf("write header: %w", err)
+				var written int
+				if written, err = iout.WriteFull(c.Conn, header); err != nil {
+					werr := fmt.Errorf("write header: %w", err)
+					if written > 0 {
+						c.writeBroken = true
+						c.writeErr = werr
+					}
+					return 0, werr
 				}
 			} else if len(header)+len(b) <= cap(header) {
 				full := header[:len(header)+len(b)]
 				copy(full[len(header):], b)
-				if _, err = iout.WriteFull(c.Conn, full); err != nil {
-					return 0, fmt.Errorf("write header: %w", err)
+				var written int
+				if written, err = iout.WriteFull(c.Conn, full); err != nil {
+					werr := fmt.Errorf("write header: %w", err)
+					if written > 0 {
+						c.writeBroken = true
+						c.writeErr = werr
+					}
+					return 0, werr
 				}
 			} else {
 				const maxCoalesceLen = 64 << 10
 				buf := pool.GetBuffer(min(len(header)+len(b), maxCoalesceLen))
 				copy(buf, header)
 				inlined := copy(buf[len(header):], b)
-				_, err = iout.WriteFull(c.Conn, buf[:len(header)+inlined])
+				written, err := iout.WriteFull(c.Conn, buf[:len(header)+inlined])
 				pool.PutBuffer(buf)
 				if err != nil {
-					return 0, fmt.Errorf("write header: %w", err)
+					werr := fmt.Errorf("write header: %w", err)
+					if written > 0 {
+						c.writeBroken = true
+						c.writeErr = werr
+					}
+					return 0, werr
 				}
 				// Header and inlined prefix are already on the wire; mark
 				// onceWrite before writing the tail so a tail error never
@@ -223,13 +245,24 @@ func (c *Conn) write(b []byte) (n int, err error) {
 				if inlined < len(b) {
 					n2, err := iout.WriteFull(c.Conn, b[inlined:])
 					if err != nil {
-						return inlined + n2, fmt.Errorf("write payload tail: %w", err)
+						werr := fmt.Errorf("write payload tail: %w", err)
+						c.writeBroken = true
+						c.writeErr = werr
+						return inlined + n2, werr
 					}
 				}
 			}
 			c.onceWrite = true
 			return len(b), nil
 		}
+	}
+	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+		n, err = iout.WriteFull(c.Conn, b)
+		if err != nil && n > 0 {
+			c.writeBroken = true
+			c.writeErr = err
+		}
+		return n, err
 	}
 	return c.Conn.Write(b)
 }

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -15,6 +16,7 @@ import (
 
 type PacketConn struct {
 	net.Conn
+	readMu sync.Mutex
 	// Embedded header buffer avoids stack-array escape through io.ReadFull.
 	// Max Header: ATYP(1) + IPv6(16) + Port(2) + Len(2) + CRLF(2) = 23 bytes.
 	headerStack [32]byte
@@ -55,6 +57,8 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	// Minimum header length is 11 bytes (IPv4: ATYP(1) + IPv4(4) + Port(2) + Len(2) + CRLF(2)).
 	// Read 11 bytes in a single io.ReadFull; IPv6 reads the remaining 12 bytes.
 	if _, err := io.ReadFull(c.Conn, c.headerStack[:11]); err != nil {

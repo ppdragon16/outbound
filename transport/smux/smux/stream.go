@@ -485,7 +485,7 @@ func (s *stream) BytesEnqueued() uint32 {
 // waitRead blocks until a read event occurs or a deadline is reached.
 func (s *stream) waitRead() error {
 	var deadline <-chan time.Time
-	if d := s.readDeadline.Load(); d > 0 {
+	if d := s.readDeadline.Load(); d != 0 {
 		rem := time.Until(time.Unix(0, d))
 		if rem <= 0 {
 			return ErrTimeout
@@ -668,7 +668,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		}
 
 		var deadline <-chan time.Time
-		if d := s.writeDeadline.Load(); d > 0 {
+		if d := s.writeDeadline.Load(); d != 0 {
 			rem := time.Until(time.Unix(0, d))
 			if rem <= 0 {
 				return sent, ErrTimeout
@@ -796,12 +796,17 @@ func (s *stream) SetDeadline(t time.Time) error {
 }
 
 // deadlineUnixNano converts a net.Conn deadline to unixnano for atomic.Int64
-// storage. A zero time (deadline disabled) maps to 0.
+// storage. A zero time (deadline disabled) maps to 0; non-zero timestamps that
+// fall on the Unix epoch (UnixNano()==0) map to 1 so they remain expired.
 func deadlineUnixNano(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
 	}
-	return t.UnixNano()
+	ns := t.UnixNano()
+	if ns == 0 {
+		return 1
+	}
+	return ns
 }
 
 // session closes

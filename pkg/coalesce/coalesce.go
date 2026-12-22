@@ -126,26 +126,29 @@ func (c *Conn) Flush() error {
 	return err
 }
 
+func deadlineUnixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	ns := t.UnixNano()
+	if ns == 0 {
+		return 1
+	}
+	return ns
+}
+
 // SetDeadline updates the tracked write deadline for Flush and forwards the
 // full deadline to the underlying conn, so clearing deadlines via
 // SetDeadline(time.Time{}) also clears wdNano.
 func (c *Conn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		c.wdNano.Store(0)
-	} else {
-		c.wdNano.Store(t.UnixNano())
-	}
+	c.wdNano.Store(deadlineUnixNano(t))
 	return c.Conn.SetDeadline(t)
 }
 
 // SetWriteDeadline records the deadline for Flush and forwards it so the
 // kernel enforces it during the flush write itself.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	if t.IsZero() {
-		c.wdNano.Store(0)
-	} else {
-		c.wdNano.Store(t.UnixNano())
-	}
+	c.wdNano.Store(deadlineUnixNano(t))
 	return c.Conn.SetWriteDeadline(t)
 }
 

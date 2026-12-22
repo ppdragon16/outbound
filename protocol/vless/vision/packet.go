@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -16,6 +17,7 @@ import (
 
 type PacketConn struct {
 	*Conn
+	readMu  sync.Mutex
 	network string
 	addr    string
 }
@@ -75,6 +77,8 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // |   Length Data     |     Payload      |
 // +-------------------+-------------------+
 func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	// Loop rather than recurse: a stream of KeepAlive or option-less frames
 	// would otherwise grow the stack unboundedly.
 	var frameLengthBytes [2]byte

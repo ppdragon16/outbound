@@ -149,7 +149,8 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	// The token exporter is only final once the handshake has completed, so
 	// always wait for it before authenticating; a 0-RTT connection is only
 	// acceptable when the link opted in (its handshake is a resumption).
-	if err := ensureFullHandshake(ctx, quicConn, t.ZeroRTT); err != nil {
+	quicConn, err = ensureFullHandshake(ctx, quicConn, t.ZeroRTT)
+	if err != nil {
 		_ = quicConn.CloseWithError(ProtocolError, err.Error())
 		if t.sharedTransportPtr == nil {
 			_ = transport.Close()
@@ -228,23 +229,35 @@ var Err0RTTNotUsable = errors.New("tuic: refusing a 0-RTT connection: the v5 aut
 // keeps authentication correct on a resumed connection too: ConnectionState
 // blocks on the TLS handshake mutex, so the token is always derived from the
 // final exporter - the same thing sing-box's zero_rtt_handshake client does.
-func ensureFullHandshake(ctx context.Context, quicConn quic.Connection, zeroRTT bool) error {
+func ensureFullHandshake(ctx context.Context, quicConn quic.Connection, zeroRTT bool) (quic.Connection, error) {
 	// DialEarly returns a quic.EarlyConnection, which exposes
-	// HandshakeComplete; a plain Dial is already past the handshake, so the
-	// assertion simply does not match there.
+	// HandshakeComplete and NextConnection; a plain Dial is already past the
+	// handshake, so the assertion simply does not match there.
 	if early, ok := quicConn.(interface{ HandshakeComplete() <-chan struct{} }); ok {
 		select {
 		case <-early.HandshakeComplete():
 		case <-ctx.Done():
-			return ctx.Err()
+			return quicConn, ctx.Err()
 		case <-quicConn.Context().Done():
-			return quicConn.Context().Err()
+			return quicConn, quicConn.Context().Err()
+		}
+		if nextConn, ok := quicConn.(interface {
+			NextConnection(context.Context) (quic.Connection, error)
+		}); ok {
+			next, err := nextConn.NextConnection(ctx)
+			if err != nil {
+				return quicConn, err
+			}
+			quicConn = next
+			if err := quicConn.Context().Err(); err != nil {
+				return quicConn, err
+			}
 		}
 	}
 	if !zeroRTT && quicConn.ConnectionState().Used0RTT {
-		return Err0RTTNotUsable
+		return quicConn, Err0RTTNotUsable
 	}
-	return nil
+	return quicConn, nil
 }
 
 // sendAuthentication writes the v5 AUTH command on a fresh uni stream. The

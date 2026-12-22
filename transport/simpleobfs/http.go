@@ -217,7 +217,11 @@ func (ho *HTTPObfs) Write(b []byte) (int, error) {
 	ho.wMu.Lock()
 	defer ho.wMu.Unlock()
 	if ho.firstRequest {
-		req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", ho.host, ho.path), bytes.NewBuffer(b[:]))
+		host := ho.host
+		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			host = "[" + host + "]"
+		}
+		req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", host, ho.path), bytes.NewBuffer(b[:]))
 		if err != nil {
 			return 0, err
 		}
@@ -225,7 +229,7 @@ func (ho *HTTPObfs) Write(b []byte) (int, error) {
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Connection", "Upgrade")
 		if ho.port != "80" {
-			req.Host = fmt.Sprintf("%s:%s", ho.host, ho.port)
+			req.Host = net.JoinHostPort(strings.Trim(ho.host, "[]"), ho.port)
 		}
 		randBytes := make([]byte, 16)
 		fastrand.Read(randBytes)

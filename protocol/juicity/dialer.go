@@ -35,6 +35,7 @@ type Dialer struct {
 	dialFn          common.DialFunc                // cached dial function, avoids per-call closure allocation
 	sharedTransport atomic.Pointer[quic.Transport] // shared QUIC transport across all clientImpls; created on first use
 	transportMu     sync.Mutex                     // serializes creation and teardown of sharedTransport
+	closed          bool                           // guarded by transportMu
 	nextDialer      netproxy.Dialer
 }
 
@@ -79,6 +80,9 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	d.dialFn = func(ctx context.Context, dialer netproxy.Dialer) (transport *quic.Transport, addrs []net.Addr, err error) {
 		d.transportMu.Lock()
 		defer d.transportMu.Unlock()
+		if d.closed {
+			return nil, nil, net.ErrClosed
+		}
 		st := d.sharedTransport.Load()
 		if st == nil {
 			pc, err := dialer.ListenPacket(ctx, d.proxyAddress)
@@ -241,6 +245,9 @@ func (d *Dialer) DialCmdMsg(ctx context.Context, cmd protocol.MetadataCmd) (c ne
 
 // Connect implements netproxy.Dialer.
 func (d *Dialer) Connect() error {
+	d.transportMu.Lock()
+	d.closed = false
+	d.transportMu.Unlock()
 	return d.nextDialer.Connect()
 }
 
@@ -251,8 +258,10 @@ func (d *Dialer) Connect() error {
 func (d *Dialer) Disconnect() error {
 	// Close all clientImpls in the ring (cancels contexts, closes QUIC connections).
 	_ = d.clientRing.Close()
-	// Close the shared QUIC transport and its underlying UDP socket.
+	// Mark closed and tear down the shared QUIC transport atomically under
+	// transportMu so no concurrent dialFn can recreate and leak a transport.
 	d.transportMu.Lock()
+	d.closed = true
 	if st := d.sharedTransport.Swap(nil); st != nil {
 		st.Close()
 		if st.Conn != nil {

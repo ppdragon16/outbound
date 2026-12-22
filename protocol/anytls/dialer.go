@@ -224,13 +224,16 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 func (d *Dialer) getStreamSession(ctx context.Context) (*session, error) {
 	d.udpMu.Lock()
 	defer d.udpMu.Unlock()
-	if d.udpSession != nil && !d.udpSession.Closed() {
-		// Probe before reuse, mirroring the TCP idle pool: a silently dead
-		// underlying connection (blackholed TCP — no FIN/RST yet) never sets
-		// the local closed flag, so every UDP ListenPacket would otherwise
-		// keep binding to the same dead session and QUIC/HTTP-3 traffic
-		// would blackhole without a single error surfacing.
-		if err := d.udpSession.Probe(); err != nil {
+	if d.udpSession != nil {
+		if d.udpSession.Closed() || d.udpSession.writeBroken.Load() {
+			d.udpSession.Close()
+			d.udpSession = nil
+		} else if err := d.udpSession.Probe(); err != nil {
+			// Probe before reuse, mirroring the TCP idle pool: a silently dead
+			// underlying connection (blackholed TCP — no FIN/RST yet) never sets
+			// the local closed flag, so every UDP ListenPacket would otherwise
+			// keep binding to the same dead session and QUIC/HTTP-3 traffic
+			// would blackhole without a single error surfacing.
 			d.udpSession.Close()
 			d.udpSession = nil
 		} else {

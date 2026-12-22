@@ -979,7 +979,7 @@ func (s *Session) writeFrameWithDynamicDeadline(
 	default:
 	}
 	if deadlineAtom != nil {
-		if d := deadlineAtom.Load(); d > 0 && time.Until(time.Unix(0, d)) <= 0 {
+		if d := deadlineAtom.Load(); d != 0 && time.Until(time.Unix(0, d)) <= 0 {
 			return 0, false, ErrTimeout
 		}
 	}
@@ -1012,7 +1012,7 @@ func (s *Session) writeFrameWithDynamicDeadline(
 			return nil, false
 		}
 		d := deadlineAtom.Load()
-		if d <= 0 {
+		if d == 0 {
 			stopTimer(timer)
 			return nil, false
 		}

@@ -54,11 +54,16 @@ type stream struct {
 }
 
 // deadlineNano converts a time.Time to unix nano (0 means no deadline).
+// A non-zero time at Unix epoch (UnixNano()==0) maps to 1 so it stays expired.
 func deadlineNano(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
 	}
-	return t.UnixNano()
+	ns := t.UnixNano()
+	if ns == 0 {
+		return 1
+	}
+	return ns
 }
 
 // errTimeout implements net.Error with Timeout()=true.
