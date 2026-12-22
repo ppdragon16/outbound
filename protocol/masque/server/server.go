@@ -240,9 +240,7 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		buf := pool.GetBuffer(32 << 10)
-		defer pool.PutBuffer(buf)
-		_, cerr := io.CopyBuffer(up, str, buf)
+		_, cerr := copyPooled(up, str)
 		if tc, isTCP := up.(*net.TCPConn); isTCP {
 			_ = tc.CloseWrite()
 		}
@@ -254,9 +252,7 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 			_ = up.Close()
 		}
 	}()
-	downBuf := pool.GetBuffer(32 << 10)
-	_, uerr := io.CopyBuffer(str, up, downBuf)
-	pool.PutBuffer(downBuf)
+	_, uerr := copyPooled(str, up)
 	// The upstream finished (or died): send the client a FIN.
 	_ = str.Close()
 	if uerr == nil {
@@ -477,4 +473,17 @@ func parseUDPPath(path string) (string, error) {
 		return "", fmt.Errorf("invalid port %q", port)
 	}
 	return net.JoinHostPort(host, port), nil
+}
+
+type onlyWriter struct{ io.Writer }
+type onlyReader struct{ io.Reader }
+
+// copyPooled copies src to dst using a pooled 32 KiB buffer. Hiding
+// io.ReaderFrom/io.WriterTo prevents (*net.TCPConn).ReadFrom/WriteTo from
+// falling back to net.genericReadFrom/genericWriteTo, which would ignore the
+// pooled buffer and allocate a fresh 32 KiB heap slice on every relay.
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	buf := pool.GetBuffer(32 << 10)
+	defer pool.PutBuffer(buf)
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, buf)
 }

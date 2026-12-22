@@ -2,6 +2,8 @@ package encryption
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -27,13 +29,13 @@ func (c *splitTimeoutConn) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-func (c *splitTimeoutConn) Write(b []byte) (int, error)          { return len(b), nil }
-func (c *splitTimeoutConn) Close() error                         { return nil }
-func (c *splitTimeoutConn) LocalAddr() net.Addr                  { return nil }
-func (c *splitTimeoutConn) RemoteAddr() net.Addr                 { return nil }
-func (c *splitTimeoutConn) SetDeadline(time.Time) error          { return nil }
-func (c *splitTimeoutConn) SetReadDeadline(time.Time) error      { return nil }
-func (c *splitTimeoutConn) SetWriteDeadline(time.Time) error     { return nil }
+func (c *splitTimeoutConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (c *splitTimeoutConn) Close() error                     { return nil }
+func (c *splitTimeoutConn) LocalAddr() net.Addr              { return nil }
+func (c *splitTimeoutConn) RemoteAddr() net.Addr             { return nil }
+func (c *splitTimeoutConn) SetDeadline(time.Time) error      { return nil }
+func (c *splitTimeoutConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *splitTimeoutConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestCommonConnPartialServerRandomTimeoutDoesNotLosePrefixOrPanic(t *testing.T) {
 	unitedKey := bytes.Repeat([]byte{0x42}, 32)
@@ -72,5 +74,57 @@ func TestCommonConnPartialServerRandomTimeoutDoesNotLosePrefixOrPanic(t *testing
 	}
 	if !bytes.Equal(buf[:n], payload) {
 		t.Fatalf("payload = %q, want %q", buf[:n], payload)
+	}
+}
+
+type eofAfterChunkConn struct {
+	net.Conn
+	chunks [][]byte
+	idx    int
+}
+
+func (c *eofAfterChunkConn) Read(b []byte) (int, error) {
+	if c.idx >= len(c.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(b, c.chunks[c.idx])
+	c.idx++
+	return n, nil
+}
+func (c *eofAfterChunkConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (c *eofAfterChunkConn) Close() error                     { return nil }
+func (c *eofAfterChunkConn) LocalAddr() net.Addr              { return nil }
+func (c *eofAfterChunkConn) RemoteAddr() net.Addr             { return nil }
+func (c *eofAfterChunkConn) SetDeadline(time.Time) error      { return nil }
+func (c *eofAfterChunkConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *eofAfterChunkConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestCommonConnTruncatedServerRandomReturnsUnexpectedEOF(t *testing.T) {
+	raw := &eofAfterChunkConn{
+		chunks: [][]byte{{1, 2, 3, 4, 5}},
+	}
+	cc := NewCommonConn(raw, true)
+	cc.UnitedKey = bytes.Repeat([]byte{0x42}, 32)
+
+	buf := make([]byte, 32)
+	_, err := cc.Read(buf)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Read on truncated serverRandom err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestXorConnMissingPeerCTRDoesNotReturnUndecryptedBytes(t *testing.T) {
+	raw := &eofAfterChunkConn{
+		chunks: [][]byte{[]byte("0123456789ABCDEFsecret")},
+	}
+	xc := &XorConn{Conn: raw, InSkip: 16}
+
+	buf := make([]byte, 64)
+	n, err := xc.Read(buf)
+	if err == nil {
+		t.Fatal("Read with nil PeerCTR unexpectedly succeeded")
+	}
+	if n != 16 {
+		t.Fatalf("Read returned n = %d, want 16 (only skipped prefix, not undecrypted tail)", n)
 	}
 }

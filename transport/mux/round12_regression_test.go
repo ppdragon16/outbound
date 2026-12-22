@@ -1,10 +1,15 @@
 package mux
 
 import (
+	"context"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 func TestDeadlineNanoUnixEpochAndPreEpoch(t *testing.T) {
@@ -49,5 +54,76 @@ func TestOpenStreamSkipsOccupiedIDOnWraparound(t *testing.T) {
 	s.streamsMu.RUnlock()
 	if got1 != existing {
 		t.Fatal("occupied stream 1 was overwritten on uint16 wraparound")
+	}
+}
+
+func TestDeadlineNanoOutOfRangeClamping(t *testing.T) {
+	farFuture := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := deadlineNano(farFuture); got != math.MaxInt64 {
+		t.Fatalf("deadlineNano(9999) = %d, want math.MaxInt64", got)
+	}
+	pre1678 := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := deadlineNano(pre1678); got != 1 {
+		t.Fatalf("deadlineNano(1600) = %d, want 1", got)
+	}
+}
+
+type stubMuxDialer struct {
+	netproxy.Dialer
+	dials int
+}
+
+func (d *stubMuxDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.dials++
+	c1, c2 := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, c2) }()
+	return c1, nil
+}
+
+func (d *stubMuxDialer) Disconnect() error { return nil }
+
+func TestMuxGetSessionSkipsExhaustedSessionWhenConcurrencyUnbounded(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() { _, _ = io.Copy(io.Discard, c2) }()
+
+	full := newSession(c1, 0)
+	defer func() {
+		full.streamsMu.Lock()
+		clear(full.streams)
+		full.streamsMu.Unlock()
+		_ = full.Close()
+	}()
+	dummy := newStream(full, 0)
+	full.streamsMu.Lock()
+	for id := uint16(1); id != 0; id++ {
+		full.streams[id] = dummy
+	}
+	full.streamsMu.Unlock()
+
+	dialer := &stubMuxDialer{}
+	m := &Mux{
+		StatelessDialer: protocol.StatelessDialer{ParentDialer: dialer},
+		Addr:            "127.0.0.1:443",
+		Concurrency:     0, // unbounded -> must still cap at 65535
+		sessions:        []*session{full},
+	}
+	defer func() {
+		full.streamsMu.Lock()
+		clear(full.streams)
+		full.streamsMu.Unlock()
+		_ = m.Disconnect()
+	}()
+
+	sess, err := m.getSession(context.Background())
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	if sess == full {
+		t.Fatal("getSession returned a 65535-stream-exhausted session")
+	}
+	if dialer.dials != 1 {
+		t.Fatalf("dials = %d, want 1", dialer.dials)
 	}
 }

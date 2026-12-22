@@ -49,9 +49,9 @@ type Conn struct {
 	writeErr        error
 	readInitialized bool
 	readInitErr     error
-	timerMu     sync.Mutex
-	flushTimer  *time.Timer
-	closed      atomic.Bool
+	timerMu         sync.Mutex
+	flushTimer      *time.Timer
+	closed          atomic.Bool
 
 	addonsBytes []byte
 	readWrapper netproxy.ReadWrapper
@@ -246,8 +246,13 @@ func (c *Conn) write(b []byte) (n int, err error) {
 					n2, err := iout.WriteFull(c.Conn, b[inlined:])
 					if err != nil {
 						werr := fmt.Errorf("write payload tail: %w", err)
-						c.writeBroken = true
-						c.writeErr = werr
+						if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+							// UDP frames carry a 2-byte length prefix whose
+							// caller discards inlined+n2 and returns (0, err),
+							// leaving a truncated frame on the wire.
+							c.writeBroken = true
+							c.writeErr = werr
+						}
 						return inlined + n2, werr
 					}
 				}

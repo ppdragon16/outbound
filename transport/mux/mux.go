@@ -114,6 +114,13 @@ func (s *Mux) getSession(ctx context.Context) (*session, error) {
 	}
 
 	// Prune closed/failed sessions while searching for a usable one.
+	// Cap effective concurrency at 65535 (the uint16 stream ID space 1..65535)
+	// so an exhausted session is skipped in favor of dialing a new one.
+	const maxSessionStreams = 65535
+	maxStreams := maxSessionStreams
+	if s.Concurrency > 0 && s.Concurrency < maxStreams {
+		maxStreams = s.Concurrency
+	}
 	alive := s.sessions[:0]
 	var candidate *session
 	for _, sess := range s.sessions {
@@ -121,7 +128,7 @@ func (s *Mux) getSession(ctx context.Context) (*session, error) {
 			continue
 		}
 		alive = append(alive, sess)
-		if candidate == nil && !sess.IsWriteFailed() && (s.Concurrency <= 0 || sess.ActiveStreams() < s.Concurrency) {
+		if candidate == nil && !sess.IsWriteFailed() && sess.ActiveStreams() < maxStreams {
 			candidate = sess
 		}
 	}

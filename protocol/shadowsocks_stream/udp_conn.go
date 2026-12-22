@@ -116,11 +116,15 @@ func (c *UdpConn) InfoIVLen() int {
 // into buf[:ivLen]) and sends buf as a single UDP datagram, avoiding an extra
 // pooled buffer and payload copy when the caller already owns the headroom.
 func (c *UdpConn) WriteTransportInPlace(buf []byte, ivLen int) error {
-	enc, err := c.cipher.NewEncryptor(buf)
+	wantIV := c.cipher.InfoIVLen()
+	if ivLen != wantIV || len(buf) < wantIV {
+		return fmt.Errorf("shadowsocks_stream: invalid in-place buffer (len=%d, ivLen=%d, wantIV=%d)", len(buf), ivLen, wantIV)
+	}
+	enc, err := c.cipher.NewEncryptor(buf[:wantIV])
 	if err != nil {
 		return err
 	}
-	enc.XORKeyStream(buf[ivLen:], buf[ivLen:])
+	enc.XORKeyStream(buf[wantIV:], buf[wantIV:])
 	_, err = c.PacketConn.WriteTo(buf, c.proxyAddr)
 	return err
 }

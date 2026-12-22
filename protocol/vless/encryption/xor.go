@@ -82,7 +82,7 @@ func (c *XorConn) Read(b []byte) (int, error) {
 		p = p[c.InSkip:]
 		c.InSkip = 0
 		if c.PeerCTR == nil {
-			return n, errors.New("vless encryption: missing peer CTR cipher")
+			return n - len(p), errors.New("vless encryption: missing peer CTR cipher")
 		}
 		need := 5 - len(c.InHeader)
 		if len(p) < need {

@@ -29,7 +29,8 @@ func findUDPSegmentOffset(oob []byte) (dataOffset int, present bool, err error) 
 		if len(rem) < unix.SizeofCmsghdr {
 			return 0, false, errMalformedOOB
 		}
-		h := (*unix.Cmsghdr)(unsafe.Pointer(&rem[0]))
+		var h unix.Cmsghdr
+		copy((*[unix.SizeofCmsghdr]byte)(unsafe.Pointer(&h))[:], rem[:unix.SizeofCmsghdr])
 		if h.Len < unix.SizeofCmsghdr || uint64(h.Len) > uint64(len(rem)) {
 			return 0, false, errMalformedOOB
 		}

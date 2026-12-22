@@ -3,6 +3,7 @@ package mux
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -54,16 +55,24 @@ type stream struct {
 }
 
 // deadlineNano converts a time.Time to unix nano (0 means no deadline).
-// A non-zero time at Unix epoch (UnixNano()==0) maps to 1 so it stays expired.
+// Timestamps at or before the Unix epoch (including pre-1678 dates where
+// UnixNano wraps) clamp to 1 so they stay expired, and far-future timestamps
+// beyond int64 unixnano range (>2262) clamp to math.MaxInt64 so they never
+// wrap negative and expire early.
 func deadlineNano(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
 	}
-	ns := t.UnixNano()
-	if ns == 0 {
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	const maxNsec = math.MaxInt64 % int64(time.Second)
+	sec := t.Unix()
+	if sec <= 0 {
 		return 1
 	}
-	return ns
+	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
+		return math.MaxInt64
+	}
+	return t.UnixNano()
 }
 
 // errTimeout implements net.Error with Timeout()=true.

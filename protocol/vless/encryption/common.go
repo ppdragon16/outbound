@@ -41,12 +41,12 @@ type CommonConn struct {
 	PeerAEAD    *AEAD
 	PeerPadding []byte
 
-	readMu     sync.Mutex
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
-	closeErr   error
-	readClosed atomic.Bool
-	reader     *iout.AdaptiveReader
+	readMu          sync.Mutex
+	writeMu         sync.Mutex
+	closeOnce       sync.Once
+	closeErr        error
+	readClosed      atomic.Bool
+	reader          *iout.AdaptiveReader
 	leftBuf         []byte // pooled ciphertext/plaintext buffer when caller's b was smaller than a record
 	leftData        []byte // unread plaintext slice backed by leftBuf
 	peerHeader      [5]byte
@@ -194,6 +194,9 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 			n, err := c.Conn.Read(c.serverRandomBuf[c.serverRandomOff:])
 			c.serverRandomOff += n
 			if err != nil {
+				if errors.Is(err, io.EOF) && c.serverRandomOff > 0 && c.serverRandomOff < len(c.serverRandomBuf) {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return 0, err
 			}
 		}

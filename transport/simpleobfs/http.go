@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -218,18 +219,33 @@ func (ho *HTTPObfs) Write(b []byte) (int, error) {
 	defer ho.wMu.Unlock()
 	if ho.firstRequest {
 		host := ho.host
-		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-			host = "[" + host + "]"
+		hostPort := ho.port
+		if h, p, err := net.SplitHostPort(host); err == nil {
+			host = h
+			if p != "" {
+				hostPort = p
+			}
+		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
 		}
-		req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", host, ho.path), bytes.NewBuffer(b[:]))
+		// Strip IPv6 zone identifiers (e.g. "fe80::1%eth0"): net/http rejects
+		// unescaped '%' in URL hosts and peers cannot use local zone names.
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
+			host = ip.WithZone("").String()
+		}
+		urlHost := host
+		if strings.Contains(urlHost, ":") {
+			urlHost = "[" + urlHost + "]"
+		}
+		req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", urlHost, ho.path), bytes.NewBuffer(b[:]))
 		if err != nil {
 			return 0, err
 		}
 		req.Header.Set("User-Agent", fmt.Sprintf("curl/7.%d.%d", fastrand.Int()%87, fastrand.Int()%2))
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Connection", "Upgrade")
-		if ho.port != "80" {
-			req.Host = net.JoinHostPort(strings.Trim(ho.host, "[]"), ho.port)
+		if hostPort != "" && hostPort != "80" {
+			req.Host = net.JoinHostPort(host, hostPort)
 		}
 		randBytes := make([]byte, 16)
 		fastrand.Read(randBytes)
