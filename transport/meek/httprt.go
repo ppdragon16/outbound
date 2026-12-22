@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 )
+
+const maxMeekResponseBytes = 4 << 20
 
 // httpTripperClient round-trips meek requests over a transport that is fixed
 // at dialer construction: the meek URL, the TLS settings and the parent
@@ -35,9 +38,17 @@ func (c *httpTripperClient) RoundTrip(ctx context.Context, req Request) (resp Re
 	}
 	defer httpResp.Body.Close()
 
-	result, err := io.ReadAll(httpResp.Body)
+	if httpResp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+		return Response{}, fmt.Errorf("meek: unexpected HTTP status %d", httpResp.StatusCode)
+	}
+
+	result, err := io.ReadAll(io.LimitReader(httpResp.Body, maxMeekResponseBytes+1))
 	if err != nil {
 		return
 	}
-	return Response{Data: result}, err
+	if len(result) > maxMeekResponseBytes {
+		return Response{}, fmt.Errorf("meek: response body exceeds limit (%d bytes)", maxMeekResponseBytes)
+	}
+	return Response{Data: result}, nil
 }

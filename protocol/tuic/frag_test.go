@@ -27,13 +27,13 @@ func TestDeFraggerReleasesDuplicateAndInconsistentFragments(t *testing.T) {
 	var buf [16]byte
 
 	first := newTestPacket(1, 2, 0, "ab")
-	if _, _, assembled := d.Feed(first, buf[:]); assembled {
-		t.Fatalf("single fragment assembled early")
+	if _, _, assembled, err := d.Feed(first, buf[:]); assembled || err != nil {
+		t.Fatalf("single fragment assembled early: assembled=%v err=%v", assembled, err)
 	}
 
 	duplicate := newTestPacket(1, 2, 0, "cd")
-	if _, _, assembled := d.Feed(duplicate, buf[:]); assembled {
-		t.Fatalf("duplicate fragment assembled")
+	if _, _, assembled, err := d.Feed(duplicate, buf[:]); assembled || err != nil {
+		t.Fatalf("duplicate fragment assembled: assembled=%v err=%v", assembled, err)
 	}
 	if !duplicate.released {
 		t.Fatalf("duplicate fragment was not released")
@@ -44,17 +44,17 @@ func TestDeFraggerReleasesDuplicateAndInconsistentFragments(t *testing.T) {
 
 	// Same PKT_ID, different FRAG_TOTAL: release instead of growing the slice.
 	inconsistent := newTestPacket(1, 5, 4, "ef")
-	if _, _, assembled := d.Feed(inconsistent, buf[:]); assembled {
-		t.Fatalf("inconsistent fragment assembled")
+	if _, _, assembled, err := d.Feed(inconsistent, buf[:]); assembled || err != nil {
+		t.Fatalf("inconsistent fragment assembled: assembled=%v err=%v", assembled, err)
 	}
 	if !inconsistent.released {
 		t.Fatalf("inconsistent fragment was not released")
 	}
 
 	last := newTestPacket(1, 2, 1, "gh")
-	n, ap, assembled := d.Feed(last, buf[:])
-	if !assembled {
-		t.Fatalf("fragments did not assemble")
+	n, ap, assembled, err := d.Feed(last, buf[:])
+	if !assembled || err != nil {
+		t.Fatalf("fragments did not assemble: assembled=%v err=%v", assembled, err)
 	}
 	if got, want := string(buf[:n]), "abgh"; got != want {
 		t.Fatalf("assembled payload = %q, want %q", got, want)

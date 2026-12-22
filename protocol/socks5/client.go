@@ -31,21 +31,29 @@ func (s *Socks5) DialContext(ctx context.Context, network, address string) (net.
 			return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
 		}
 		if deadline, ok := ctx.Deadline(); ok {
-			c.SetReadDeadline(deadline)
-			c.SetWriteDeadline(deadline)
+			_ = c.SetDeadline(deadline)
 		}
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = c.SetDeadline(time.Now())
+		})
 		// the size here is just an estimate
 		buf := pool.GetBuffer(socks.MaxAddrLen)
 		defer pool.PutBuffer(buf)
 		_, err = s.connect(c, address, socks.CmdConnect, buf)
+		canceled := !stopCancel()
 		if err != nil {
-			c.Close()
+			_ = c.Close()
+			if canceled && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
-		resetTime := time.Time{}
-		c.SetReadDeadline(resetTime)
-		c.SetWriteDeadline(resetTime)
-		return c, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = c.Close()
+			return nil, ctxErr
+		}
+		_ = c.SetDeadline(time.Time{})
+		return c, nil
 	case "udp":
 		c, err := s.ListenPacket(ctx, address)
 		if err != nil {
@@ -66,9 +74,11 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		ctrlConn.SetReadDeadline(deadline)
-		ctrlConn.SetWriteDeadline(deadline)
+		_ = ctrlConn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = ctrlConn.SetDeadline(time.Now())
+	})
 	// the size here is just an estimate
 	buf := pool.GetBuffer(socks.MaxAddrLen)
 	defer pool.PutBuffer(buf)
@@ -81,13 +91,19 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	// the RFC's all-zeros form ("address unspecified") is the only correct
 	// value.
 	uAddr, err := s.connect(ctrlConn, "0.0.0.0:0", socks.CmdUDPAssociate, buf)
+	canceled := !stopCancel()
 	if err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
+		if canceled && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
-	resetTime := time.Time{}
-	ctrlConn.SetReadDeadline(resetTime)
-	ctrlConn.SetWriteDeadline(resetTime)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = ctrlConn.Close()
+		return nil, ctxErr
+	}
+	_ = ctrlConn.SetDeadline(time.Time{})
 
 	uAddress := uAddr.String()
 	h, p, err := net.SplitHostPort(uAddress)
@@ -142,11 +158,12 @@ func (s *Socks5) connect(conn net.Conn, target string, cmd byte, buf []byte) (ad
 	if buf[0] != Version {
 		return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " has unexpected version " + strconv.Itoa(int(buf[0])))
 	}
-	if buf[1] == 0xff {
-		return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " requires authentication")
-	}
-
-	if buf[1] == socks.AuthPassword {
+	switch buf[1] {
+	case socks.AuthNone:
+	case socks.AuthPassword:
+		if !hasAuth {
+			return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " selected unrequested username/password authentication")
+		}
 		buf = buf[:0]
 		buf = append(buf, 1 /* password protocol version */)
 		buf = append(buf, uint8(len(s.user)))
@@ -161,10 +178,16 @@ func (s *Socks5) connect(conn net.Conn, target string, cmd byte, buf []byte) (ad
 		if _, err := io.ReadFull(conn, buf[:2]); err != nil {
 			return addr, errors.New("proxy: failed to read authentication reply from SOCKS5 proxy at " + s.addr + ": " + err.Error())
 		}
-
+		if buf[0] != 1 {
+			return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " has unexpected auth version " + strconv.Itoa(int(buf[0])))
+		}
 		if buf[1] != 0 {
 			return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " rejected username/password")
 		}
+	case 0xff:
+		return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " requires authentication")
+	default:
+		return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " selected unsupported auth method " + strconv.Itoa(int(buf[1])))
 	}
 
 	buf = buf[:0]
@@ -181,6 +204,9 @@ func (s *Socks5) connect(conn net.Conn, target string, cmd byte, buf []byte) (ad
 	// read VER REP RSV
 	if _, err := io.ReadFull(conn, buf[:3]); err != nil {
 		return addr, errors.New("proxy: failed to read connect reply from SOCKS5 proxy at " + s.addr + ": " + err.Error())
+	}
+	if buf[0] != Version {
+		return addr, errors.New("proxy: SOCKS5 proxy at " + s.addr + " has unexpected reply version " + strconv.Itoa(int(buf[0])))
 	}
 
 	failure := "unknown error"

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
@@ -157,7 +158,8 @@ func (c *TransportPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 
 // ReadFromAddrPort reads a packet and returns the source address as netip.AddrPort.
 func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
-	buf := pool.GetBuffer(len(p) + CipherConf.SaltLen + CipherConf.TagLen)
+	wireSize := min(len(p)+CipherConf.SaltLen+CipherConf.TagLen+1, 65535)
+	buf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(buf)
 	for {
 		ctx, cancel, epoch, rerr := c.readContext()
@@ -193,7 +195,10 @@ func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPo
 	}
 	plain, err := decryptJuicityUDP(c.masterKey, buf[:n], CipherConf)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
+	}
+	if len(plain) > len(p) {
+		return 0, c.tgt, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	n = copy(p, plain)
 	return n, c.tgt, nil

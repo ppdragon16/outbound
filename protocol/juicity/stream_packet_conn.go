@@ -109,15 +109,13 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err e
 			return 0, netip.AddrPort{}, err
 		}
 		return n, ap, nil
-	} else {
-		if n, err = io.ReadFull(c.Conn, p); err != nil {
-			return 0, netip.AddrPort{}, err
-		}
-		if _, err = io.CopyN(io.Discard, c.Conn, int64(length-len(p))); err != nil {
-			return 0, netip.AddrPort{}, err
-		}
-		return n, ap, nil
 	}
+	// Drain the oversized datagram to keep stream framing aligned and signal a
+	// non-fatal drop rather than silently delivering a truncated payload.
+	if _, err = io.CopyN(io.Discard, c.Conn, int64(length)); err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	return 0, ap, netproxy.DatagramDropped(io.ErrShortBuffer)
 }
 
 // WriteToAddrPort writes a packet to the given netip.AddrPort.

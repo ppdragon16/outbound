@@ -155,126 +155,143 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	var payloadLength int
 
 	nonceRead := c.nonceRead[:]
-	if !c.onceRead {
-		headerBuf := pool.GetBuffer(128) // Enough space for: Salt(32) + Header(11+32+16)
-		defer pool.PutBuffer(headerBuf)
-		salt := headerBuf[:c.cipherConf.SaltLen]
-		n, err = io.ReadFull(c.reader, salt)
-		if err != nil {
-			return 0, err
-		}
-		var saltCopy [32]byte
-		saltSaved := saltCopy[:c.cipherConf.SaltLen]
-		copy(saltSaved, salt)
-		c.cipherRead, err = CreateCipher(c.uPSK, salt, c.cipherConf)
-		if err != nil {
-			return 0, oops.Wrapf(err, "fail to initiate cipher")
-		}
+	for {
+		if !c.onceRead {
+			headerBuf := pool.GetBuffer(128) // Enough space for: Salt(32) + Header(11+32+16)
+			salt := headerBuf[:c.cipherConf.SaltLen]
+			n, err = io.ReadFull(c.reader, salt)
+			if err != nil {
+				pool.PutBuffer(headerBuf)
+				return 0, err
+			}
+			var saltCopy [32]byte
+			saltSaved := saltCopy[:c.cipherConf.SaltLen]
+			copy(saltSaved, salt)
+			c.cipherRead, err = CreateCipher(c.uPSK, salt, c.cipherConf)
+			if err != nil {
+				pool.PutBuffer(headerBuf)
+				return 0, oops.Wrapf(err, "fail to initiate cipher")
+			}
 
-		// Fixed Header + Server Salt
-		hLen := 11 + c.cipherConf.SaltLen + c.cipherConf.TagLen
-		headerRaw := headerBuf[:hLen]
-		if _, err := io.ReadFull(c.reader, headerRaw); err != nil {
-			return 0, err
-		}
-		header, err := c.cipherRead.Open(headerRaw[:0], nonceRead, headerRaw, nil)
-		if err != nil {
-			return 0, protocol.ErrFailAuth
-		}
-		common.BytesIncLittleEndian(nonceRead)
-		offset := 0
-		typ := uint8(header[offset])
-		offset += 1
-		timestamp := binary.BigEndian.Uint64(header[offset : offset+8])
-		offset += 8
+			// Fixed Header + Server Salt
+			hLen := 11 + c.cipherConf.SaltLen + c.cipherConf.TagLen
+			headerRaw := headerBuf[:hLen]
+			if _, err := io.ReadFull(c.reader, headerRaw); err != nil {
+				pool.PutBuffer(headerBuf)
+				return 0, err
+			}
+			header, err := c.cipherRead.Open(headerRaw[:0], nonceRead, headerRaw, nil)
+			if err != nil {
+				pool.PutBuffer(headerBuf)
+				return 0, protocol.ErrFailAuth
+			}
+			common.BytesIncLittleEndian(nonceRead)
+			offset := 0
+			typ := uint8(header[offset])
+			offset += 1
+			timestamp := binary.BigEndian.Uint64(header[offset : offset+8])
+			offset += 8
 
-		if typ != HeaderTypeServerStream {
-			return 0, fmt.Errorf("received unexpected header type: %d", typ)
-		}
+			if typ != HeaderTypeServerStream {
+				pool.PutBuffer(headerBuf)
+				return 0, fmt.Errorf("received unexpected header type: %d", typ)
+			}
 
-		if !timestampInWindow(timestamp, time.Now()) {
-			return 0, protocol.ErrReplayAttack
-		}
-
-		// TODO: 不应该使用 bloom filter
-		if c.bloom != nil {
-			if c.bloom.ExistOrAdd(saltSaved) {
+			if !timestampInWindow(timestamp, time.Now()) {
+				pool.PutBuffer(headerBuf)
 				return 0, protocol.ErrReplayAttack
 			}
+
+			// TODO: 不应该使用 bloom filter
+			if c.bloom != nil {
+				if c.bloom.ExistOrAdd(saltSaved) {
+					pool.PutBuffer(headerBuf)
+					return 0, protocol.ErrReplayAttack
+				}
+			}
+
+			// SIP022 §3.1.3: the client MUST check the request salt echoed in
+			// the response header against the salt it sent, which binds the
+			// response stream to this request. The echo lives between the
+			// timestamp and the payload length in the fixed header.
+			c.saltMu.RLock()
+			sent := c.requestSalt
+			matched := len(sent) == c.cipherConf.SaltLen &&
+				bytes.Equal(sent, header[offset:offset+c.cipherConf.SaltLen])
+			c.saltMu.RUnlock()
+			if !matched {
+				pool.PutBuffer(headerBuf)
+				return 0, protocol.ErrFailAuth
+			}
+
+			// Skip request salt
+			offset += c.cipherConf.SaltLen
+
+			payloadLength = int(binary.BigEndian.Uint16(header[offset : offset+2]))
+			pool.PutBuffer(headerBuf)
+
+			c.onceRead = true
+		} else {
+			lenBuf := c.lenReadBuf[:2+c.cipherConf.TagLen]
+			if _, err := io.ReadFull(c.reader, lenBuf); err != nil {
+				return 0, err
+			}
+			payloadLenBuf, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf, nil)
+			if err != nil {
+				return 0, protocol.ErrFailAuth
+			}
+			common.BytesIncLittleEndian(nonceRead)
+			payloadLength = int(binary.BigEndian.Uint16(payloadLenBuf))
 		}
 
-		// SIP022 §3.1.3: the client MUST check the request salt echoed in
-		// the response header against the salt it sent, which binds the
-		// response stream to this request. The echo lives between the
-		// timestamp and the payload length in the fixed header.
-		c.saltMu.RLock()
-		sent := c.requestSalt
-		matched := len(sent) == c.cipherConf.SaltLen &&
-			bytes.Equal(sent, header[offset:offset+c.cipherConf.SaltLen])
-		c.saltMu.RUnlock()
-		if !matched {
-			return 0, protocol.ErrFailAuth
+		if c.cipherRead == nil {
+			return 0, oops.Errorf("cipher is not initialized")
 		}
 
-		// Skip request salt
-		offset += c.cipherConf.SaltLen
+		if len(b) >= payloadLength+c.cipherConf.TagLen {
+			// Fast path
+			// Uses b for inplace decryption if it's bigger than Payload + Tag
+			target := b[:payloadLength+c.cipherConf.TagLen]
+			if _, err = io.ReadFull(c.reader, target); err != nil {
+				return 0, err
+			}
+			if _, err = c.cipherRead.Open(b[:0], nonceRead, target, nil); err != nil {
+				return 0, protocol.ErrFailAuth
+			}
+			common.BytesIncLittleEndian(nonceRead)
+			if payloadLength == 0 {
+				continue
+			}
+			return payloadLength, nil
+		}
 
-		payloadLength = int(binary.BigEndian.Uint16(header[offset : offset+2]))
-
-		c.onceRead = true
-	} else {
-		lenBuf := c.lenReadBuf[:2+c.cipherConf.TagLen]
-		if _, err := io.ReadFull(c.reader, lenBuf); err != nil {
+		// Slow path
+		payload := pool.GetBuffer(payloadLength + c.cipherConf.TagLen)
+		if _, err = io.ReadFull(c.reader, payload); err != nil {
+			pool.PutBuffer(payload)
 			return 0, err
 		}
-		payloadLenBuf, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf, nil)
+		decrypted, err := c.cipherRead.Open(payload[:0], nonceRead, payload, nil)
 		if err != nil {
+			// Keep the original slice: Open returns nil on auth failure, so
+			// putting the result would leak the buffer.
+			pool.PutBuffer(payload)
 			return 0, protocol.ErrFailAuth
 		}
 		common.BytesIncLittleEndian(nonceRead)
-		payloadLength = int(binary.BigEndian.Uint16(payloadLenBuf))
-	}
-
-	if c.cipherRead == nil {
-		return 0, oops.Errorf("cipher is not initialized")
-	}
-
-	if len(b) >= payloadLength+c.cipherConf.TagLen {
-		// Fast path
-		// Uses b for inplace decryption if it's bigger than Payload + Tag
-		target := b[:payloadLength+c.cipherConf.TagLen]
-		if _, err = io.ReadFull(c.reader, target); err != nil {
-			return 0, err
+		if payloadLength == 0 {
+			pool.PutBuffer(payload)
+			continue
 		}
-		if _, err = c.cipherRead.Open(b[:0], nonceRead, target, nil); err != nil {
-			return 0, protocol.ErrFailAuth
+
+		n = copy(b, decrypted)
+		if len(decrypted) > n {
+			c.bufReader.fill(decrypted, n)
+		} else {
+			pool.PutBuffer(payload)
 		}
-		common.BytesIncLittleEndian(nonceRead)
-		return payloadLength, nil
+		return n, nil
 	}
-
-	// Slow path
-	payload := pool.GetBuffer(payloadLength + c.cipherConf.TagLen)
-	if _, err = io.ReadFull(c.reader, payload); err != nil {
-		pool.PutBuffer(payload)
-		return 0, err
-	}
-	decrypted, err := c.cipherRead.Open(payload[:0], nonceRead, payload, nil)
-	if err != nil {
-		// Keep the original slice: Open returns nil on auth failure, so
-		// putting the result would leak the buffer.
-		pool.PutBuffer(payload)
-		return 0, protocol.ErrFailAuth
-	}
-	common.BytesIncLittleEndian(nonceRead)
-
-	n = copy(b, decrypted)
-	if len(decrypted) > n {
-		c.bufReader.fill(decrypted, n)
-	} else {
-		pool.PutBuffer(payload)
-	}
-	return n, nil
 }
 
 func EncodeRequestHeaderInPlace(typ uint8, ts uint64, addr *socks5.AddressInfo, b []byte, dstFixed []byte, dstVar []byte) (int, int, int, error) {

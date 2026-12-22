@@ -2,14 +2,18 @@ package tuic
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/quic-go"
 )
@@ -49,6 +53,23 @@ func (p *Packets) PopFrontBlock() (packet *Packet, closed bool) {
 		return nil, true
 	}
 	return packet, false
+}
+
+func (p *Packets) PopFrontWait(deadlineCh <-chan struct{}) (packet *Packet, closed, timedOut bool) {
+	select {
+	case <-deadlineCh:
+		return nil, false, true
+	default:
+	}
+	select {
+	case packet, ok := <-p.ch:
+		if !ok {
+			return nil, true, false
+		}
+		return packet, false, false
+	case <-deadlineCh:
+		return nil, false, true
+	}
 }
 
 func (p *Packets) Close() error {
@@ -111,9 +132,8 @@ type quicStreamPacketConn struct {
 	deFraggers  map[uint16]*deFragger
 	lastSweep   time.Time
 
-	muTimer       sync.Mutex
-	deadlineTimer *time.Timer
-	deadlineAt    time.Time
+	readDeadline  protocol.Deadline
+	writeDeadline protocol.Deadline
 }
 
 // growScratch ensures the conn-private serialization buffer holds at least
@@ -140,13 +160,8 @@ func (q *quicStreamPacketConn) Close() error {
 }
 
 func (q *quicStreamPacketConn) close() (err error) {
-	q.muTimer.Lock()
-	q.deadlineAt = time.Time{}
-	if q.deadlineTimer != nil {
-		q.deadlineTimer.Stop()
-		q.deadlineTimer = nil
-	}
-	q.muTimer.Unlock()
+	q.readDeadline.Set(time.Time{})
+	q.writeDeadline.Set(time.Time{})
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -200,71 +215,52 @@ func (q *quicStreamPacketConn) close() (err error) {
 	return
 }
 
-func (q *quicStreamPacketConn) onDeadlineExpired() {
-	q.muTimer.Lock()
-	dl := q.deadlineAt
-	if dl.IsZero() || q.closed.Load() {
-		q.muTimer.Unlock()
-		return
-	}
-	if rem := time.Until(dl); rem > 0 {
-		// Either a newer SetDeadline pushed the deadline forward after this
-		// callback fired, or the timer woke slightly early; keep it armed.
-		if q.deadlineTimer != nil {
-			q.deadlineTimer.Reset(rem)
-		}
-		q.muTimer.Unlock()
-		return
-	}
-	q.deadlineAt = time.Time{}
-	// Release muTimer before Close: close() takes muTimer again to stop
-	// the deadline timer, so calling Close while holding it deadlocks.
-	q.muTimer.Unlock()
-	_ = q.Close()
-}
-
 func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
-	q.muTimer.Lock()
 	if q.closed.Load() {
-		q.muTimer.Unlock()
-		return nil
+		return net.ErrClosed
 	}
-	if q.deadlineTimer != nil {
-		q.deadlineTimer.Stop()
-	}
-	// A zero time clears the deadline (net.PacketConn contract); arming a
-	// timer with time.Until(time.Time{}) would fire immediately and close the
-	// active UDP session.
-	if t.IsZero() {
-		q.deadlineAt = time.Time{}
-		q.muTimer.Unlock()
-		return nil
-	}
-	dur := time.Until(t)
-	if dur <= 0 {
-		q.deadlineAt = time.Time{}
-		q.muTimer.Unlock()
-		_ = q.Close()
-		return nil
-	}
-	q.deadlineAt = t
-	if q.deadlineTimer == nil {
-		q.deadlineTimer = time.AfterFunc(dur, q.onDeadlineExpired)
-	} else {
-		q.deadlineTimer.Reset(dur)
-	}
-	q.muTimer.Unlock()
+	q.readDeadline.Set(t)
+	q.writeDeadline.Set(t)
 	return nil
 }
 
 func (q *quicStreamPacketConn) SetReadDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return q.SetDeadline(t)
+	if q.closed.Load() {
+		return net.ErrClosed
+	}
+	q.readDeadline.Set(t)
+	return nil
 }
 
 func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return q.SetDeadline(t)
+	if q.closed.Load() {
+		return net.ErrClosed
+	}
+	q.writeDeadline.Set(t)
+	return nil
+}
+
+// tuicAddrToAddrPort validates that a TUIC Address carries a literal IPv4 or
+// IPv6 address (rejecting AtypDomainName, whose length-prefixed 3B/15B names
+// would otherwise alias 4B/16B IP slices).
+func tuicAddrToAddrPort(a *Address) (netip.AddrPort, bool) {
+	if a == nil {
+		return netip.AddrPort{}, false
+	}
+	switch a.TYPE {
+	case AtypIPv4:
+		if len(a.ADDR) != 4 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(a.ADDR)), a.PORT), true
+	case AtypIPv6:
+		if len(a.ADDR) != 16 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(netip.AddrFrom16([16]byte(a.ADDR)), a.PORT), true
+	default:
+		return netip.AddrPort{}, false
+	}
 }
 
 // ToAddrPort converts a net.Addr to netip.AddrPort, preferring the AddrPort()
@@ -305,20 +301,28 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 	if incomingPackets != nil {
 		q.sweepDeFraggersIfDue()
 		for {
-			packet, closed := incomingPackets.PopFrontBlock()
+			dlCh := q.readDeadline.Wait()
+			packet, closed, timedOut := incomingPackets.PopFrontWait(dlCh)
+			if timedOut {
+				err = os.ErrDeadlineExceeded
+				return
+			}
 			if closed {
 				q.releaseDeFraggers()
 				err = net.ErrClosed
 				return
 			}
 			if packet.FRAG_TOTAL <= 1 {
-				n = copy(p, packet.DATA)
-				if packet.ADDR != nil {
-					addr, ok := netip.AddrFromSlice(packet.ADDR.ADDR)
-					if ok {
-						ap = netip.AddrPortFrom(addr, packet.ADDR.PORT)
-					}
+				if len(packet.DATA) > len(p) {
+					packet.Release()
+					return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
 				}
+				var ok bool
+				if ap, ok = tuicAddrToAddrPort(packet.ADDR); !ok {
+					packet.Release()
+					return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("tuic: invalid UDP source address"))
+				}
+				n = copy(p, packet.DATA)
 				packet.Release()
 				return
 			}
@@ -347,7 +351,7 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 				q.deFraggers[packet.PKT_ID] = d
 			}
 			var assembled bool
-			if n, ap, assembled = d.Feed(packet, p); assembled {
+			if n, ap, assembled, err = d.Feed(packet, p); assembled {
 				delete(q.deFraggers, packet.PKT_ID)
 				q.deFraggerMu.Unlock()
 				putDeFragger(d)
@@ -404,6 +408,11 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 	if q.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	select {
+	case <-q.writeDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	if q.deferQuicConnFn != nil {
 		defer func() {
 			q.deferQuicConnFn(q.quicConn, err)
@@ -417,6 +426,11 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 	// writeScratch cannot be raced by a post-Close growScratch allocation.
 	if q.closed.Load() {
 		return 0, net.ErrClosed
+	}
+	select {
+	case <-q.writeDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
 	}
 	pktId := uint16(fastrand.Uint32())
 	switch q.udpRelayMode {

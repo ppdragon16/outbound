@@ -142,61 +142,70 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		c.onceRead = true
 	}
 
-	// 3. Decrypt Chunk Length (2 bytes + Tag)
+	// 3. Decrypt Chunk Length (2 bytes + Tag) and Payload Chunk.
+	// Loop past valid 0-length authenticated chunks so Read never returns (0, nil).
 	lenBufSize := 2 + c.cipherConf.TagLen
 	lenBuf := c.lenReadBuf[:lenBufSize]
-
-	if _, err = io.ReadFull(c.reader, lenBuf[:lenBufSize]); err != nil {
-		return 0, err
-	}
 	nonceRead := c.nonceRead[:]
-	pLenPlain, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf[:lenBufSize], nil)
-	if err != nil {
-		return 0, protocol.ErrFailAuth
-	}
-	common.BytesIncLittleEndian(nonceRead)
-	payloadLength := int(binary.BigEndian.Uint16(pLenPlain))
-
-	// 4. Decrypt Payload Chunk
-	totalChunkLen := payloadLength + c.cipherConf.TagLen
-
-	// Fast path: User buffer is large enough for [Payload + Tag]
-	if len(b) >= totalChunkLen {
-		if _, err = io.ReadFull(c.reader, b[:totalChunkLen]); err != nil {
+	for {
+		if _, err = io.ReadFull(c.reader, lenBuf[:lenBufSize]); err != nil {
 			return 0, err
 		}
-		// In-place decryption directly into user buffer
-		if _, err = c.cipherRead.Open(b[:0], nonceRead, b[:totalChunkLen], nil); err != nil {
+		pLenPlain, err := c.cipherRead.Open(lenBuf[:0], nonceRead, lenBuf[:lenBufSize], nil)
+		if err != nil {
 			return 0, protocol.ErrFailAuth
 		}
 		common.BytesIncLittleEndian(nonceRead)
-		return payloadLength, nil
-	}
+		payloadLength := int(binary.BigEndian.Uint16(pLenPlain))
 
-	// Slow path: User buffer is too small, use pool for temporary storage
-	tempBuf := pool.GetBuffer(totalChunkLen)
-	if _, err = io.ReadFull(c.reader, tempBuf[:totalChunkLen]); err != nil {
-		pool.PutBuffer(tempBuf)
-		return 0, err
-	}
-	decrypted, err := c.cipherRead.Open(tempBuf[:0], nonceRead, tempBuf[:totalChunkLen], nil)
-	if err != nil {
-		pool.PutBuffer(tempBuf)
-		return 0, protocol.ErrFailAuth
-	}
-	common.BytesIncLittleEndian(nonceRead)
+		// 4. Decrypt Payload Chunk
+		totalChunkLen := payloadLength + c.cipherConf.TagLen
 
-	// Copy to user buffer and store leftovers
-	n = copy(b, decrypted)
-	if len(decrypted) > n {
-		// decrypted has the same backing array (and size-class cap) as
-		// tempBuf, but len == payloadLength: filling tempBuf would make the
-		// ReusableReader hand the AEAD tag to the caller as plaintext.
-		c.bufReader.fill(decrypted, n)
-	} else {
-		pool.PutBuffer(tempBuf)
+		// Fast path: User buffer is large enough for [Payload + Tag]
+		if len(b) >= totalChunkLen {
+			if _, err = io.ReadFull(c.reader, b[:totalChunkLen]); err != nil {
+				return 0, err
+			}
+			// In-place decryption directly into user buffer
+			if _, err = c.cipherRead.Open(b[:0], nonceRead, b[:totalChunkLen], nil); err != nil {
+				return 0, protocol.ErrFailAuth
+			}
+			common.BytesIncLittleEndian(nonceRead)
+			if payloadLength == 0 {
+				continue
+			}
+			return payloadLength, nil
+		}
+
+		// Slow path: User buffer is too small, use pool for temporary storage
+		tempBuf := pool.GetBuffer(totalChunkLen)
+		if _, err = io.ReadFull(c.reader, tempBuf[:totalChunkLen]); err != nil {
+			pool.PutBuffer(tempBuf)
+			return 0, err
+		}
+		decrypted, err := c.cipherRead.Open(tempBuf[:0], nonceRead, tempBuf[:totalChunkLen], nil)
+		if err != nil {
+			pool.PutBuffer(tempBuf)
+			return 0, protocol.ErrFailAuth
+		}
+		common.BytesIncLittleEndian(nonceRead)
+		if payloadLength == 0 {
+			pool.PutBuffer(tempBuf)
+			continue
+		}
+
+		// Copy to user buffer and store leftovers
+		n = copy(b, decrypted)
+		if len(decrypted) > n {
+			// decrypted has the same backing array (and size-class cap) as
+			// tempBuf, but len == payloadLength: filling tempBuf would make the
+			// ReusableReader hand the AEAD tag to the caller as plaintext.
+			c.bufReader.fill(decrypted, n)
+		} else {
+			pool.PutBuffer(tempBuf)
+		}
+		return n, nil
 	}
-	return n, nil
 }
 
 func (c *TCPConn) Write(b []byte) (n int, err error) {

@@ -87,6 +87,7 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 				InsecureSkipVerify: m.skipVerify,
 				NextProtos:         m.alpn,
 			},
+			ForceAttemptHTTP2: true,
 			// Without an idle timeout the transport pins its TLS
 			// connections (and their read/write goroutines) for the
 			// process lifetime; nothing reaps transports explicitly.

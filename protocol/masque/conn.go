@@ -241,6 +241,12 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, netip.AddrPort, error) 
 		if !ok {
 			return 0, nil, netip.AddrPort{}, errMasqueClosed
 		}
+		if len(pkt.payload) > len(p) {
+			if pkt.release != nil {
+				pkt.release(pkt.data)
+			}
+			return 0, nil, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
+		}
 		n := copy(p, pkt.payload)
 		if pkt.release != nil {
 			pkt.release(pkt.data)
@@ -252,6 +258,12 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, netip.AddrPort, error) 
 	case d, ok := <-pc.readCh:
 		if !ok {
 			return 0, nil, netip.AddrPort{}, errMasqueClosed
+		}
+		if len(d.payload) > len(p) {
+			if d.release != nil {
+				d.release(d.data)
+			}
+			return 0, nil, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
 		}
 		n := copy(p, d.payload)
 		if d.release != nil {

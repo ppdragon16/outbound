@@ -58,7 +58,7 @@ func TestLeftToReadNotDoublePutOnClose(t *testing.T) {
 			Network:  "tcp",
 		},
 	}
-	c.initRead.Do(func() {})
+	c.readInitialized = true
 	c.readChunkSizeParser = PlainChunkSizeParser{}
 	c.readPaddingGenerator = PlainPaddingGenerator{}
 	c.readNonceGenerator = func() []byte { return make([]byte, 12) }
@@ -128,7 +128,7 @@ func TestReadChunkRejectsSizeSmallerThanMinimum(t *testing.T) {
 					Network:  "tcp",
 				},
 			}
-			c.initRead.Do(func() {})
+			c.readInitialized = true
 			c.readChunkSizeParser = PlainChunkSizeParser{}
 			c.readPaddingGenerator = fixedPaddingGenerator{pad: tc.padding}
 			c.readNonceGenerator = func() []byte { return make([]byte, 12) }
@@ -314,7 +314,7 @@ func TestWriteStreamCoalescesMultiChunkAndRoundTrips(t *testing.T) {
 					Network:  "tcp",
 				},
 			}
-			rConn.initRead.Do(func() {})
+			rConn.readInitialized = true
 			if rConn.readBodyCipher, err = NewAesGcm(key); err != nil {
 				t.Fatal(err)
 			}

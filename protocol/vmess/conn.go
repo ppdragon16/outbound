@@ -46,7 +46,8 @@ const (
 
 type Conn struct {
 	net.Conn
-	initRead        sync.Once
+	readInitialized bool
+	readInitErr     error
 	initWrite       sync.Once
 	writeInitErr    error
 	metadata        Metadata
@@ -468,127 +469,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 	if c.readClosed.Load() {
 		return 0, net.ErrClosed
 	}
-	c.initRead.Do(func() {
-		r := c.getReaderLocked()
-		if c.metadata.IsClient {
-			bufSize := pool.GetBuffer(18) // 2+16
-			defer pool.PutBuffer(bufSize)
-			if _, err = io.ReadFull(r, bufSize); err != nil {
-				err = fmt.Errorf("failed to read response header length: %w", err)
-				return
-			}
-			var ciph cipher.AEAD
-			if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderLenKey))[:16]); err != nil {
-				return
-			}
-			if _, err = ciph.Open(bufSize[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderLenIV))[:12], bufSize, nil); err != nil {
-				err = fmt.Errorf("failed to decrypt response header length: %w", err)
-				return
-			}
-			headerSize := binary.BigEndian.Uint16(bufSize[:2])
-			if headerSize < 4 {
-				err = fmt.Errorf("invalid response header size: %d", headerSize)
-				return
-			}
-			buf := pool.GetBuffer(int(headerSize) + 16)
-			defer pool.PutBuffer(buf)
-			if _, err = io.ReadFull(r, buf); err != nil {
-				err = fmt.Errorf("failed to read response header: %w", err)
-				return
-			}
-			if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderPayloadKey))[:16]); err != nil {
-				return
-			}
-			if _, err = ciph.Open(buf[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderPayloadIV))[:12], buf, nil); err != nil {
-				err = fmt.Errorf("failed to decrypt response header: %w", err)
-				return
-			}
-			if buf[0] != c.responseAuth {
-				err = fmt.Errorf("unexpected response auth: %v, expect %v", buf[0], c.responseAuth)
-				return
-			}
-			respCmd := buf[2]
-			if respCmd != 0 {
-				err = fmt.Errorf("unexpected response command: %v", respCmd)
-				return
-			}
-			if c.readBodyCipher, err = c.NewAEAD(c.responseBodyKey[:]); err != nil {
-				return
-			}
-
-			if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-				c.readChunkSizeParser = NewShakeSizeParser(c.responseBodyIV[:])
-
-				if ContainOption(c.requestOptions, OptionGlobalPadding) {
-					c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
-				}
-			} else {
-				c.readChunkSizeParser = PlainChunkSizeParser{}
-			}
-			if c.readPaddingGenerator == nil {
-				c.readPaddingGenerator = PlainPaddingGenerator{}
-			}
-			c.readNonceGenerator = GenerateChunkNonce(c.responseBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
-		} else {
-			// assume that EAuthID has been read
-			buf := pool.GetBuffer(26) // len(2) + tag(16) + connection_nonce(8)
-			defer pool.PutBuffer(buf)
-			if _, err = io.ReadFull(r, buf); err != nil {
-				err = fmt.Errorf("failed to read ALength and ConnectionNonce: %w", err)
-				return
-			}
-			connectionNonce := buf[18:26]
-			c.cmdKey = c.metadata.authedCmdKey[:]
-			var ciph cipher.AEAD
-			if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
-				return
-			}
-			if _, err = ciph.Open(buf[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], buf[:18], c.metadata.authedEAuthID[:]); err != nil {
-				err = fmt.Errorf("failed to decrypt request header length: %w", err)
-				return
-			}
-			lenInstruction := binary.BigEndian.Uint16(buf)
-
-			instructionData := pool.GetBuffer(int(lenInstruction) + 16)
-			defer pool.PutBuffer(instructionData)
-			if _, err = io.ReadFull(r, instructionData); err != nil {
-				err = fmt.Errorf("failed to read instruction data: %w", err)
-				return
-			}
-			if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
-				return
-			}
-			if _, err = ciph.Open(instructionData[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], instructionData, c.metadata.authedEAuthID[:]); err != nil {
-				err = fmt.Errorf("failed to decrypt request header: %w", err)
-				return
-			}
-			if err = c.InitContext(instructionData[:lenInstruction]); err != nil {
-				return
-			}
-			if err = c.metadata.CompleteFromInstructionData(instructionData[:lenInstruction]); err != nil {
-				return
-			}
-			c.dialTgt = net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port)))
-
-			if c.readBodyCipher, err = c.NewAEAD(c.requestBodyKey[:]); err != nil {
-				return
-			}
-			if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-				c.readChunkSizeParser = NewShakeSizeParser(c.requestBodyIV[:])
-
-				if ContainOption(c.requestOptions, OptionGlobalPadding) {
-					c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
-				}
-			} else {
-				c.readChunkSizeParser = PlainChunkSizeParser{}
-			}
-			if c.readPaddingGenerator == nil {
-				c.readPaddingGenerator = PlainPaddingGenerator{}
-			}
-			c.readNonceGenerator = GenerateChunkNonce(c.requestBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
-		}
-	})
-	if err != nil {
+	if err = c.ensureReadInitLocked(); err != nil {
 		return 0, err
 	}
 	if b == nil {
@@ -677,6 +558,185 @@ func (c *Conn) readSize() (size uint16, padding uint16, err error) {
 		return size, padding, err
 	}
 	return size, padding, nil
+}
+
+// ensureReadInitLocked initializes the read-side cipher state under c.readMutex.
+// If the first read times out before any response header bytes arrive, the
+// initialization remains retryable on a subsequent Read instead of permanently
+// wedging the connection.
+func (c *Conn) ensureReadInitLocked() error {
+	if c.readInitialized {
+		return nil
+	}
+	if c.readInitErr != nil {
+		return c.readInitErr
+	}
+	r := c.getReaderLocked()
+	var err error
+	if c.metadata.IsClient {
+		bufSize := pool.GetBuffer(18) // 2+16
+		defer pool.PutBuffer(bufSize)
+		var n int
+		if n, err = io.ReadFull(r, bufSize); err != nil {
+			if n == 0 && isTimeoutErr(err) {
+				return err
+			}
+			c.readInitErr = fmt.Errorf("failed to read response header length: %w", err)
+			return c.readInitErr
+		}
+		var ciph cipher.AEAD
+		if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderLenKey))[:16]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if _, err = ciph.Open(bufSize[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderLenIV))[:12], bufSize, nil); err != nil {
+			c.readInitErr = fmt.Errorf("failed to decrypt response header length: %w", err)
+			return c.readInitErr
+		}
+		headerSize := binary.BigEndian.Uint16(bufSize[:2])
+		if headerSize < 4 {
+			c.readInitErr = fmt.Errorf("invalid response header size: %d", headerSize)
+			return c.readInitErr
+		}
+		buf := pool.GetBuffer(int(headerSize) + 16)
+		defer pool.PutBuffer(buf)
+		if _, err = io.ReadFull(r, buf); err != nil {
+			c.readInitErr = fmt.Errorf("failed to read response header: %w", err)
+			return c.readInitErr
+		}
+		if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderPayloadKey))[:16]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if _, err = ciph.Open(buf[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderPayloadIV))[:12], buf, nil); err != nil {
+			c.readInitErr = fmt.Errorf("failed to decrypt response header: %w", err)
+			return c.readInitErr
+		}
+		if buf[0] != c.responseAuth {
+			c.readInitErr = fmt.Errorf("unexpected response auth: %v, expect %v", buf[0], c.responseAuth)
+			return c.readInitErr
+		}
+		respCmd := buf[2]
+		if respCmd != 0 {
+			c.readInitErr = fmt.Errorf("unexpected response command: %v", respCmd)
+			return c.readInitErr
+		}
+		if c.readBodyCipher, err = c.NewAEAD(c.responseBodyKey[:]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+
+		if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
+			c.readChunkSizeParser = NewShakeSizeParser(c.responseBodyIV[:])
+
+			if ContainOption(c.requestOptions, OptionGlobalPadding) {
+				c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
+			}
+		} else {
+			c.readChunkSizeParser = PlainChunkSizeParser{}
+		}
+		if c.readPaddingGenerator == nil {
+			c.readPaddingGenerator = PlainPaddingGenerator{}
+		}
+		c.readNonceGenerator = GenerateChunkNonce(c.responseBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
+	} else {
+		// assume that EAuthID has been read
+		buf := pool.GetBuffer(26) // len(2) + tag(16) + connection_nonce(8)
+		defer pool.PutBuffer(buf)
+		var n int
+		if n, err = io.ReadFull(r, buf); err != nil {
+			if n == 0 && isTimeoutErr(err) {
+				return err
+			}
+			c.readInitErr = fmt.Errorf("failed to read ALength and ConnectionNonce: %w", err)
+			return c.readInitErr
+		}
+		connectionNonce := buf[18:26]
+		c.cmdKey = c.metadata.authedCmdKey[:]
+		var ciph cipher.AEAD
+		if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if _, err = ciph.Open(buf[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], buf[:18], c.metadata.authedEAuthID[:]); err != nil {
+			c.readInitErr = fmt.Errorf("failed to decrypt request header length: %w", err)
+			return c.readInitErr
+		}
+		lenInstruction := binary.BigEndian.Uint16(buf)
+
+		instructionData := pool.GetBuffer(int(lenInstruction) + 16)
+		defer pool.PutBuffer(instructionData)
+		if _, err = io.ReadFull(r, instructionData); err != nil {
+			c.readInitErr = fmt.Errorf("failed to read instruction data: %w", err)
+			return c.readInitErr
+		}
+		if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if _, err = ciph.Open(instructionData[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], instructionData, c.metadata.authedEAuthID[:]); err != nil {
+			c.readInitErr = fmt.Errorf("failed to decrypt request header: %w", err)
+			return c.readInitErr
+		}
+		if err = c.InitContext(instructionData[:lenInstruction]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if err = c.metadata.CompleteFromInstructionData(instructionData[:lenInstruction]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		c.dialTgt = net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port)))
+
+		if c.readBodyCipher, err = c.NewAEAD(c.requestBodyKey[:]); err != nil {
+			c.readInitErr = err
+			return err
+		}
+		if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
+			c.readChunkSizeParser = NewShakeSizeParser(c.requestBodyIV[:])
+
+			if ContainOption(c.requestOptions, OptionGlobalPadding) {
+				c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
+			}
+		} else {
+			c.readChunkSizeParser = PlainChunkSizeParser{}
+		}
+		if c.readPaddingGenerator == nil {
+			c.readPaddingGenerator = PlainPaddingGenerator{}
+		}
+		c.readNonceGenerator = GenerateChunkNonce(c.requestBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
+	}
+	c.readInitialized = true
+	return nil
+}
+
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (c *Conn) readWholeChunkFromPool() (b []byte, err error) {
+	c.readMutex.Lock()
+	defer c.readMutex.Unlock()
+	if c.readClosed.Load() {
+		return nil, net.ErrClosed
+	}
+	if err = c.ensureReadInitLocked(); err != nil {
+		return nil, err
+	}
+	if c.readNonceGenerator == nil {
+		return nil, net.ErrClosed
+	}
+	if c.indexToRead < len(c.leftToRead) {
+		rem := c.leftToRead[c.indexToRead:]
+		out := pool.GetBuffer(len(rem))
+		copy(out, rem)
+		pool.PutBuffer(c.leftToRead)
+		c.leftToRead = nil
+		c.indexToRead = 0
+		return out, nil
+	}
+	return c.readChunkFromPool()
 }
 
 func (c *Conn) readChunkFromPool() (b []byte, err error) {

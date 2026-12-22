@@ -265,7 +265,8 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 
 	md5Data := a.hmac(a.Key, authData)
 
-	randDataLength := a.rndPkt(&a.randomClient, md5Data)
+	var rng crypto.Shift128plusContext
+	randDataLength := a.rndPkt(&rng, md5Data)
 
 	key := common.EVPBytesToKey(base64.StdEncoding.EncodeToString(a.userKey)+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
@@ -292,7 +293,8 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 	}
 	md5Data := a.hmac(a.Key, in[len(in)-8:len(in)-1])
 
-	randDataLength := a.rndPkt(&a.randomServer, md5Data)
+	var rng crypto.Shift128plusContext
+	randDataLength := a.rndPkt(&rng, md5Data)
 
 	key := common.EVPBytesToKey(base64.StdEncoding.EncodeToString(a.userKey)+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)

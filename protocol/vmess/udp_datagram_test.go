@@ -55,7 +55,7 @@ func newDirectReadPacketAddrConn(framed []byte) *Conn {
 		dialTgt:         "203.0.113.10:53",
 		dialTgtAddrPort: netip.MustParseAddrPort("203.0.113.10:53"),
 	}
-	c.initRead.Do(func() {})
+	c.readInitialized = true
 	c.readChunkSizeParser = PlainChunkSizeParser{}
 	c.readPaddingGenerator = PlainPaddingGenerator{}
 	c.readNonceGenerator = func() []byte { return make([]byte, 12) }

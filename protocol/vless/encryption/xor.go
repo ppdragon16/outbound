@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"lukechampine.com/blake3"
 )
 
@@ -91,6 +92,10 @@ func (c *XorConn) Read(b []byte) (int, error) {
 		p = p[need:]
 	}
 	return n, err
+}
+
+func (c *XorConn) CloseWrite() error {
+	return netproxy.ForwardCloseWrite(c.Conn)
 }
 
 var _ io.ReadWriter = (*XorConn)(nil)

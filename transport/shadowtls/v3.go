@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -347,6 +348,12 @@ func (c *verifiedConn) writeRecord(p []byte) error {
 	_, err := bufs.WriteTo(c.Conn)
 	c.writeVec = [2][]byte{}
 	return err
+}
+
+func (c *verifiedConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return netproxy.ForwardCloseWrite(c.Conn)
 }
 
 func (c *verifiedConn) Upstream() any { return c.Conn }

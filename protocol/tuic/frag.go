@@ -2,10 +2,13 @@ package tuic
 
 import (
 	"encoding/binary"
+	"errors"
+	"io"
 	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
 )
@@ -226,10 +229,20 @@ type deFragger struct {
 // Feed feeds a fragment and returns the assembled result when complete.
 // Caller must call m.Release() when assembled is true (Feed releases stored
 // fragments on assembly but the caller owns m when FRAG_TOTAL <= 1).
-func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, assembled bool) {
+func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, assembled bool, err error) {
 	if m.FRAG_TOTAL <= 1 {
-		addr, _ := netip.AddrFromSlice(m.ADDR.ADDR)
-		return copy(p, m.DATA), netip.AddrPortFrom(addr, m.ADDR.PORT), true
+		if len(m.DATA) > len(p) {
+			m.Release()
+			return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(io.ErrShortBuffer)
+		}
+		ap, ok := tuicAddrToAddrPort(m.ADDR)
+		if !ok {
+			m.Release()
+			return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(errors.New("tuic: invalid UDP source address"))
+		}
+		n = copy(p, m.DATA)
+		m.Release()
+		return n, ap, true, nil
 	}
 	if m.FRAG_ID >= m.FRAG_TOTAL {
 		// Invalid fragment: release immediately.
@@ -256,22 +269,25 @@ func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, a
 		d.frags[m.FRAG_ID] = m
 		d.count++
 		if int(d.count) == len(d.frags) {
+			totalLen := 0
 			for _, frag := range d.frags {
-				if n >= len(p) {
-					break
-				}
+				totalLen += len(frag.DATA)
+			}
+			ap, addrOK := tuicAddrToAddrPort(d.frags[0].ADDR)
+			if totalLen > len(p) {
+				d.releaseAll()
+				return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(io.ErrShortBuffer)
+			}
+			if !addrOK {
+				d.releaseAll()
+				return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(errors.New("tuic: invalid UDP source address"))
+			}
+			for _, frag := range d.frags {
 				n += copy(p[n:], frag.DATA)
 			}
-			// Capture addrPort before releasing (Release nils frag.ADDR).
-			addr, _ := netip.AddrFromSlice(d.frags[0].ADDR.ADDR)
-			addrPort = netip.AddrPortFrom(addr, d.frags[0].ADDR.PORT)
 			// Release all assembled fragments back to pools.
-			for _, frag := range d.frags {
-				frag.Release()
-			}
-			d.frags = nil
-			d.count = 0
-			return n, addrPort, true
+			d.releaseAll()
+			return n, ap, true, nil
 		}
 	}
 	return

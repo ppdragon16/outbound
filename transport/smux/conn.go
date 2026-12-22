@@ -30,7 +30,7 @@ func ReadResponse(conn net.Conn) error {
 		return err
 	}
 	if status == statusError {
-		message, err := io.ReadAll(conn)
+		message, err := io.ReadAll(io.LimitReader(conn, 4096))
 		if err != nil {
 			return err
 		}

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"golang.org/x/crypto/chacha20poly1305"
 	"lukechampine.com/blake3"
@@ -81,6 +82,12 @@ func (c *CommonConn) Close() error {
 		}
 	})
 	return c.closeErr
+}
+
+func (c *CommonConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return netproxy.ForwardCloseWrite(c.Conn)
 }
 
 func (c *CommonConn) Write(b []byte) (int, error) {

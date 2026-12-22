@@ -166,11 +166,22 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	} else {
 		ua.ApplyTo(ws.header, nil)
 	}
-	// Force http/1.1 ALPN: browser ClientHellos advertise h2+h1 and the
-	// server would negotiate h2, which gorilla's upgrade cannot speak.
+	// Force HTTP/1.1-compatible ALPN: gorilla/websocket only speaks HTTP/1.1
+	// Upgrade, so advertising h2/h3 lets H2-preferring servers negotiate HTTP/2
+	// and fail every handshake with "malformed HTTP response".
 	ws.alpn = []string{"http/1.1"}
 	if len(s.Alpn) > 0 {
-		ws.alpn = strings.Split(s.Alpn, ",")
+		var filtered []string
+		for _, tok := range strings.Split(s.Alpn, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" || strings.EqualFold(tok, "h2") || strings.EqualFold(tok, "h3") {
+				continue
+			}
+			filtered = append(filtered, tok)
+		}
+		if len(filtered) > 0 {
+			ws.alpn = filtered
+		}
 	}
 	ws.tlsClientConfig.NextProtos = ws.alpn
 	if option.TlsFragment {

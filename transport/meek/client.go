@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 // maxFailedPolls bounds consecutive failed polls: after this many the
@@ -44,16 +46,18 @@ func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
 	sessionContext, finish := context.WithCancel(context.WithoutCancel(ctx))
 
 	session := &assemblerClientSession{
-		sessionID:  sessionID,
-		ctx:        sessionContext,
-		tripper:    c.tripper,
-		finish:     finish,
-		readBuffer: bytes.NewBuffer(nil),
-		writerChan: make(chan []byte),
-		readerChan: make(chan []byte, 16),
-		assembler:  c,
-		localAddr:  &net.TCPAddr{},
-		remoteAddr: &net.TCPAddr{},
+		sessionID:     sessionID,
+		ctx:           sessionContext,
+		tripper:       c.tripper,
+		finish:        finish,
+		readBuffer:    bytes.NewBuffer(nil),
+		writerChan:    make(chan []byte),
+		readerChan:    make(chan []byte, 16),
+		assembler:     c,
+		localAddr:     &net.TCPAddr{},
+		remoteAddr:    &net.TCPAddr{},
+		readDeadline:  protocol.MakeDeadline(),
+		writeDeadline: protocol.MakeDeadline(),
 	}
 
 	go session.keepRunning()
@@ -73,8 +77,10 @@ type assemblerClientSession struct {
 	ctx        context.Context
 	finish     func()
 
-	localAddr  net.Addr
-	remoteAddr net.Addr
+	localAddr     net.Addr
+	remoteAddr    net.Addr
+	readDeadline  protocol.Deadline
+	writeDeadline protocol.Deadline
 }
 
 var _ net.Conn = (*assemblerClientSession)(nil)
@@ -94,14 +100,18 @@ func (s *assemblerClientSession) RemoteAddr() net.Addr {
 }
 
 func (s *assemblerClientSession) SetDeadline(t time.Time) error {
+	s.readDeadline.Set(t)
+	s.writeDeadline.Set(t)
 	return nil
 }
 
 func (s *assemblerClientSession) SetReadDeadline(t time.Time) error {
+	s.readDeadline.Set(t)
 	return nil
 }
 
 func (s *assemblerClientSession) SetWriteDeadline(t time.Time) error {
+	s.writeDeadline.Set(t)
 	return nil
 }
 
@@ -198,12 +208,20 @@ func (s *assemblerClientSession) runOnce() {
 }
 
 func (s *assemblerClientSession) Read(p []byte) (n int, err error) {
+	dlCh := s.readDeadline.Wait()
+	select {
+	case <-dlCh:
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	if s.readBuffer.Len() == 0 {
 		select {
 		case <-s.ctx.Done():
 			// Session finished (idle cap or Close): report EOF so callers
 			// treat it as a clean stream end rather than a transport error.
 			return 0, io.EOF
+		case <-dlCh:
+			return 0, os.ErrDeadlineExceeded
 		case data := <-s.readerChan:
 			s.readBuffer.Write(data)
 		}
@@ -217,17 +235,27 @@ func (s *assemblerClientSession) Read(p []byte) (n int, err error) {
 }
 
 func (s *assemblerClientSession) Write(p []byte) (n int, err error) {
+	dlCh := s.writeDeadline.Wait()
+	select {
+	case <-dlCh:
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	buf := make([]byte, len(p))
 	copy(buf, p)
 	select {
 	case <-s.ctx.Done():
 		return 0, s.ctx.Err()
+	case <-dlCh:
+		return 0, os.ErrDeadlineExceeded
 	case s.writerChan <- buf:
 		return len(p), nil
 	}
 }
 
 func (s *assemblerClientSession) Close() error {
+	s.readDeadline.Set(time.Time{})
+	s.writeDeadline.Set(time.Time{})
 	s.finish()
 	return nil
 }

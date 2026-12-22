@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	xtls "crypto/tls"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 	"golang.org/x/net/http2"
 )
 
@@ -48,6 +50,7 @@ type Conn struct {
 	muShake             sync.Mutex
 	muFinishShakeFuncs  sync.Mutex
 	finishShakeFuncs    []func(conn net.Conn)
+	preReadDeadline     protocol.Deadline
 	plainReqBuf         []byte
 	closed              atomic.Bool
 
@@ -65,15 +68,10 @@ func (c *Conn) SetDeadline(t time.Time) error {
 		if c.conn == nil {
 			return io.EOF
 		}
-		if c.isH2 {
-			return nil
-		}
 		return c.conn.SetDeadline(t)
 	default:
+		c.preReadDeadline.Set(t)
 		c.finishShakeFuncs = append(c.finishShakeFuncs, func(conn net.Conn) {
-			if c.isH2 {
-				return
-			}
 			_ = conn.SetDeadline(t)
 		})
 		return nil
@@ -91,15 +89,10 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 		if c.conn == nil {
 			return io.EOF
 		}
-		if c.isH2 {
-			return nil
-		}
 		return c.conn.SetReadDeadline(t)
 	default:
+		c.preReadDeadline.Set(t)
 		c.finishShakeFuncs = append(c.finishShakeFuncs, func(conn net.Conn) {
-			if c.isH2 {
-				return
-			}
 			_ = conn.SetReadDeadline(t)
 		})
 		return nil
@@ -117,15 +110,9 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 		if c.conn == nil {
 			return io.EOF
 		}
-		if c.isH2 {
-			return nil
-		}
 		return c.conn.SetWriteDeadline(t)
 	default:
 		c.finishShakeFuncs = append(c.finishShakeFuncs, func(conn net.Conn) {
-			if c.isH2 {
-				return
-			}
 			_ = conn.SetWriteDeadline(t)
 		})
 		return nil
@@ -141,6 +128,7 @@ func NewConn(nextDialer netproxy.Dialer, proxy *HttpProxy, addr string, network 
 		magicNetwork:        network,
 		ctxShakeFinished:    ctxShakeFinished,
 		cancelShakeFinished: cancelShakeFinished,
+		preReadDeadline:     protocol.MakeDeadline(),
 	}
 }
 
@@ -169,6 +157,7 @@ func (c *Conn) publishConn(conn net.Conn, isH2, publishFast bool) error {
 		f(conn)
 	}
 	c.finishShakeFuncs = nil
+	c.preReadDeadline.Set(time.Time{})
 	if publishFast {
 		c.established.Store(&conn)
 	}
@@ -523,7 +512,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	if p := c.established.Load(); p != nil {
 		return (*p).Read(b)
 	}
-	<-c.ctxShakeFinished.Done()
+	dlCh := c.preReadDeadline.Wait()
+	select {
+	case <-c.ctxShakeFinished.Done():
+	case <-dlCh:
+		return 0, os.ErrDeadlineExceeded
+	}
 	if p := c.established.Load(); p != nil {
 		return (*p).Read(b)
 	}
@@ -549,6 +543,7 @@ func (c *Conn) Close() error {
 	c.closed.Store(true)
 	conn := c.conn
 	c.finishShakeFuncs = nil
+	c.preReadDeadline.Set(time.Time{})
 	c.muFinishShakeFuncs.Unlock()
 	c.cancelShakeFinished()
 	if conn != nil {
@@ -606,21 +601,208 @@ type http2Conn struct {
 	in     *io.PipeWriter
 	out    io.ReadCloser
 	cancel context.CancelFunc
+
+	dlMu         sync.Mutex
+	closed       bool
+	readTimer    *time.Timer
+	writeTimer   *time.Timer
+	readDeadline time.Time
+	writeDeadl   time.Time
+	readExpired  bool
+	writeExpired bool
+	inRead       bool
+	inWrite      bool
+}
+
+func (h *http2Conn) SetDeadline(t time.Time) error {
+	if err := h.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return h.SetWriteDeadline(t)
+}
+
+func (h *http2Conn) SetReadDeadline(t time.Time) error {
+	h.dlMu.Lock()
+	if h.closed {
+		h.dlMu.Unlock()
+		return net.ErrClosed
+	}
+	if h.readTimer != nil {
+		h.readTimer.Stop()
+	}
+	h.readDeadline = t
+	if t.IsZero() {
+		h.readExpired = false
+		h.dlMu.Unlock()
+		return nil
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		h.readExpired = true
+		abort := h.inRead
+		cancel := h.cancel
+		h.dlMu.Unlock()
+		if abort && cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+	h.readExpired = false
+	if h.readTimer == nil {
+		h.readTimer = time.AfterFunc(dur, h.onReadTimeout)
+	} else {
+		h.readTimer.Reset(dur)
+	}
+	h.dlMu.Unlock()
+	return nil
+}
+
+func (h *http2Conn) onReadTimeout() {
+	h.dlMu.Lock()
+	if h.closed || h.readDeadline.IsZero() {
+		h.dlMu.Unlock()
+		return
+	}
+	if rem := time.Until(h.readDeadline); rem > 0 {
+		if h.readTimer != nil {
+			h.readTimer.Reset(rem)
+		}
+		h.dlMu.Unlock()
+		return
+	}
+	h.readExpired = true
+	abort := h.inRead
+	cancel := h.cancel
+	h.dlMu.Unlock()
+	if abort && cancel != nil {
+		cancel()
+	}
+}
+
+func (h *http2Conn) SetWriteDeadline(t time.Time) error {
+	h.dlMu.Lock()
+	if h.closed {
+		h.dlMu.Unlock()
+		return net.ErrClosed
+	}
+	if h.writeTimer != nil {
+		h.writeTimer.Stop()
+	}
+	h.writeDeadl = t
+	if t.IsZero() {
+		h.writeExpired = false
+		h.dlMu.Unlock()
+		return nil
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		h.writeExpired = true
+		abort := h.inWrite
+		cancel := h.cancel
+		h.dlMu.Unlock()
+		if abort && cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+	h.writeExpired = false
+	if h.writeTimer == nil {
+		h.writeTimer = time.AfterFunc(dur, h.onWriteTimeout)
+	} else {
+		h.writeTimer.Reset(dur)
+	}
+	h.dlMu.Unlock()
+	return nil
+}
+
+func (h *http2Conn) onWriteTimeout() {
+	h.dlMu.Lock()
+	if h.closed || h.writeDeadl.IsZero() {
+		h.dlMu.Unlock()
+		return
+	}
+	if rem := time.Until(h.writeDeadl); rem > 0 {
+		if h.writeTimer != nil {
+			h.writeTimer.Reset(rem)
+		}
+		h.dlMu.Unlock()
+		return
+	}
+	h.writeExpired = true
+	abort := h.inWrite
+	cancel := h.cancel
+	h.dlMu.Unlock()
+	if abort && cancel != nil {
+		cancel()
+	}
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
-	return h.out.Read(p)
+	h.dlMu.Lock()
+	if h.closed {
+		h.dlMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if h.readExpired {
+		h.dlMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	h.inRead = true
+	h.dlMu.Unlock()
+
+	n, err = h.out.Read(p)
+
+	h.dlMu.Lock()
+	h.inRead = false
+	timedOut := h.readExpired && err != nil && !h.closed
+	h.dlMu.Unlock()
+	if timedOut {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (h *http2Conn) Write(p []byte) (n int, err error) {
-	return h.in.Write(p)
+	h.dlMu.Lock()
+	if h.closed {
+		h.dlMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if h.writeExpired {
+		h.dlMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	h.inWrite = true
+	h.dlMu.Unlock()
+
+	n, err = h.in.Write(p)
+
+	h.dlMu.Lock()
+	h.inWrite = false
+	timedOut := h.writeExpired && err != nil && !h.closed
+	h.dlMu.Unlock()
+	if timedOut {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (h *http2Conn) Close() error {
+	h.dlMu.Lock()
+	h.closed = true
+	if h.readTimer != nil {
+		h.readTimer.Stop()
+	}
+	if h.writeTimer != nil {
+		h.writeTimer.Stop()
+	}
+	cancel := h.cancel
+	h.dlMu.Unlock()
+
 	h.in.Close()
 	err := h.out.Close()
-	if h.cancel != nil {
-		h.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	return err
 }

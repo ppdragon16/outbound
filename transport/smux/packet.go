@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -14,6 +15,8 @@ import (
 
 type UDPConn struct {
 	Conn
+	readMu  sync.Mutex
+	writeMu sync.Mutex
 	// Pre-allocated header buffers for ReadFromAddrPort and WriteToAddrPort.
 	// They live on the struct instead of the stack so that passing slices of
 	// them to io.ReadFull / io.Writer.Write (both interface methods) does NOT
@@ -43,6 +46,8 @@ func (c *UDPConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	buf := c.rdBuf[:]
 
 	// 1. Read SOCKS5 address (ATYP + IP + PORT) into buf.
@@ -72,6 +77,8 @@ func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err er
 }
 
 func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if len(b) == 0 {
 		_, err = c.Conn.Write(nil)
 		return 0, err

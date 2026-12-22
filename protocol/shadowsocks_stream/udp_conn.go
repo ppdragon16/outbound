@@ -2,6 +2,7 @@ package shadowsocks_stream
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 
@@ -41,33 +42,41 @@ func (c *UdpConn) RemoteAddr() net.Addr {
 }
 
 func (c *UdpConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
-	n, _, err = c.PacketConn.ReadFrom(b)
-	if err != nil {
-		return n, netip.AddrPort{}, err
-	}
+	ivLen := c.cipher.InfoIVLen()
+	wireSize := min(max(len(b)+ivLen+socks.MaxAddrLen+1, 2048), 65535)
+	wireBuf := pool.GetBuffer(wireSize)
+	defer pool.PutBuffer(wireBuf)
 
-	if n < c.cipher.InfoIVLen() {
-		return 0, netip.AddrPort{}, fmt.Errorf("packet too short")
-	}
-	dec, err := c.cipher.NewDecryptor(b[:c.cipher.InfoIVLen()])
+	n, _, err = c.PacketConn.ReadFrom(wireBuf)
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	data := b[c.cipher.InfoIVLen():n]
+
+	if n < ivLen {
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
+	}
+	dec, err := c.cipher.NewDecryptor(wireBuf[:ivLen])
+	if err != nil {
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
+	}
+	data := wireBuf[ivLen:n]
 	dec.XORKeyStream(data, data)
 
 	addr := socks.SplitAddr(data)
 	if addr == nil {
-		return 0, netip.AddrPort{}, fmt.Errorf("no addr present")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("no addr present"))
 	}
 
 	from, err = netip.ParseAddrPort(addr.String())
 	if err != nil {
-		return 0, netip.AddrPort{}, fmt.Errorf("bad addr: %w", err)
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("bad addr: %w", err))
 	}
 
-	n = copy(b, data[len(addr):])
-
+	payload := data[len(addr):]
+	if len(payload) > len(b) {
+		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	n = copy(b, payload)
 	return n, from, nil
 }
 
@@ -125,25 +134,31 @@ func (c *UdpConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *UdpConn) ReadTransport(b []byte) (n int, err error) {
+	ivLen := c.cipher.InfoIVLen()
+	wireSize := min(len(b)+ivLen+1, 65535)
+	wireBuf := pool.GetBuffer(wireSize)
+	defer pool.PutBuffer(wireBuf)
 
-	n, _, err = c.PacketConn.ReadFrom(b)
-	if err != nil {
-		return n, err
-	}
-
-	if n < c.cipher.InfoIVLen() {
-		return 0, fmt.Errorf("packet too short")
-	}
-	dec, err := c.cipher.NewDecryptor(b[:c.cipher.InfoIVLen()])
+	n, _, err = c.PacketConn.ReadFrom(wireBuf)
 	if err != nil {
 		return 0, err
 	}
-	data := b[c.cipher.InfoIVLen():n]
+
+	if n < ivLen {
+		return 0, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
+	}
+	dec, err := c.cipher.NewDecryptor(wireBuf[:ivLen])
+	if err != nil {
+		return 0, netproxy.DatagramDropped(err)
+	}
+	data := wireBuf[ivLen:n]
 	dec.XORKeyStream(data, data)
 
+	if len(data) > len(b) {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 	n = copy(b, data)
-
-	return n, err
+	return n, nil
 }
 
 type UdpTransportConn struct {

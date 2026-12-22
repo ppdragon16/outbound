@@ -164,15 +164,15 @@ func TestSetDeadlineExpiryDoesNotDeadlockClose(t *testing.T) {
 		t.Fatalf("SetDeadline: %v", err)
 	}
 
-	// Wait until the deadline timer has entered Close (closed is set before
-	// close() takes muTimer). A regression that calls Close while holding
-	// muTimer leaves this Close blocked forever.
-	deadline := time.Now().Add(2 * time.Second)
-	for !q.closed.Load() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// Wait until the deadline timer has fired (non-destructively) and verify
+	// Close completes promptly without any timer/lock deadlock.
+	select {
+	case <-q.readDeadline.Wait():
+	case <-time.After(2 * time.Second):
+		t.Fatal("read deadline did not expire")
 	}
-	if !q.closed.Load() {
-		t.Fatal("deadline timer did not close the packet conn")
+	if q.closed.Load() {
+		t.Fatal("deadline expiry must not close the packet conn")
 	}
 
 	done := make(chan struct{})

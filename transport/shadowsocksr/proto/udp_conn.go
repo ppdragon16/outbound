@@ -3,6 +3,7 @@ package proto
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 
@@ -53,27 +54,39 @@ func (c *PacketConn) Write(b []byte) (n int, err error) {
 	return c.WriteTo(b, c.tgt)
 }
 
+// maxSSRUDPOverhead covers SOCKS5 address (<=259B) + auth_chain_a/b UDP
+// padding (<=126B) + auth/uid/hmac trailer (8B) + 1B overflow sentinel.
+const maxSSRUDPOverhead = socks.MaxAddrLen + 136 + 1
+
 func (c *PacketConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
-	n, err = c.PacketConn.Read(b)
+	wireSize := min(max(len(b)+maxSSRUDPOverhead, 2048), 65535)
+	wireBuf := pool.GetBuffer(wireSize)
+	defer pool.PutBuffer(wireBuf)
+
+	n, err = c.PacketConn.Read(wireBuf)
 	if err != nil {
-		return n, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, err
 	}
-	decoded, err := c.Protocol.DecodePkt(b[:n])
+	decoded, err := c.Protocol.DecodePkt(wireBuf[:n])
 	if err != nil {
-		return n, netip.AddrPort{}, err
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
 	addr := socks.SplitAddr(decoded)
 	if addr == nil {
-		return 0, netip.AddrPort{}, fmt.Errorf("no addr present")
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("no addr present"))
 	}
 
 	from, err = netip.ParseAddrPort(addr.String())
 	if err != nil {
-		return 0, netip.AddrPort{}, fmt.Errorf("bad addr: %w", err)
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("bad addr: %w", err))
 	}
 
-	n = copy(b, decoded[len(addr):])
+	payload := decoded[len(addr):]
+	if len(payload) > len(b) {
+		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	n = copy(b, payload)
 	return n, from, nil
 }
 
