@@ -96,3 +96,48 @@ func TestWriteToAddrPortNativeFragmentationRespectsOverheadAndRetriesSmallerMTU(
 		}
 	}
 }
+
+func TestDeferQuicConnTearsDownOnQuicConnectionErrors(t *testing.T) {
+	// All quic-go connection termination errors unwrap to net.ErrClosed;
+	// deferQuicConn must still trigger forceClose so dead clients are evicted
+	// from clientRing and their underlying sockets/readers are torn down.
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"IdleTimeoutError", &quic.IdleTimeoutError{}},
+		{"ApplicationError", &quic.ApplicationError{ErrorCode: 1, ErrorMessage: "peer closed"}},
+		{"TransportError", &quic.TransportError{ErrorCode: quic.NoError}},
+		{"StatelessResetError", &quic.StatelessResetError{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !errors.Is(tc.err, net.ErrClosed) {
+				t.Fatalf("precondition failed: %T does not unwrap to net.ErrClosed", tc.err)
+			}
+			closedCh := make(chan struct{}, 1)
+			c := &clientImpl{
+				onClose: func() {
+					closedCh <- struct{}{}
+				},
+			}
+			c.deferQuicConn(nil, tc.err)
+			if !c.closed.Load() {
+				t.Fatalf("deferQuicConn(%T) did not mark client closed", tc.err)
+			}
+			select {
+			case <-closedCh:
+			case <-time.After(time.Second):
+				t.Fatalf("deferQuicConn(%T) did not invoke onClose", tc.err)
+			}
+		})
+	}
+
+	// Non-fatal per-operation errors must NOT tear down the client.
+	c := &clientImpl{}
+	c.deferQuicConn(nil, os.ErrDeadlineExceeded)
+	c.deferQuicConn(nil, &quic.DatagramTooLargeError{MaxDataLen: 1200})
+	if c.closed.Load() {
+		t.Fatal("non-fatal per-operation error tore down shared TUIC client")
+	}
+}

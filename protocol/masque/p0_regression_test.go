@@ -235,6 +235,62 @@ func TestWriteToAddrPortTimeoutNoDataRaceOrStaleResult(t *testing.T) {
 	}
 }
 
+func TestPacketConnCloseDoesNotBlockOnStuckWriter(t *testing.T) {
+	target := netip.MustParseAddrPort("1.1.1.1:53")
+	ctx, cancel := context.WithCancel(context.Background())
+
+	sendStarted := make(chan struct{})
+	releaseSend := make(chan struct{})
+	defer close(releaseSend)
+
+	str := &mockDatagramStream{
+		recvFn: func(ctx context.Context) ([]byte, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		sendFn: func(b []byte) error {
+			close(sendStarted)
+			<-releaseSend
+			return nil
+		},
+	}
+
+	pc := &packetConn{
+		ctx:    ctx,
+		cancel: cancel,
+		flows:  make(map[netip.AddrPort]*udpFlow),
+		readCh: make(chan datagramMsg, 4),
+	}
+	pc.flows[target] = &udpFlow{target: target, udpAddr: net.UDPAddrFromAddrPort(target), str: str}
+
+	// Non-zero Unix epoch (0, 0) must be treated as an expired deadline, not unset.
+	_ = pc.SetWriteDeadline(time.Unix(0, 0))
+	if _, err := pc.WriteToAddrPort([]byte("epoch"), target); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WriteToAddrPort with time.Unix(0,0) err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Trigger the persistent writer goroutine and leave SendDatagram blocked.
+	_ = pc.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, err := pc.WriteToAddrPort([]byte("stuck"), target); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WriteToAddrPort err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	<-sendStarted
+
+	// Close must return immediately without waiting for the blocked SendDatagram.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- pc.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("packetConn.Close blocked waiting on persistent writer SendDatagram")
+	}
+}
+
 type trackingPacketConn struct {
 	net.PacketConn
 	closed atomic.Bool

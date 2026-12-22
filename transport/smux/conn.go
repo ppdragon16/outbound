@@ -115,9 +115,20 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		}
 		hdrLen := buf.Len()
 		buf.Write(b)
+		type enqueuedTracker interface {
+			BytesEnqueued() uint32
+		}
+		tracker, hasTracker := c.Conn.(enqueuedTracker)
+		var enqueuedBefore uint32
+		if hasTracker {
+			enqueuedBefore = tracker.BytesEnqueued()
+		}
 		written, werr := c.Conn.Write(buf.Bytes())
 		if werr != nil {
-			if written > 0 {
+			// Also poison when a smux Stream enqueued the StreamRequest frame
+			// into sendLoop before timing out in Phase 2 (written == 0, yet
+			// sendLoop will still transmit the header on the wire).
+			if written > 0 || (hasTracker && tracker.BytesEnqueued() != enqueuedBefore) {
 				c.writeBroken = true
 			}
 			if written > hdrLen {

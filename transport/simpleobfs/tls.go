@@ -4,6 +4,7 @@ package simpleobfs
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -55,6 +56,9 @@ func (to *TLSObfs) Read(b []byte) (int, error) {
 
 		n, err := io.ReadFull(to.Conn, b[:length])
 		to.remain -= n
+		if to.remain > 0 && errors.Is(err, io.EOF) {
+			return n, io.ErrUnexpectedEOF
+		}
 		return n, err
 	}
 
@@ -73,6 +77,9 @@ func (to *TLSObfs) Read(b []byte) (int, error) {
 			n, err := io.ReadFull(to.Conn, to.hdrBuf[to.hdrOff:hdrLen])
 			to.hdrOff += n
 			if err != nil {
+				if to.hdrOff > 0 && errors.Is(err, io.EOF) {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return 0, err
 			}
 		}
@@ -87,11 +94,17 @@ func (to *TLSObfs) Read(b []byte) (int, error) {
 		if length > len(b) {
 			n, err := to.Conn.Read(b)
 			to.remain = length - n
+			if to.remain > 0 && errors.Is(err, io.EOF) {
+				return n, io.ErrUnexpectedEOF
+			}
 			return n, err
 		}
 		n, err := io.ReadFull(to.Conn, b[:length])
 		if n < length {
 			to.remain = length - n
+		}
+		if to.remain > 0 && errors.Is(err, io.EOF) {
+			return n, io.ErrUnexpectedEOF
 		}
 		return n, err
 	}

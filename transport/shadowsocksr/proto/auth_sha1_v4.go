@@ -68,7 +68,9 @@ func (a *authSHA1v4) packData(data []byte) (outData []byte) {
 	// 2~3, crc of out length
 	crc32 := crypto.CalcCRC32(outData, 2)
 	binary.LittleEndian.PutUint16(outData[2:4], uint16(crc32&0xFFFF))
-	// 4, rand length
+	// 4, rand length (zero padding region first so reused packScratch never
+	// leaks prior plaintext chunks).
+	clear(outData[4 : 4+randLength])
 	if randLength < 128 {
 		outData[4] = uint8(randLength & 0xFF)
 	} else {

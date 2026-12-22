@@ -214,12 +214,6 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	if err != nil {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
-	if !cacheHit {
-		c.lastReadMu.Lock()
-		copy(c.lastReadSessionID[:], sessionID)
-		c.lastReadCipher = ciph
-		c.lastReadMu.Unlock()
-	}
 
 	// Message header must contain at least type(1) + time(8) + paddingLen(2)
 	if len(decrypted) < 19 {
@@ -240,6 +234,12 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	// server packet to our client session.
 	if !bytes.Equal(decrypted[9:17], c.sessionID[:]) {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(protocol.ErrFailAuth)
+	}
+	if !cacheHit {
+		c.lastReadMu.Lock()
+		copy(c.lastReadSessionID[:], sessionID)
+		c.lastReadCipher = ciph
+		c.lastReadMu.Unlock()
 	}
 
 	// Padding length follows client_session_id (bytes 17..19).

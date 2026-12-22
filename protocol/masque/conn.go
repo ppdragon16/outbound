@@ -218,15 +218,20 @@ func (pc *packetConn) ensureWriterLocked() (chan masqueWriteReq, error) {
 		pc.mu.Unlock()
 		return nil, errMasqueClosed
 	}
-	pc.flowWG.Add(1)
 	pc.mu.Unlock()
 	ch := make(chan masqueWriteReq)
 	pc.wreqCh = ch
 	go func() {
-		defer pc.flowWG.Done()
 		for {
+			if pc.ctx.Err() != nil {
+				return
+			}
 			select {
 			case req := <-ch:
+				if pc.ctx.Err() != nil {
+					req.res <- errMasqueClosed
+					return
+				}
 				req.res <- req.flow.str.SendDatagram(req.buf)
 			case <-pc.ctx.Done():
 				return
@@ -548,7 +553,11 @@ func (pc *packetConn) SetWriteDeadline(t time.Time) error {
 	if t.IsZero() {
 		pc.writeDeadline.Store(0)
 	} else {
-		pc.writeDeadline.Store(t.UnixNano())
+		ns := t.UnixNano()
+		if ns == 0 {
+			ns = 1
+		}
+		pc.writeDeadline.Store(ns)
 	}
 	return nil
 }

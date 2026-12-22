@@ -153,6 +153,21 @@ func encodeFrame(dst []byte, frame frame) int {
 	return headerOverHeadSize + dataLen
 }
 
+func writeFrameForStream(session *session, st *stream, frame frame) (int, error) {
+	size, err := encodedFrameSize(frame)
+	if err != nil {
+		return 0, err
+	}
+	buffer := pool.GetBuffer(size)
+	defer pool.PutBuffer(buffer)
+
+	encodeFrame(buffer, frame)
+	if _, err := session.writeConnWithStreamDeadline(buffer, st.id, st.getWriteDeadline); err != nil {
+		return 0, err
+	}
+	return len(frame.data), nil
+}
+
 // writeDataFrames splits a large payload into chunks respecting
 // maxFramePayloadSize, sending each as a PSH frame.
 func writeDataFrames(session *session, sid uint32, data []byte, deadline time.Time) (int, error) {
@@ -166,6 +181,26 @@ func writeDataFrames(session *session, sid uint32, data []byte, deadline time.Ti
 		frame := newFrame(cmdPSH, sid)
 		frame.data = data[written:end]
 		if _, err := writeFrameWithDeadline(session, frame, deadline); err != nil {
+			return written, err
+		}
+		written = end
+	}
+	return written, nil
+}
+
+// writeDataFramesForStream is writeDataFrames bound to st's live write deadline
+// so a concurrent st.SetWriteDeadline can interrupt an in-flight write.
+func writeDataFramesForStream(session *session, st *stream, data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+
+	written := 0
+	for written < len(data) {
+		end := min(written+maxFramePayloadSize, len(data))
+		frame := newFrame(cmdPSH, st.id)
+		frame.data = data[written:end]
+		if _, err := writeFrameForStream(session, st, frame); err != nil {
 			return written, err
 		}
 		written = end

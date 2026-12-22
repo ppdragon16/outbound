@@ -470,8 +470,16 @@ func (s *stream) sendWindowUpdate(consumed uint32) error {
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
-	_, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.readDeadline, s.chReaderWakeup, nil, s.die, CLSCTRL) // <-- NOTE(x): use control channel
+	_, _, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.readDeadline, s.chReaderWakeup, nil, s.die, CLSCTRL) // <-- NOTE(x): use control channel
 	return err
+}
+
+// BytesEnqueued returns the cumulative payload bytes enqueued into the session
+// shaper for this stream (modulo 2^32). Callers wrapping a Stream can compare
+// this counter across a failed Write to tell whether a frame was committed to
+// sendLoop despite returning (0, ErrTimeout) in Phase 2.
+func (s *stream) BytesEnqueued() uint32 {
+	return atomic.LoadUint32(&s.numWritten)
 }
 
 // waitRead blocks until a read event occurs or a deadline is reached.
@@ -567,8 +575,10 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 		}
 
 		frame.data = b[:size]
-		n, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
-		atomic.AddUint32(&s.numWritten, uint32(size))
+		n, enqueued, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
+		if enqueued {
+			atomic.AddUint32(&s.numWritten, uint32(size))
+		}
 		sent += n
 		if err != nil {
 			return sent, err
@@ -637,8 +647,10 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				// transmit of frame
-				nw, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
-				atomic.AddUint32(&s.numWritten, uint32(size))
+				nw, enqueued, err := s.sess.writeFrameWithDynamicDeadline(frame, &s.writeDeadline, s.chWriterWakeup, s.chWriteClosed, s.die, CLSDATA)
+				if enqueued {
+					atomic.AddUint32(&s.numWritten, uint32(size))
+				}
 				sent += nw
 				if err != nil {
 					return sent, err

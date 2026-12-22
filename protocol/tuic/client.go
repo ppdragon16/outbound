@@ -392,9 +392,7 @@ func (t *clientImpl) handleMessage(quicConn quic.Connection) (err error) {
 func (t *clientImpl) deferQuicConn(quicConn quic.Connection, err error) {
 	if err == nil ||
 		errors.Is(err, common.ErrTooManyOpenStreams) ||
-		errors.Is(err, os.ErrDeadlineExceeded) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, context.Canceled) {
+		errors.Is(err, os.ErrDeadlineExceeded) {
 		return
 	}
 	var datagramDropped *netproxy.ErrDatagramDropped

@@ -267,24 +267,27 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 			}
 			// Dial failed: check once whether another concurrent dial left a
 			// usable session before returning err (avoids 100% CPU spin on an
-			// unreachable node).
-			var fallback *pooledSession
-			for _, existing := range s.sessions {
-				if existing.IsClosed() || existing.IsStreamIDFull() {
-					continue
+			// unreachable node). Do not return a pooled session if the dialer
+			// has closed or the caller's context is already cancelled/expired.
+			if !s.closed.Load() && ctx.Err() == nil {
+				var fallback *pooledSession
+				for _, existing := range s.sessions {
+					if existing.IsClosed() || existing.IsStreamIDFull() {
+						continue
+					}
+					if s.Concurrency <= 0 || existing.NumStreams()+existing.reserved < s.Concurrency {
+						fallback = existing
+						break
+					}
 				}
-				if s.Concurrency <= 0 || existing.NumStreams()+existing.reserved < s.Concurrency {
-					fallback = existing
-					break
+				if fallback != nil {
+					fallback.spare = false
+					fallback.reserved++
+					s.dialCond.Broadcast()
+					s.mu.Unlock()
+					s.maybeReplenish()
+					return fallback, nil
 				}
-			}
-			if fallback != nil {
-				fallback.spare = false
-				fallback.reserved++
-				s.dialCond.Broadcast()
-				s.mu.Unlock()
-				s.maybeReplenish()
-				return fallback, nil
 			}
 			s.dialCond.Broadcast()
 			s.mu.Unlock()

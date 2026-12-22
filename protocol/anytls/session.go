@@ -23,12 +23,15 @@ type session struct {
 	conn     net.Conn
 	connLock sync.Mutex
 
-	// writeDeadlineMu protects userWriteDeadline and serializes deadline
-	// updates/restorations on s.conn so internal control writes (Probe, FIN,
-	// heartbeat replies) and per-stream deadlined writes never leave a stale
-	// deadline behind to poison subsequent caller writes.
-	writeDeadlineMu   sync.Mutex
-	userWriteDeadline time.Time
+	// writeDeadlineMu protects userWriteDeadline, activeWriteDeadline, and
+	// activeWriterSID, serializing deadline updates/restorations on s.conn so
+	// internal control writes (Probe, FIN, heartbeat replies) and per-stream
+	// deadlined writes never clobber each other or leave a stale deadline
+	// behind to poison subsequent caller writes.
+	writeDeadlineMu     sync.Mutex
+	userWriteDeadline   time.Time
+	activeWriteDeadline time.Time
+	activeWriterSID     uint32
 
 	// flusher, when set, drains the TLS record coalescer sitting under
 	// conn after each framed write burst and before the raw close, so a
@@ -81,9 +84,12 @@ func (s *session) newStream(addr string) (*stream, error) {
 		return nil, net.ErrClosed
 	}
 	// Clear any stale deadline left by another goroutine before
-	// session re-entry. DAE sets its own deadlines on the returned
-	// stream afterwards.
-	s.clearDeadlines()
+	// session re-entry when the session is idle. Skip while sibling
+	// multiplexed streams (e.g. d.udpSession) are active so we do not
+	// wipe their deadlines.
+	if s.activeStreams.Load() == 0 {
+		s.clearDeadlines()
+	}
 
 	tgtAddr, err := socks.ParseAddr(addr)
 	if err != nil {
@@ -151,10 +157,14 @@ func (s *session) removeStream(sid uint32) {
 		delete(s.streams, sid)
 		s.activeStreams.Add(-1)
 	}
+	remaining := s.activeStreams.Load()
 	s.streamLock.Unlock()
 
-	// Clear any deadlines the stream set on the underlying connection.
-	s.clearDeadlines()
+	// Clear any deadlines the stream set on the underlying connection once
+	// no multiplexed streams remain active on this session.
+	if remaining == 0 {
+		s.clearDeadlines()
+	}
 
 	if s.closed.Load() {
 		return
@@ -380,7 +390,30 @@ func (s *session) GetPadding() *paddingFactory {
 func (s *session) setUserWriteDeadline(t time.Time) error {
 	s.writeDeadlineMu.Lock()
 	s.userWriteDeadline = t
-	err := s.conn.SetWriteDeadline(t)
+	var err error
+	if s.activeWriteDeadline.IsZero() {
+		err = s.conn.SetWriteDeadline(t)
+	} else if !t.IsZero() && t.Before(s.activeWriteDeadline) {
+		err = s.conn.SetWriteDeadline(t)
+	}
+	s.writeDeadlineMu.Unlock()
+	return err
+}
+
+func (s *session) updateActiveStreamWriteDeadline(sid uint32, t time.Time) error {
+	if sid == 0 {
+		return nil
+	}
+	s.writeDeadlineMu.Lock()
+	var err error
+	if s.activeWriterSID == sid {
+		s.activeWriteDeadline = t
+		if !t.IsZero() {
+			err = s.conn.SetWriteDeadline(t)
+		} else {
+			err = s.conn.SetWriteDeadline(s.userWriteDeadline)
+		}
+	}
 	s.writeDeadlineMu.Unlock()
 	return err
 }
@@ -398,6 +431,9 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	if !deadline.IsZero() && !deadline.After(time.Now()) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
 	if s.closed.Load() {
@@ -408,11 +444,14 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 			return 0, os.ErrDeadlineExceeded
 		}
 		s.writeDeadlineMu.Lock()
+		s.activeWriteDeadline = deadline
 		err := s.conn.SetWriteDeadline(deadline)
-		s.writeDeadlineMu.Unlock()
 		if err != nil {
+			s.activeWriteDeadline = time.Time{}
+			s.writeDeadlineMu.Unlock()
 			return 0, err
 		}
+		s.writeDeadlineMu.Unlock()
 		// Always restore the session's tracked caller write deadline before
 		// releasing connLock:
 		// - If the caller had no write deadline (zero), Probe/FIN's 5s deadline
@@ -422,10 +461,61 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 		//   wiped or overwritten.
 		defer func() {
 			s.writeDeadlineMu.Lock()
+			s.activeWriteDeadline = time.Time{}
 			_ = s.conn.SetWriteDeadline(s.userWriteDeadline)
 			s.writeDeadlineMu.Unlock()
 		}()
 	}
+	return s.writeConnAndFlushLocked(b)
+}
+
+// writeConnWithStreamDeadline writes b under connLock while binding the active
+// writer to sid so a concurrent stream.SetWriteDeadline(t) on that same stream
+// interrupts an in-flight write without disturbing other multiplexed streams.
+func (s *session) writeConnWithStreamDeadline(b []byte, sid uint32, getDeadline func() time.Time) (n int, err error) {
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if dl := getDeadline(); !dl.IsZero() && !dl.After(time.Now()) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	s.connLock.Lock()
+	defer s.connLock.Unlock()
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	s.writeDeadlineMu.Lock()
+	s.activeWriterSID = sid
+	dl := getDeadline()
+	if !dl.IsZero() && !dl.After(time.Now()) {
+		s.activeWriterSID = 0
+		s.writeDeadlineMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	s.activeWriteDeadline = dl
+	if !dl.IsZero() {
+		if err := s.conn.SetWriteDeadline(dl); err != nil {
+			s.activeWriterSID = 0
+			s.activeWriteDeadline = time.Time{}
+			s.writeDeadlineMu.Unlock()
+			return 0, err
+		}
+	}
+	s.writeDeadlineMu.Unlock()
+	defer func() {
+		s.writeDeadlineMu.Lock()
+		needRestore := !s.activeWriteDeadline.IsZero()
+		s.activeWriterSID = 0
+		s.activeWriteDeadline = time.Time{}
+		if needRestore {
+			_ = s.conn.SetWriteDeadline(s.userWriteDeadline)
+		}
+		s.writeDeadlineMu.Unlock()
+	}()
+	return s.writeConnAndFlushLocked(b)
+}
+
+func (s *session) writeConnAndFlushLocked(b []byte) (n int, err error) {
 	n, err = s.writeConnLocked(b)
 	if err != nil {
 		s.writeBroken.Store(true)

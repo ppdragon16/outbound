@@ -193,7 +193,7 @@ func (c *stream) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 
-	return writeDataFrames(c.session, c.id, b, c.getWriteDeadline())
+	return writeDataFramesForStream(c.session, c, b)
 }
 
 func (c *stream) getWriteDeadline() time.Time {
@@ -446,7 +446,15 @@ func (c *stream) SetWriteDeadline(t time.Time) error {
 	if t.IsZero() {
 		c.writeDeadline.Store(0)
 	} else {
-		c.writeDeadline.Store(t.UnixNano())
+		ns := t.UnixNano()
+		if ns == 0 {
+			// Avoid colliding with the 0 = unset sentinel for time.Unix(0, 0).
+			ns = 1
+		}
+		c.writeDeadline.Store(ns)
+	}
+	if c.session != nil {
+		return c.session.updateActiveStreamWriteDeadline(c.id, t)
 	}
 	return nil
 }
@@ -461,6 +469,10 @@ type packetStream struct {
 	// before the write would pin a stream whose first frame failed to the
 	// wrong framing, which the server can never parse.
 	udpWriteAddr bool
+	// writeBroken is set under writeMu if a multi-frame (>32 KiB) UDP datagram
+	// fails after writing at least one frame, leaving the stream off a
+	// length-prefixed datagram boundary.
+	writeBroken bool
 }
 
 func (ps *packetStream) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -564,9 +576,15 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	if ps.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	var desynced bool
+	defer func() {
+		if desynced {
+			_ = ps.Close()
+		}
+	}()
 	ps.writeMu.Lock()
 	defer ps.writeMu.Unlock()
-	if ps.closed.Load() {
+	if ps.closed.Load() || ps.writeBroken {
 		return 0, net.ErrClosed
 	}
 
@@ -601,7 +619,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 			}
 			binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
 			copy(data[1+tgtAddrLen+2:], p)
-			if _, err := ps.session.writeConnWithDeadline(buf, ps.getWriteDeadline()); err != nil {
+			if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.id, ps.getWriteDeadline); err != nil {
 				return 0, err
 			}
 			ps.udpWriteAddr = true
@@ -624,7 +642,12 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
 		copy(data[1+tgtAddrLen+2:], p)
 
-		if _, err := writeDataFrames(ps.session, ps.id, data, ps.getWriteDeadline()); err != nil {
+		nw, err := writeDataFramesForStream(ps.session, ps.stream, data)
+		if err != nil {
+			if nw > 0 {
+				ps.writeBroken = true
+				desynced = true
+			}
 			return 0, err
 		}
 		ps.udpWriteAddr = true
@@ -641,7 +664,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
 		binary.BigEndian.PutUint16(buf[headerOverHeadSize:], uint16(len(p)))
 		copy(buf[headerOverHeadSize+2:], p)
-		if _, err := ps.session.writeConnWithDeadline(buf, ps.getWriteDeadline()); err != nil {
+		if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.id, ps.getWriteDeadline); err != nil {
 			return 0, err
 		}
 		return len(p), nil
@@ -652,7 +675,12 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	binary.BigEndian.PutUint16(data, uint16(len(p)))
 	copy(data[2:], p)
 
-	if _, err := writeDataFrames(ps.session, ps.id, data, ps.getWriteDeadline()); err != nil {
+	nw, err := writeDataFramesForStream(ps.session, ps.stream, data)
+	if err != nil {
+		if nw > 0 {
+			ps.writeBroken = true
+			desynced = true
+		}
 		return 0, err
 	}
 	return len(p), nil

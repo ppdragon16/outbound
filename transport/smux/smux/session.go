@@ -956,7 +956,9 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 // writeFrameWithDynamicDeadline writes a frame while dynamically observing
 // updates to deadlineAtom via wakeup (e.g. SetWriteDeadline called concurrently
 // while Write is blocked in the shaper or waiting for sendLoop) as well as
-// per-stream close signals.
+// per-stream close signals. It returns enqueued=true iff the frame was handed
+// to s.shaper (and thus will still be transmitted by sendLoop even if waiting
+// for resultCh subsequently times out).
 func (s *Session) writeFrameWithDynamicDeadline(
 	f Frame,
 	deadlineAtom *atomic.Int64,
@@ -964,21 +966,21 @@ func (s *Session) writeFrameWithDynamicDeadline(
 	writeClosed <-chan struct{},
 	streamDie <-chan struct{},
 	class CLASSID,
-) (int, error) {
+) (n int, enqueued bool, err error) {
 	select {
 	case <-s.chSocketWriteError:
-		return 0, s.socketWriteError.Load().(error)
+		return 0, false, s.socketWriteError.Load().(error)
 	case <-s.die:
-		return 0, io.ErrClosedPipe
+		return 0, false, io.ErrClosedPipe
 	case <-writeClosed:
-		return 0, io.ErrClosedPipe
+		return 0, false, io.ErrClosedPipe
 	case <-streamDie:
-		return 0, io.ErrClosedPipe
+		return 0, false, io.ErrClosedPipe
 	default:
 	}
 	if deadlineAtom != nil {
 		if d := deadlineAtom.Load(); d > 0 && time.Until(time.Unix(0, d)) <= 0 {
-			return 0, ErrTimeout
+			return 0, false, ErrTimeout
 		}
 	}
 
@@ -1036,7 +1038,7 @@ func (s *Session) writeFrameWithDynamicDeadline(
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, ErrTimeout
+			return 0, false, ErrTimeout
 		}
 		select {
 		case s.shaper <- req:
@@ -1048,31 +1050,31 @@ func (s *Session) writeFrameWithDynamicDeadline(
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, io.ErrClosedPipe
+			return 0, false, io.ErrClosedPipe
 		case <-writeClosed:
 			if ownedBuf != nil {
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, io.ErrClosedPipe
+			return 0, false, io.ErrClosedPipe
 		case <-streamDie:
 			if ownedBuf != nil {
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, io.ErrClosedPipe
+			return 0, false, io.ErrClosedPipe
 		case <-s.chSocketWriteError:
 			if ownedBuf != nil {
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, s.socketWriteError.Load().(error)
+			return 0, false, s.socketWriteError.Load().(error)
 		case <-deadlineCh:
 			if ownedBuf != nil {
 				pool.PutBuffer(ownedBuf)
 			}
 			resultChanPool.Put(resultCh)
-			return 0, ErrTimeout
+			return 0, false, ErrTimeout
 		}
 	}
 
@@ -1082,30 +1084,30 @@ waitResult:
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
-			return result.n, result.err
+			return result.n, true, result.err
 		default:
 		}
 		deadlineCh, expired := armDeadline()
 		if expired {
 			// Cannot recycle channel here - sendLoop may still write to it.
-			return 0, ErrTimeout
+			return 0, true, ErrTimeout
 		}
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
-			return result.n, result.err
+			return result.n, true, result.err
 		case <-wakeup:
 			continue
 		case <-s.die:
-			return 0, io.ErrClosedPipe
+			return 0, true, io.ErrClosedPipe
 		case <-writeClosed:
-			return 0, io.ErrClosedPipe
+			return 0, true, io.ErrClosedPipe
 		case <-streamDie:
-			return 0, io.ErrClosedPipe
+			return 0, true, io.ErrClosedPipe
 		case <-s.chSocketWriteError:
-			return 0, s.socketWriteError.Load().(error)
+			return 0, true, s.socketWriteError.Load().(error)
 		case <-deadlineCh:
-			return 0, ErrTimeout
+			return 0, true, ErrTimeout
 		}
 	}
 }

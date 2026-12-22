@@ -106,3 +106,133 @@ func TestSessionConnTransportEOFMarksDeadNotPooled(t *testing.T) {
 		t.Fatal("sessionConn.Close must tear down session after transport EOF instead of returning to pool")
 	}
 }
+
+type blockingDeadlineConn struct {
+	recordingDeadlineConn
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingDeadlineConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.entered:
+	default:
+		close(c.entered)
+	}
+	<-c.release
+	return len(p), nil
+}
+
+func TestSessionClearDeadlinesDoesNotDisarmActiveProbeDeadline(t *testing.T) {
+	raw := &blockingDeadlineConn{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := newSession(raw, 1)
+	s.sendPadding = false
+
+	probeDone := make(chan error, 1)
+	go func() {
+		probeDone <- s.Probe()
+	}()
+	<-raw.entered
+
+	// Concurrent clearDeadlines must NOT overwrite the active Probe deadline with zero.
+	s.clearDeadlines()
+	raw.mu.Lock()
+	during := raw.lastWriteDL
+	raw.mu.Unlock()
+	if during.IsZero() {
+		close(raw.release)
+		<-probeDone
+		t.Fatal("clearDeadlines wiped active Probe write deadline to zero while Probe was in flight")
+	}
+
+	close(raw.release)
+	if err := <-probeDone; err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	raw.mu.Lock()
+	after := raw.lastWriteDL
+	raw.mu.Unlock()
+	if !after.IsZero() {
+		t.Fatalf("Probe left deadline %v after completion, want zero", after)
+	}
+}
+
+func TestStreamSetWriteDeadlineInterruptsBlockedWriteAndUnixEpoch(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	s := newSession(c1, 1)
+	s.sendPadding = false
+	st := newStream(s, 7)
+	defer st.closeRead()
+
+	// time.Unix(0, 0) must not collide with the 0 = unset sentinel.
+	if err := st.SetWriteDeadline(time.Unix(0, 0)); err != nil {
+		t.Fatalf("SetWriteDeadline(Unix(0,0)): %v", err)
+	}
+	if _, err := st.Write([]byte("epoch")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write with time.Unix(0,0) err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Clear deadline, start a blocked Write, then interrupt it via SetWriteDeadline(now).
+	if err := st.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetWriteDeadline(zero): %v", err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := st.Write([]byte("blocked"))
+		writeDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if err := st.SetWriteDeadline(time.Now()); err != nil {
+		t.Fatalf("SetWriteDeadline(now): %v", err)
+	}
+	select {
+	case err := <-writeDone:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("interrupted stream.Write err = %v, want os.ErrDeadlineExceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream.SetWriteDeadline(now) did not interrupt blocked stream.Write")
+	}
+}
+
+type failOnNthWriteConn struct {
+	nopConn
+	failAt int
+	calls  int
+}
+
+func (c *failOnNthWriteConn) Write(p []byte) (int, error) {
+	c.calls++
+	if c.calls == c.failAt {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return len(p), nil
+}
+
+func TestPacketStreamPartialMultiFrameWriteClosesStream(t *testing.T) {
+	raw := &failOnNthWriteConn{failAt: 2}
+	s := newSession(raw, 1)
+	s.sendPadding = false
+	ps := &packetStream{
+		stream: newStream(s, 1),
+		addr:   netip.MustParseAddrPort("1.1.1.1:53"),
+	}
+
+	// Payload > 32 KiB splits across 2 PSH frames; fail the 2nd frame.
+	big := make([]byte, maxFramePayloadSize+128)
+	if _, err := ps.WriteToAddrPort(big, ps.addr); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("partial multi-frame WriteToAddrPort err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if !ps.closed.Load() {
+		t.Fatal("packetStream must be closed after partial multi-frame write to prevent UDP framing corruption")
+	}
+	if _, err := ps.WriteToAddrPort([]byte("next"), ps.addr); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("subsequent WriteToAddrPort err = %v, want net.ErrClosed", err)
+	}
+}
