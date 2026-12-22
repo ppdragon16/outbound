@@ -549,6 +549,9 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 	}
 	ps.writeMu.Lock()
 	defer ps.writeMu.Unlock()
+	if ps.closed.Load() {
+		return 0, net.ErrClosed
+	}
 
 	if !ps.udpWriteAddr {
 		addr := ap.Addr().Unmap()

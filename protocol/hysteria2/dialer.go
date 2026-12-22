@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
-
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -41,20 +39,16 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	if err != nil {
 		return nil, err
 	}
-	var tlsCfg utls.Config
-	if header.TlsConfig != nil {
-		tlsCfg = utls.Config{
-			ServerName:            header.TlsConfig.ServerName,
-			InsecureSkipVerify:    header.TlsConfig.InsecureSkipVerify,
-			VerifyPeerCertificate: header.TlsConfig.VerifyPeerCertificate,
-			RootCAs:               header.TlsConfig.RootCAs,
-		}
-	}
 	config := &client.Config{
-		TLSConfig:  tlsCfg,
 		Auth:       header.User,
 		FastOpen:   true,
 		NextDialer: nextDialer,
+	}
+	if header.TlsConfig != nil {
+		config.TLSConfig.ServerName = header.TlsConfig.ServerName
+		config.TLSConfig.InsecureSkipVerify = header.TlsConfig.InsecureSkipVerify
+		config.TLSConfig.VerifyPeerCertificate = header.TlsConfig.VerifyPeerCertificate
+		config.TLSConfig.RootCAs = header.TlsConfig.RootCAs
 	}
 	// hysteria2's auth round trip is HTTP/3, and quic-go's http3 dialer refuses
 	// multi-version configs, so preferring v2 pins it (no v1 fallback).

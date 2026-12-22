@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -20,6 +22,7 @@ type Conn struct {
 	leftOff             int
 
 	writeBroken bool
+	closed      atomic.Bool
 	writeMu     sync.Mutex
 	readMu      sync.Mutex
 }
@@ -37,14 +40,20 @@ func NewConn(c net.Conn, proto IProtocol) (*Conn, error) {
 	}, nil
 }
 
+func (c *Conn) releaseLeftBufLocked() {
+	if c.leftBuf != nil {
+		pool.PutBuffer(c.leftBuf)
+		c.leftBuf = nil
+		c.leftOff = 0
+	}
+}
+
 func (c *Conn) Close() error {
+	c.closed.Store(true)
+	_ = c.Conn.SetReadDeadline(time.Now())
 	err := c.Conn.Close()
 	if c.readMu.TryLock() {
-		if c.leftBuf != nil {
-			pool.PutBuffer(c.leftBuf)
-			c.leftBuf = nil
-			c.leftOff = 0
-		}
+		c.releaseLeftBufLocked()
 		c.readMu.Unlock()
 	}
 	return err
@@ -55,7 +64,20 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, nil
 	}
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		if c.closed.Load() {
+			c.releaseLeftBufLocked()
+		}
+		c.readMu.Unlock()
+		if c.closed.Load() {
+			c.readMu.Lock()
+			c.releaseLeftBufLocked()
+			c.readMu.Unlock()
+		}
+	}()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	// Conn Read: obfs->ss->proto
 	if c.leftBuf != nil {
 		n = copy(b, c.leftBuf[c.leftOff:])

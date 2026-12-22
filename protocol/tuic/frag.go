@@ -227,8 +227,8 @@ type deFragger struct {
 }
 
 // Feed feeds a fragment and returns the assembled result when complete.
-// Caller must call m.Release() when assembled is true (Feed releases stored
-// fragments on assembly but the caller owns m when FRAG_TOTAL <= 1).
+// Feed always takes ownership of m and calls m.Release() on every return path
+// (including single-fragment, duplicate, invalid, and short-buffer paths).
 func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, assembled bool, err error) {
 	if m.FRAG_TOTAL <= 1 {
 		if len(m.DATA) > len(p) {

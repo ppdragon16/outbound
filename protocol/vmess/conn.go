@@ -717,7 +717,17 @@ func isTimeoutErr(err error) bool {
 
 func (c *Conn) readWholeChunkFromPool() (b []byte, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.releaseReadStateLocked()
+		}
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			c.releaseReadStateLocked()
+			c.readMutex.Unlock()
+		}
+	}()
 	if c.readClosed.Load() {
 		return nil, net.ErrClosed
 	}

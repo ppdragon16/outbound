@@ -348,3 +348,68 @@ func TestWriteStreamCoalescesMultiChunkAndRoundTrips(t *testing.T) {
 		})
 	}
 }
+
+type blockingReadConn struct {
+	bufferConn
+	entered chan struct{}
+	closed  chan struct{}
+}
+
+func (c *blockingReadConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.entered:
+	default:
+		close(c.entered)
+	}
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *blockingReadConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return nil
+}
+
+func TestReadWholeChunkFromPoolReleasesReaderOnConcurrentClose(t *testing.T) {
+	underlay := &blockingReadConn{
+		entered: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	c := &Conn{
+		Conn: underlay,
+		metadata: Metadata{
+			Metadata: protocol.Metadata{IsClient: true},
+			Network:  "udp",
+		},
+	}
+	c.readInitialized = true
+	c.readChunkSizeParser = PlainChunkSizeParser{}
+	c.readPaddingGenerator = PlainPaddingGenerator{}
+	c.readNonceGenerator = func() []byte { return make([]byte, 12) }
+	c.readBodyCipher = inPlaceIdentityAEAD{}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = c.readWholeChunkFromPool()
+	}()
+
+	<-underlay.entered
+	// Close runs while readWholeChunkFromPool holds readMutex (TryLock fails),
+	// so readWholeChunkFromPool's defer must release c.reader.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	<-done
+
+	c.readMutex.Lock()
+	leaked := c.reader != nil || c.leftToRead != nil
+	c.readMutex.Unlock()
+	if leaked {
+		t.Fatal("AdaptiveReader or leftToRead leaked after readWholeChunkFromPool + concurrent Close")
+	}
+}

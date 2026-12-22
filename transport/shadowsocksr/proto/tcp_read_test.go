@@ -142,3 +142,79 @@ func TestConnReadCollectsFragmentedFrame(t *testing.T) {
 		t.Fatalf("underlay reads = %d, want %d", underlay.reads, len("payload"))
 	}
 }
+
+type blockingDeliverConn struct {
+	data    []byte
+	entered chan struct{}
+	release chan struct{}
+	closed  chan struct{}
+}
+
+func (c *blockingDeliverConn) Read(p []byte) (int, error) {
+	if len(c.data) > 0 {
+		select {
+		case <-c.entered:
+		default:
+			close(c.entered)
+		}
+		<-c.release
+		n := copy(p, c.data)
+		c.data = c.data[n:]
+		return n, nil
+	}
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockingDeliverConn) Write([]byte) (int, error) { return 0, net.ErrClosed }
+func (c *blockingDeliverConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return nil
+}
+func (c *blockingDeliverConn) SetDeadline(time.Time) error      { return nil }
+func (c *blockingDeliverConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blockingDeliverConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *blockingDeliverConn) LocalAddr() net.Addr              { return nil }
+func (c *blockingDeliverConn) RemoteAddr() net.Addr             { return nil }
+
+func TestConnCloseReleasesLeftBufOnConcurrentRead(t *testing.T) {
+	underlay := &blockingDeliverConn{
+		data:    []byte("payload-extra"),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	conn := &Conn{
+		Conn:                underlay,
+		Protocol:            &fixedFrameProtocol{frameLen: len("payload-extra")},
+		underPostdecryptBuf: new(bytes.Buffer),
+	}
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		// Small buffer forces Decode to allocate c.leftBuf for the remainder.
+		buf := make([]byte, 3)
+		_, _ = conn.Read(buf)
+	}()
+
+	<-underlay.entered
+	// Close while Read holds readMu: TryLock in Close will fail, so Read's
+	// defer must release c.leftBuf before returning.
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(underlay.release)
+	<-readDone
+
+	conn.readMu.Lock()
+	leaked := conn.leftBuf != nil
+	conn.readMu.Unlock()
+	if leaked {
+		t.Fatal("c.leftBuf leaked after concurrent Read and Close")
+	}
+}

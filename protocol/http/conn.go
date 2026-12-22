@@ -198,6 +198,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		handshakeDone := true
 		defer func() {
 			if handshakeDone {
+				c.preReadDeadline.Set(time.Time{})
 				c.cancelShakeFinished()
 			}
 		}()
@@ -557,7 +558,8 @@ func (c *Conn) WriteTo(w io.Writer) (int64, error) {
 		if closed {
 			return 0, net.ErrClosed
 		}
-		return 0, io.EOF
+		// io.WriterTo must return nil on clean EOF rather than io.EOF.
+		return 0, nil
 	}
 	return netproxy.CopyPooledOrSplice(w, conn)
 }
@@ -638,8 +640,8 @@ type http2Conn struct {
 	writeDeadl   time.Time
 	readExpired  bool
 	writeExpired bool
-	inRead       bool
-	inWrite      bool
+	inRead       int
+	inWrite      int
 }
 
 func (h *http2Conn) SetDeadline(t time.Time) error {
@@ -667,7 +669,7 @@ func (h *http2Conn) SetReadDeadline(t time.Time) error {
 	dur := time.Until(t)
 	if dur <= 0 {
 		h.readExpired = true
-		abort := h.inRead
+		abort := h.inRead > 0
 		cancel := h.cancel
 		h.dlMu.Unlock()
 		if abort && cancel != nil {
@@ -699,7 +701,7 @@ func (h *http2Conn) onReadTimeout() {
 		return
 	}
 	h.readExpired = true
-	abort := h.inRead
+	abort := h.inRead > 0
 	cancel := h.cancel
 	h.dlMu.Unlock()
 	if abort && cancel != nil {
@@ -725,7 +727,7 @@ func (h *http2Conn) SetWriteDeadline(t time.Time) error {
 	dur := time.Until(t)
 	if dur <= 0 {
 		h.writeExpired = true
-		abort := h.inWrite
+		abort := h.inWrite > 0
 		cancel := h.cancel
 		h.dlMu.Unlock()
 		if abort && cancel != nil {
@@ -757,7 +759,7 @@ func (h *http2Conn) onWriteTimeout() {
 		return
 	}
 	h.writeExpired = true
-	abort := h.inWrite
+	abort := h.inWrite > 0
 	cancel := h.cancel
 	h.dlMu.Unlock()
 	if abort && cancel != nil {
@@ -775,13 +777,13 @@ func (h *http2Conn) Read(p []byte) (n int, err error) {
 		h.dlMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	h.inRead = true
+	h.inRead++
 	h.dlMu.Unlock()
 
 	n, err = h.out.Read(p)
 
 	h.dlMu.Lock()
-	h.inRead = false
+	h.inRead--
 	timedOut := h.readExpired && err != nil && !h.closed
 	h.dlMu.Unlock()
 	if timedOut {
@@ -800,13 +802,13 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 		h.dlMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	h.inWrite = true
+	h.inWrite++
 	h.dlMu.Unlock()
 
 	n, err = h.in.Write(p)
 
 	h.dlMu.Lock()
-	h.inWrite = false
+	h.inWrite--
 	timedOut := h.writeExpired && err != nil && !h.closed
 	h.dlMu.Unlock()
 	if timedOut {

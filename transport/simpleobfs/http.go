@@ -5,6 +5,7 @@ package simpleobfs
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -116,45 +117,81 @@ func (ho *HTTPObfs) WriteTo(w io.Writer) (int64, error) {
 		ho.offset += n
 		if ho.offset == len(ho.buf) {
 			ho.buf = nil
+			ho.offset = 0
 		}
 		if err != nil {
 			ho.rMu.Unlock()
 			return total, err
+		}
+		if ho.buf != nil {
+			ho.rMu.Unlock()
+			return total, io.ErrShortWrite
 		}
 	}
 	if ho.firstResponse {
 		for {
 			buf := pool.GetBuffer(1 << 15)
 			n, err := ho.Conn.Read(buf)
-			if err != nil {
-				pool.PutBuffer(buf)
-				ho.headerBuf = nil
-				ho.rMu.Unlock()
-				return total, err
+			if n > 0 {
+				ho.headerBuf = append(ho.headerBuf, buf[:n]...)
 			}
-			ho.headerBuf = append(ho.headerBuf, buf[:n]...)
 			pool.PutBuffer(buf)
-			idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
-			if idx == -1 {
+			if n > 0 {
+				idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
+				if idx != -1 {
+					orig := ho.headerBuf
+					ho.headerBuf = nil
+					ho.firstResponse = false
+					body := orig[idx+4:]
+					if len(body) > 0 {
+						nw, werr := w.Write(body)
+						total += int64(nw)
+						if nw < len(body) {
+							ho.buf = orig
+							ho.offset = idx + 4 + nw
+							ho.rMu.Unlock()
+							if werr != nil {
+								return total, werr
+							}
+							return total, io.ErrShortWrite
+						}
+						if werr != nil {
+							ho.rMu.Unlock()
+							return total, werr
+						}
+					}
+					if err != nil {
+						ho.rMu.Unlock()
+						if errors.Is(err, io.EOF) {
+							return total, nil
+						}
+						return total, err
+					}
+					break
+				}
 				if len(ho.headerBuf) > maxResponseHeaderSize {
 					ho.headerBuf = nil
 					ho.rMu.Unlock()
 					return total, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
 				}
-				continue
 			}
-			ho.firstResponse = false
-			body := ho.headerBuf[idx+4:]
-			ho.headerBuf = nil
-			if len(body) > 0 {
-				nw, werr := w.Write(body)
-				total += int64(nw)
-				if werr != nil {
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					truncated := len(ho.headerBuf) > 0
+					ho.headerBuf = nil
 					ho.rMu.Unlock()
-					return total, werr
+					if truncated {
+						return total, io.ErrUnexpectedEOF
+					}
+					return total, nil
 				}
+				var ne net.Error
+				if !(errors.As(err, &ne) && ne.Timeout()) {
+					ho.headerBuf = nil
+				}
+				ho.rMu.Unlock()
+				return total, err
 			}
-			break
 		}
 	}
 	ho.rMu.Unlock()

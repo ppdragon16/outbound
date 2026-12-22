@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/pkg/oops"
@@ -36,6 +37,7 @@ type tcpConn struct {
 	readDeadline  time.Time
 	writeDeadline time.Time
 	establishMu   sync.Mutex
+	established   atomic.Bool
 	establishDone bool
 	respErr       error
 }
@@ -49,9 +51,7 @@ func (c *tcpConn) handshakeDeadline(t time.Time) time.Time {
 	return t
 }
 
-func (c *tcpConn) readFastOpenResponse() error {
-	c.establishMu.Lock()
-	defer c.establishMu.Unlock()
+func (c *tcpConn) readFastOpenResponseLocked() error {
 	if c.establishDone {
 		return c.respErr
 	}
@@ -89,12 +89,18 @@ func (c *tcpConn) readFastOpenResponse() error {
 }
 
 func (c *tcpConn) Read(b []byte) (n int, err error) {
-	if !c.Established {
-		// Read response
-		if err = c.readFastOpenResponse(); err != nil {
-			return 0, err
+	if !c.established.Load() {
+		c.establishMu.Lock()
+		if !c.Established {
+			err = c.readFastOpenResponseLocked()
+			if err != nil {
+				c.establishMu.Unlock()
+				return 0, err
+			}
+			c.Established = true
 		}
-		c.Established = true
+		c.established.Store(true)
+		c.establishMu.Unlock()
 	}
 	return c.Orig.Read(b)
 }

@@ -445,7 +445,7 @@ func tunWithinSetupBudgetCtx(dialCtx, streamCtx context.Context, streamCloser co
 func (d *Dialer) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
 	switch network {
 	case "tcp":
-		meta, cancel, err := getGrpcClientConn(ctx, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
+		meta, cancel, closeOnStreamEnd, err := getGrpcClientConn(ctx, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
 		if err != nil {
 			cancel()
 			return nil, err
@@ -458,7 +458,15 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 			serviceName = "GunService"
 		}
 		// ctx is the lifetime of the tun; the setup wait is bounded separately.
-		ctxStream, streamCloser := context.WithCancel(context.Background())
+		ctxStream, cancelStream := context.WithCancel(context.Background())
+		streamCloser := cancelStream
+		if closeOnStreamEnd != nil {
+			var closeOnce sync.Once
+			streamCloser = func() {
+				cancelStream()
+				closeOnce.Do(closeOnStreamEnd)
+			}
+		}
 		tun, err := tunWithinSetupBudgetCtx(ctx, ctxStream, streamCloser, func(streamCtx context.Context) (proto.GunService_TunClient, error) {
 			return clientX.TunCustomName(streamCtx, serviceName)
 		})
@@ -477,44 +485,53 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	return nil, fmt.Errorf("%w: grpc+udp", netproxy.UnsupportedTunnelTypeError)
 }
 
-func comparableDialerKey(d netproxy.Dialer) any {
+func comparableDialerKey(d netproxy.Dialer) (any, bool) {
 	if d == nil {
-		return nil
+		return nil, true
 	}
-	if reflect.TypeOf(d).Comparable() {
-		return d
+	// reflect.Value.Comparable recursively checks dynamic comparability
+	// (including interface fields inside structs), avoiding runtime panics
+	// on map lookup and preventing distinct closures from colliding on %p.
+	if reflect.ValueOf(d).Comparable() {
+		return d, true
 	}
-	return fmt.Sprintf("%T:%p", d, d)
+	return nil, false
 }
 
-func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string) grpcCCCacheKey {
+func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string) (grpcCCCacheKey, bool) {
+	dk, ok := comparableDialerKey(dialer)
+	if !ok {
+		return grpcCCCacheKey{}, false
+	}
 	return grpcCCCacheKey{
-		dialer:        comparableDialerKey(dialer),
+		dialer:        dk,
 		address:       address,
 		serverName:    serverName,
 		allowInsecure: allowInsecure,
 		userAgent:     userAgent,
-	}
+	}, true
 }
 
-func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, error) {
-	key := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
-	// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
-	globalCCAccess.Lock()
-	if globalCCMap == nil {
-		globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
-	}
-	if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
+func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), error) {
+	key, cacheable := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
+	if cacheable {
+		// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
+		globalCCAccess.Lock()
+		if globalCCMap == nil {
+			globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
+		}
+		if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
+			globalCCAccess.Unlock()
+			// Cache hits return a no-op canceller: the shared ClientConn must
+			// outlive any single borrower.
+			return cached, func() {}, nil, nil
+		}
 		globalCCAccess.Unlock()
-		// Cache hits return a no-op canceller: the shared ClientConn must
-		// outlive any single borrower.
-		return cached, func() {}, nil
 	}
-	globalCCAccess.Unlock()
 
 	roots, err := cert.GetSystemCertPool()
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("failed to get system certificate pool: %w", err)
+		return nil, func() {}, nil, fmt.Errorf("failed to get system certificate pool: %w", err)
 	}
 	certOption := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: serverName, RootCAs: roots, InsecureSkipVerify: allowInsecure}))
 
@@ -524,6 +541,12 @@ func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName s
 	// close -- and a stale canceller must not dereference a deleted entry.
 	var meta *clientConnMeta
 	canceller := func() {
+		if !cacheable {
+			if meta != nil && meta.cc != nil {
+				_ = meta.cc.Close()
+			}
+			return
+		}
 		globalCCAccess.Lock()
 		defer globalCCAccess.Unlock()
 		if current, ok := globalCCMap[key]; ok && current == meta {
@@ -560,15 +583,18 @@ func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName s
 	}
 	meta.cc, err = grpc.DialContext(ctx, address, opts...)
 	if err != nil {
-		return nil, canceller, err
+		return nil, canceller, nil, err
+	}
+	if !cacheable {
+		return meta, canceller, func() { _ = meta.cc.Close() }, nil
 	}
 	globalCCAccess.Lock()
 	if existing, found := globalCCMap[key]; found && existing.cc.GetState() != connectivity.Shutdown {
 		globalCCAccess.Unlock()
 		_ = meta.cc.Close()
-		return existing, func() {}, nil
+		return existing, func() {}, nil, nil
 	}
 	globalCCMap[key] = meta
 	globalCCAccess.Unlock()
-	return meta, canceller, err
+	return meta, canceller, nil, err
 }

@@ -63,11 +63,15 @@ func (c *Conn) initEncoder() (err error) {
 }
 
 func (c *Conn) SetCipher(cipher *ciphers.StreamCipher) {
+	c.initMu.Lock()
 	c.cipher = cipher
+	c.initMu.Unlock()
 }
 
 func (c *Conn) SetAddrLen(addrLen int) {
+	c.initMu.Lock()
 	c.addrLen = addrLen
+	c.initMu.Unlock()
 }
 
 func (c *Conn) ensureInit() error {
@@ -114,10 +118,12 @@ readAgain:
 		if _, werr := c.Write(nil); werr != nil {
 			return 0, werr
 		}
-		if readErr != nil {
-			return 0, readErr
+		if len(decodedData) == 0 {
+			if readErr != nil {
+				return 0, readErr
+			}
+			goto readAgain
 		}
-		goto readAgain
 	}
 	if len(decodedData) == 0 && readErr != nil {
 		return 0, readErr

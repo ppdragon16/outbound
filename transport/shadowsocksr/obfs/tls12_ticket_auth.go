@@ -243,6 +243,22 @@ func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 	}
 }
 
+func (t *tls12TicketAuth) decodeAppDataRecords() ([]byte, error) {
+	for t.recvBuffer.Len() >= 5 {
+		raw := t.recvBuffer.Bytes()
+		if raw[0] != 0x17 || raw[1] != 0x03 || raw[2] != 0x03 {
+			return nil, fmt.Errorf("%w: incorrect magic number: %v, 0x170303 is expected", proto.ErrTLS12TicketAuthIncorrectMagicNumber, raw[0:3])
+		}
+		size := int(binary.BigEndian.Uint16(raw[3:5]))
+		if t.recvBuffer.Len() < 5+size {
+			break
+		}
+		t.decodeBuf.Write(raw[5 : 5+size])
+		t.recvBuffer.Next(5 + size)
+	}
+	return t.decodeBuf.Bytes(), nil
+}
+
 func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack bool, err error) {
 	status := t.handshakeStatus.Load()
 	if status == -1 {
@@ -251,34 +267,91 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 	t.decodeBuf.Reset()
 	if status == 8 {
 		t.recvBuffer.Write(data)
-		for t.recvBuffer.Len() >= 5 {
-			raw := t.recvBuffer.Bytes()
-			if raw[0] != 0x17 || raw[1] != 0x03 || raw[2] != 0x03 {
-				return nil, false, fmt.Errorf("%w: incorrect magic number: %v, 0x170303 is expected", proto.ErrTLS12TicketAuthIncorrectMagicNumber, raw[0:3])
-			}
-			size := int(binary.BigEndian.Uint16(raw[3:5]))
-			if t.recvBuffer.Len() < 5+size {
-				break
-			}
-			t.decodeBuf.Write(raw[5 : 5+size])
-			t.recvBuffer.Next(5 + size)
-		}
-		return t.decodeBuf.Bytes(), false, nil
+		out, err := t.decodeAppDataRecords()
+		return out, false, err
 	}
 
+	const maxServerHelloFlightLen = 64 << 10
 	t.recvBuffer.Write(data)
-	const minServerHelloLen = 11 + 32 + 1 + 32
-	if t.recvBuffer.Len() < minServerHelloLen {
-		return nil, false, nil
-	}
 	raw := t.recvBuffer.Bytes()
-	hash := t.hmacSHA1(raw[11 : 11+22])
-
-	if !hmac.Equal(raw[33:33+proto.ObfsHMACSHA1Len], hash) {
+	if len(raw) > maxServerHelloFlightLen {
 		t.recvBuffer.Reset()
-		return nil, false, proto.ErrTLS12TicketAuthHMACError
+		return nil, false, fmt.Errorf("%w: ServerHello flight exceeds %d bytes", proto.ErrTLS12TicketAuthIncorrectMagicNumber, maxServerHelloFlightLen)
 	}
-	t.recvBuffer.Reset()
+
+	// Parse the complete TLS ServerHello flight by record boundaries:
+	//   ServerHello (0x16) [optional NewSessionTicket (0x16)] + ChangeCipherSpec (0x14) + Finished (0x16)
+	// Leaving any coalesced ApplicationData (0x17) records intact in recvBuffer.
+	off := 0
+	seenCCS := false
+	flightComplete := false
+	for {
+		if len(raw)-off < 5 {
+			return nil, false, nil
+		}
+		recType := raw[off]
+		if raw[off+1] != 0x03 || raw[off+2] > 0x03 {
+			t.recvBuffer.Reset()
+			return nil, false, fmt.Errorf("%w: unexpected TLS version in ServerHello flight: %v", proto.ErrTLS12TicketAuthIncorrectMagicNumber, raw[off:off+3])
+		}
+		recLen := int(binary.BigEndian.Uint16(raw[off+3 : off+5]))
+		if off == 0 {
+			if recType != 0x16 {
+				t.recvBuffer.Reset()
+				return nil, false, fmt.Errorf("%w: expected ServerHello record 0x16, got 0x%02x", proto.ErrTLS12TicketAuthIncorrectMagicNumber, recType)
+			}
+			if 5+recLen < 33+proto.ObfsHMACSHA1Len {
+				t.recvBuffer.Reset()
+				return nil, false, proto.ErrTLS12TicketAuthHMACError
+			}
+		}
+		if len(raw)-off < 5+recLen {
+			return nil, false, nil
+		}
+		if off == 0 {
+			hash := t.hmacSHA1(raw[11 : 11+22])
+			if !hmac.Equal(raw[33:33+proto.ObfsHMACSHA1Len], hash) {
+				t.recvBuffer.Reset()
+				return nil, false, proto.ErrTLS12TicketAuthHMACError
+			}
+		}
+		switch recType {
+		case 0x16:
+			off += 5 + recLen
+			if seenCCS {
+				flightComplete = true
+			}
+		case 0x14:
+			if seenCCS {
+				t.recvBuffer.Reset()
+				return nil, false, fmt.Errorf("%w: duplicate ChangeCipherSpec record", proto.ErrTLS12TicketAuthIncorrectMagicNumber)
+			}
+			seenCCS = true
+			off += 5 + recLen
+		case 0x17:
+			// Minimal peer omitted CCS/Finished and jumped straight to application data.
+			if off == 0 {
+				t.recvBuffer.Reset()
+				return nil, false, fmt.Errorf("%w: expected ServerHello record 0x16, got 0x17", proto.ErrTLS12TicketAuthIncorrectMagicNumber)
+			}
+			flightComplete = true
+		default:
+			t.recvBuffer.Reset()
+			return nil, false, fmt.Errorf("%w: unexpected record type 0x%02x in ServerHello flight", proto.ErrTLS12TicketAuthIncorrectMagicNumber, recType)
+		}
+		if flightComplete {
+			break
+		}
+	}
+
+	t.recvBuffer.Next(off)
+	if t.recvBuffer.Len() > 0 {
+		out, err := t.decodeAppDataRecords()
+		if err != nil {
+			return nil, false, err
+		}
+		return out, true, nil
+	}
 	return nil, true, nil
 }
 
