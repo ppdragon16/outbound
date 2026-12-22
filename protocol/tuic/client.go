@@ -28,6 +28,9 @@ import (
 const Ver5 = 0x5
 
 type ClientOption struct {
+	// proxyAddress is the configured proxy server (host:port), reported with
+	// the handshake time so the daemon can attribute it to its dialer.
+	ProxyAddress          string
 	TlsConfig             *utls.Config
 	QuicConfig            *quic.Config
 	Uuid                  [16]byte
@@ -87,6 +90,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		}
 		return t.quicConn, nil
 	}
+	hsStart := time.Now()
 	// Try the shared transport first (nil means this clientImpl manages its own).
 	var transport *quic.Transport
 	var addrs []net.Addr
@@ -194,6 +198,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		_ = t.handleMessage(quicConn) // always handleMessage because tuicV5 using datagram to send the Heartbeat
 	}()
 
+	protocol.ReportHandshake(t.ProxyAddress, time.Since(hsStart))
 	// Track underConn only for non-shared transports, so Close() skips shared ones.
 	if t.sharedTransportPtr == nil {
 		t.underConn = transport.Conn

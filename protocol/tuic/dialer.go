@@ -108,7 +108,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	d.clientRing = newClientRing(func(capabilityCallback func(n int64)) *clientImpl {
 		return &clientImpl{
 			ClientOption: &ClientOption{
-				TlsConfig: header.TlsConfig,
+				ProxyAddress: header.ProxyAddress,
+				TlsConfig:    header.TlsConfig,
 				QuicConfig: &quic.Config{
 					InitialStreamReceiveWindow:     win.InitialStream,
 					MaxStreamReceiveWindow:         win.MaxStream,

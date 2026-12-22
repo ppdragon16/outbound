@@ -17,6 +17,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/tuic"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
@@ -72,6 +73,9 @@ func (a *UnderlayAuth) Unpack(r io.Reader) (n int, err error) {
 }
 
 type ClientOption struct {
+	// ProxyAddress is the configured proxy server (host:port), reported with
+	// the handshake time so the daemon can attribute it to its dialer.
+	ProxyAddress         string
 	TlsConfig            *utls.Config
 	QuicConfig           *quic.Config
 	Uuid                 [16]byte
@@ -118,6 +122,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		}
 		return t.quicConn, nil
 	}
+	hsStart := time.Now()
 	// Try the shared transport first (nil means this clientImpl manages its own).
 	var transport *quic.Transport
 	var addrs []net.Addr
@@ -165,6 +170,7 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		common.SetCongestionController(quicConn, t.CongestionController, t.CWND)
 	}
 
+	protocol.ReportHandshake(t.ProxyAddress, time.Since(hsStart))
 	go func() {
 		if err := t.sendAuthentication(quicConn); err != nil {
 			_ = t.Close()

@@ -103,7 +103,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		ctx, cancel := context.WithCancel(context.Background())
 		return &clientImpl{
 			ClientOption: &ClientOption{
-				TlsConfig: header.TlsConfig,
+				ProxyAddress: header.ProxyAddress,
+				TlsConfig:    header.TlsConfig,
 				QuicConfig: &quic.Config{
 					InitialStreamReceiveWindow:     win.InitialStream,
 					MaxStreamReceiveWindow:         win.MaxStream,

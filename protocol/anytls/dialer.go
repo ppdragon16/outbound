@@ -416,6 +416,9 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	s.heartbeatInterval = d.heartbeatInterval
 	s.idleSince = time.Now()
 	s.dialLatency = time.Since(start)
+	// Report the new session's handshake time (TCP connect + TLS handshake +
+	// the auth frame) for the daemon's realtime latency readout.
+	protocol.ReportHandshake(d.proxyAddress, s.dialLatency)
 
 	d.mu.Lock()
 	if d.ctx.Err() != nil {

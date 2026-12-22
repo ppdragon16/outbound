@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -107,6 +108,7 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
+		hsStart := time.Now()
 		rc, err := s.ParentDialer.DialContext(ctx, network, s.addr)
 		if err != nil {
 			return nil, fmt.Errorf("[Tls]: dial to %s: %w", s.addr, err)
@@ -180,6 +182,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			rc.Close()
 			return nil, err
 		}
+		protocol.ReportHandshake(s.addr, time.Since(hsStart))
 		return tlsConn, nil
 	case "udp":
 		if s.passthroughUdp {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
+	outproto "github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/protocol"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/utils"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/obfs"
@@ -504,6 +505,7 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 // (nil on every failure path) *before* the deferred cleanup runs, which would
 // hide the handle exactly when it is needed.
 func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remoteAddr net.Addr) (_ quic.EarlyConnection, resp *http.Response, err error) {
+	hsStart := time.Now()
 	var established quic.EarlyConnection
 	// A connection established by a failed attempt must not outlive it: the
 	// caller owns only pktConn, so an orphan would keep its run loop writing to
@@ -548,6 +550,8 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 		resp.Body.Close()
 		return nil, nil, oops.Errorf("authentication error, HTTP status code: %v", resp.StatusCode)
 	}
+	// QUIC handshake plus the HTTP/3 auth round trip: the session is ready.
+	outproto.ReportHandshake(c.config.ServerAddr, time.Since(hsStart))
 	return established, resp, nil
 }
 
