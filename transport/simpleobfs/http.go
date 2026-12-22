@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -101,6 +102,65 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 		}
 	}
 	return ho.Conn.Read(b)
+}
+
+// WriteTo implements io.WriterTo: after consuming the one-time HTTP response
+// header and draining any buffered body prefix, it delegates directly to
+// netproxy.CopyPooledOrSplice so plain TCP relays can use splice(2).
+func (ho *HTTPObfs) WriteTo(w io.Writer) (int64, error) {
+	ho.rMu.Lock()
+	var total int64
+	if ho.buf != nil {
+		n, err := w.Write(ho.buf[ho.offset:])
+		total += int64(n)
+		ho.offset += n
+		if ho.offset == len(ho.buf) {
+			ho.buf = nil
+		}
+		if err != nil {
+			ho.rMu.Unlock()
+			return total, err
+		}
+	}
+	if ho.firstResponse {
+		for {
+			buf := pool.GetBuffer(1 << 15)
+			n, err := ho.Conn.Read(buf)
+			if err != nil {
+				pool.PutBuffer(buf)
+				ho.headerBuf = nil
+				ho.rMu.Unlock()
+				return total, err
+			}
+			ho.headerBuf = append(ho.headerBuf, buf[:n]...)
+			pool.PutBuffer(buf)
+			idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
+			if idx == -1 {
+				if len(ho.headerBuf) > maxResponseHeaderSize {
+					ho.headerBuf = nil
+					ho.rMu.Unlock()
+					return total, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
+				}
+				continue
+			}
+			ho.firstResponse = false
+			body := ho.headerBuf[idx+4:]
+			ho.headerBuf = nil
+			if len(body) > 0 {
+				nw, werr := w.Write(body)
+				total += int64(nw)
+				if werr != nil {
+					ho.rMu.Unlock()
+					return total, werr
+				}
+			}
+			break
+		}
+	}
+	ho.rMu.Unlock()
+
+	copied, err := netproxy.CopyPooledOrSplice(w, ho.Conn)
+	return total + copied, err
 }
 
 func (ho *HTTPObfs) Write(b []byte) (int, error) {

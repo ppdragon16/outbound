@@ -19,6 +19,7 @@ type Conn struct {
 	readLater           io.Reader
 
 	init        bool
+	initMu      sync.Mutex
 	writeBroken bool
 	addrLen     int
 	cipher      *ciphers.StreamCipher
@@ -69,12 +70,28 @@ func (c *Conn) SetAddrLen(addrLen int) {
 	c.addrLen = addrLen
 }
 
+func (c *Conn) ensureInit() error {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	if c.init {
+		return nil
+	}
+	if err := c.initEncoder(); err != nil {
+		return err
+	}
+	c.init = true
+	return nil
+}
+
 func (c *Conn) Read(b []byte) (n int, err error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if err := c.ensureInit(); err != nil {
+		return 0, err
+	}
 	// Conn Read: obfs->ss->proto
 	if c.readLater != nil {
 		n, _ = c.readLater.Read(b)
@@ -94,7 +111,9 @@ readAgain:
 		return 0, err
 	}
 	if needSendBack {
-		c.Write(nil)
+		if _, werr := c.Write(nil); werr != nil {
+			return 0, werr
+		}
 		if readErr != nil {
 			return 0, readErr
 		}
@@ -119,12 +138,8 @@ readAgain:
 }
 
 func (c *Conn) encode(b []byte) (outData []byte, err error) {
-	if !c.init {
-		err = c.initEncoder()
-		if err != nil {
-			return
-		}
-		c.init = true
+	if err = c.ensureInit(); err != nil {
+		return nil, err
 	}
 	return c.Obfs.Encode(b)
 }

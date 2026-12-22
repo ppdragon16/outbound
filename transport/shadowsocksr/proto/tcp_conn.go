@@ -3,7 +3,6 @@ package proto
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 
@@ -17,7 +16,8 @@ type Conn struct {
 	net.Conn
 	Protocol            IProtocol
 	underPostdecryptBuf *bytes.Buffer
-	readLater           io.Reader
+	leftBuf             []byte
+	leftOff             int
 
 	writeBroken bool
 	writeMu     sync.Mutex
@@ -37,6 +37,19 @@ func NewConn(c net.Conn, proto IProtocol) (*Conn, error) {
 	}, nil
 }
 
+func (c *Conn) Close() error {
+	err := c.Conn.Close()
+	if c.readMu.TryLock() {
+		if c.leftBuf != nil {
+			pool.PutBuffer(c.leftBuf)
+			c.leftBuf = nil
+			c.leftOff = 0
+		}
+		c.readMu.Unlock()
+	}
+	return err
+}
+
 func (c *Conn) Read(b []byte) (n int, err error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -44,14 +57,18 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	// Conn Read: obfs->ss->proto
-	if c.readLater != nil {
-		n, _ = c.readLater.Read(b)
-		if n != 0 {
-			return n, nil
+	if c.leftBuf != nil {
+		n = copy(b, c.leftBuf[c.leftOff:])
+		c.leftOff += n
+		if c.leftOff >= len(c.leftBuf) {
+			pool.PutBuffer(c.leftBuf)
+			c.leftBuf = nil
+			c.leftOff = 0
 		}
-		c.readLater = nil
+		return n, nil
 	}
-	buf := pool.GetBuffer(2048)
+	readChunk := min(max(len(b), 4096), 16384)
+	buf := pool.GetBuffer(readChunk)
 	defer pool.PutBuffer(buf)
 readAgain:
 	n, err = c.Conn.Read(buf)
@@ -89,7 +106,10 @@ readAgain:
 
 	n = copy(b, postDecryptedData)
 	if n < len(postDecryptedData) {
-		c.readLater = bytes.NewReader(append([]byte(nil), postDecryptedData[n:]...))
+		rem := len(postDecryptedData) - n
+		c.leftBuf = pool.GetBuffer(rem)
+		copy(c.leftBuf, postDecryptedData[n:])
+		c.leftOff = 0
 	}
 	return n, nil
 }

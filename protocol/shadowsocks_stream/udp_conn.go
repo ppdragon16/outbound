@@ -62,17 +62,12 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
 	data := wireBuf[ivLen:n]
 	dec.XORKeyStream(data, data)
 
-	addr := socks.SplitAddr(data)
-	if addr == nil {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("no addr present"))
-	}
-
-	from, err = netip.ParseAddrPort(addr.String())
+	addrLen, from, err := socks.SplitAddrPort(data)
 	if err != nil {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("bad addr: %w", err))
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
-	payload := data[len(addr):]
+	payload := data[addrLen:]
 	if len(payload) > len(b) {
 		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
@@ -227,5 +222,7 @@ func (c *netPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (int, error
 	if !ap.IsValid() {
 		return 0, fmt.Errorf("shadowsocks_stream: invalid destination address")
 	}
-	return c.UdpConn.WriteTo(p, ap.String())
+	var addrBuf [1 + net.IPv6len + 2]byte
+	addr := socks.AppendAddrPort(addrBuf[:0], ap)
+	return c.UdpConn.writeTo(p, socks.Addr(addr))
 }

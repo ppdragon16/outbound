@@ -175,9 +175,9 @@ func TestCleanGlobalClientConnectionCacheClosesConns(t *testing.T) {
 	}
 	globalCCAccess.Lock()
 	if globalCCMap == nil {
-		globalCCMap = make(map[string]*clientConnMeta)
+		globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
 	}
-	globalCCMap["test-clean-cache"] = &clientConnMeta{cc: cc}
+	globalCCMap[grpcCCCacheKey{address: "test-clean-cache"}] = &clientConnMeta{cc: cc}
 	globalCCAccess.Unlock()
 
 	CleanGlobalClientConnectionCache()

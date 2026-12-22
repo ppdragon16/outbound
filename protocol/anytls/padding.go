@@ -87,7 +87,7 @@ func NewPaddingFactory(rawScheme []byte) *paddingFactory {
 		return nil
 	}
 	stop, err := strconv.Atoi(scheme["stop"])
-	if err != nil {
+	if err != nil || stop < 0 || stop > 10000 {
 		return nil
 	}
 	p.Stop = uint32(stop)
@@ -131,7 +131,8 @@ func compileRanges(spec string) []paddingRange {
 				continue
 			}
 			lo, hi = min(lo, hi), max(lo, hi)
-			if lo <= 0 || hi <= 0 {
+			const maxPaddingRecordSize = 1 << 20
+			if lo <= 0 || hi <= 0 || hi > maxPaddingRecordSize {
 				continue
 			}
 			if lo == hi {

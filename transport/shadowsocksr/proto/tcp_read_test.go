@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/pool"
 )
 
 type oneByteReadConn struct {
@@ -57,7 +59,9 @@ func (*fixedFrameProtocol) GetData() interface{} { return nil }
 func (*fixedFrameProtocol) GetOverhead() int     { return 0 }
 
 func TestConnZeroLengthReadPreservesBufferedData(t *testing.T) {
-	conn := &Conn{readLater: bytes.NewReader([]byte("payload"))}
+	leftBuf := pool.GetBuffer(len("payload"))
+	copy(leftBuf, "payload")
+	conn := &Conn{leftBuf: leftBuf}
 
 	n, err := conn.Read(nil)
 	if err != nil || n != 0 {

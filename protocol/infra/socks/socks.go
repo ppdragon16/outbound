@@ -135,6 +135,52 @@ func SplitAddr(b []byte) Addr {
 	return b[:addrLen]
 }
 
+// SplitAddrPort parses a leading SOCKS5 IPv4/IPv6 address directly into a
+// netip.AddrPort with zero heap allocations. Non-IP (domain) or malformed
+// addresses return an error.
+func SplitAddrPort(b []byte) (int, netip.AddrPort, error) {
+	if len(b) < 1 {
+		return 0, netip.AddrPort{}, errors.New("no addr present")
+	}
+	switch b[0] {
+	case ATypIP4:
+		const n = 1 + net.IPv4len + 2
+		if len(b) < n {
+			return 0, netip.AddrPort{}, errors.New("no addr present")
+		}
+		addr := netip.AddrFrom4([4]byte(b[1:5]))
+		port := uint16(b[5])<<8 | uint16(b[6])
+		return n, netip.AddrPortFrom(addr, port), nil
+	case ATypIP6:
+		const n = 1 + net.IPv6len + 2
+		if len(b) < n {
+			return 0, netip.AddrPort{}, errors.New("no addr present")
+		}
+		addr := netip.AddrFrom16([16]byte(b[1:17]))
+		port := uint16(b[17])<<8 | uint16(b[18])
+		return n, netip.AddrPortFrom(addr, port), nil
+	case ATypDomain:
+		return 0, netip.AddrPort{}, errors.New("bad addr: domain address not allowed for IP AddrPort")
+	default:
+		return 0, netip.AddrPort{}, errors.New("no addr present")
+	}
+}
+
+// AppendAddrPort appends an IPv4 or IPv6 netip.AddrPort in SOCKS5 wire format
+// into dst without heap allocations.
+func AppendAddrPort(dst []byte, ap netip.AddrPort) []byte {
+	addr := ap.Addr().Unmap()
+	port := ap.Port()
+	if addr.Is4() {
+		a4 := addr.As4()
+		return append(dst, ATypIP4, a4[0], a4[1], a4[2], a4[3], byte(port>>8), byte(port))
+	}
+	a16 := addr.As16()
+	dst = append(dst, ATypIP6)
+	dst = append(dst, a16[:]...)
+	return append(dst, byte(port>>8), byte(port))
+}
+
 // ParseAddr parses the address in string s. Returns nil if failed.
 func ParseAddr(s string) (Addr, error) {
 	var addr Addr

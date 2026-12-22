@@ -7,7 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
-	"strconv"
+	"reflect"
 	"sync"
 	"time"
 
@@ -30,15 +30,23 @@ type clientConnMeta struct {
 	cc *grpc.ClientConn
 }
 
+type grpcCCCacheKey struct {
+	dialer        any
+	address       string
+	serverName    string
+	allowInsecure bool
+	userAgent     string
+}
+
 var (
-	globalCCMap    map[string]*clientConnMeta
+	globalCCMap    map[grpcCCCacheKey]*clientConnMeta
 	globalCCAccess sync.Mutex
 )
 
 func CleanGlobalClientConnectionCache() {
 	globalCCAccess.Lock()
 	old := globalCCMap
-	globalCCMap = make(map[string]*clientConnMeta)
+	globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
 	globalCCAccess.Unlock()
 	for _, meta := range old {
 		if meta != nil && meta.cc != nil {
@@ -195,31 +203,39 @@ func (c *ClientConn) Read(p []byte) (n int, err error) {
 		return n, nil
 	}
 	c.ensureRecvLoop()
-	select {
-	case <-ctxRead.Done():
-		return 0, os.ErrDeadlineExceeded
-	case <-c.ctx.Done():
-		return 0, io.EOF
-	case recvResp, ok := <-c.recvCh:
-		if !ok {
+	for {
+		select {
+		case <-ctxRead.Done():
+			return 0, os.ErrDeadlineExceeded
+		case <-c.ctx.Done():
 			return 0, io.EOF
-		}
-		err = recvResp.err
-		if err != nil {
-			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
-				err = io.EOF
+		case recvResp, ok := <-c.recvCh:
+			if !ok {
+				return 0, io.EOF
 			}
-			return 0, err
-		}
-		n = copy(p, recvResp.hunk.Data)
-		if rem := len(recvResp.hunk.Data) - n; rem > 0 {
-			if c.ctx.Err() == nil {
-				c.buf = pool.GetBuffer(rem)
-				copy(c.buf, recvResp.hunk.Data[n:])
-				c.offset = 0
+			err = recvResp.err
+			if err != nil {
+				if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
+					err = io.EOF
+				}
+				return 0, err
 			}
+			if recvResp.hunk == nil || len(recvResp.hunk.Data) == 0 {
+				if len(p) == 0 {
+					return 0, nil
+				}
+				continue
+			}
+			n = copy(p, recvResp.hunk.Data)
+			if rem := len(recvResp.hunk.Data) - n; rem > 0 {
+				if c.ctx.Err() == nil {
+					c.buf = pool.GetBuffer(rem)
+					copy(c.buf, recvResp.hunk.Data[n:])
+					c.offset = 0
+				}
+			}
+			return n, nil
 		}
-		return n, nil
 	}
 }
 
@@ -461,16 +477,32 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	return nil, fmt.Errorf("%w: grpc+udp", netproxy.UnsupportedTunnelTypeError)
 }
 
-func grpcCCKey(address, serverName string, allowInsecure bool, userAgent string) string {
-	return address + "\x00" + serverName + "\x00" + strconv.FormatBool(allowInsecure) + "\x00" + userAgent
+func comparableDialerKey(d netproxy.Dialer) any {
+	if d == nil {
+		return nil
+	}
+	if reflect.TypeOf(d).Comparable() {
+		return d
+	}
+	return fmt.Sprintf("%T:%p", d, d)
+}
+
+func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string) grpcCCCacheKey {
+	return grpcCCCacheKey{
+		dialer:        comparableDialerKey(dialer),
+		address:       address,
+		serverName:    serverName,
+		allowInsecure: allowInsecure,
+		userAgent:     userAgent,
+	}
 }
 
 func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, error) {
-	key := grpcCCKey(address, serverName, allowInsecure, userAgent)
+	key := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
 	// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
 	globalCCAccess.Lock()
 	if globalCCMap == nil {
-		globalCCMap = make(map[string]*clientConnMeta)
+		globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
 	}
 	if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
 		globalCCAccess.Unlock()

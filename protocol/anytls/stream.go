@@ -348,12 +348,14 @@ func (c *stream) Close() error {
 		// stall the session read loop while FIN blocks up to frameWriteTimeout.
 		c.closeRead()
 		if c.finSent.CompareAndSwap(false, true) {
+			c.writeMu.Lock()
 			frame := newFrame(cmdFIN, c.id)
 			// Carry its own deadline: a naked write inherits the conn's
 			// lingering deadline, which is expired after five idle seconds
 			// — the FIN then fails silently and the server keeps a ghost
 			// stream (its relay parked on a never-closing upstream).
 			_, _ = writeFrameWithDeadline(c.session, frame, time.Now().Add(frameWriteTimeout))
+			c.writeMu.Unlock()
 		}
 		// Remove the stream only after FIN has been sent so the session is not
 		// recycled or closed as idle before the peer receives cmdFIN.

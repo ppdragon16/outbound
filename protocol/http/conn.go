@@ -534,6 +534,34 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	return conn.Read(b)
 }
 
+// WriteTo implements io.WriterTo so plain HTTP/1.1 CONNECT tunnels can hit
+// kernel splice(2) via netproxy.CopyPooledOrSplice once handshaken.
+func (c *Conn) WriteTo(w io.Writer) (int64, error) {
+	if p := c.established.Load(); p != nil {
+		return netproxy.CopyPooledOrSplice(w, *p)
+	}
+	dlCh := c.preReadDeadline.Wait()
+	select {
+	case <-c.ctxShakeFinished.Done():
+	case <-dlCh:
+		return 0, os.ErrDeadlineExceeded
+	}
+	if p := c.established.Load(); p != nil {
+		return netproxy.CopyPooledOrSplice(w, *p)
+	}
+	c.muFinishShakeFuncs.Lock()
+	conn := c.conn
+	closed := c.closed.Load()
+	c.muFinishShakeFuncs.Unlock()
+	if conn == nil {
+		if closed {
+			return 0, net.ErrClosed
+		}
+		return 0, io.EOF
+	}
+	return netproxy.CopyPooledOrSplice(w, conn)
+}
+
 func (c *Conn) Close() error {
 	c.muFinishShakeFuncs.Lock()
 	if c.closed.Load() {

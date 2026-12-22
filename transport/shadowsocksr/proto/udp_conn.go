@@ -72,17 +72,12 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) 
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
-	addr := socks.SplitAddr(decoded)
-	if addr == nil {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("no addr present"))
-	}
-
-	from, err = netip.ParseAddrPort(addr.String())
+	addrLen, from, err := socks.SplitAddrPort(decoded)
 	if err != nil {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("bad addr: %w", err))
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
 
-	payload := decoded[len(addr):]
+	payload := decoded[addrLen:]
 	if len(payload) > len(b) {
 		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
@@ -90,27 +85,29 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) 
 	return n, from, nil
 }
 
-func (c *PacketConn) WriteTo(b []byte, to string) (n int, err error) {
-	addr, err := socks.ParseAddr(to)
-	if err != nil {
-		return 0, err
-	}
-	pb := pool.GetBuffer(len(addr) + len(b))
-	// bytes.Buffer keeps pb as its backing array (and may reallocate it on a
-	// long packet); the buffer itself is never recycled by the encode/write
-	// path below.
+func (c *PacketConn) writeToAddr(b []byte, addr []byte) (n int, err error) {
+	// Pre-size with 144B tail headroom so Protocol.EncodePkt (up to 126B
+	// random padding + 8B auth/uid/hmac) fits without reallocating pb.
+	pb := pool.GetBuffer(len(addr) + len(b) + 144)
 	defer pool.PutBuffer(pb)
 	copy(pb, addr)
 	copy(pb[len(addr):], b)
-	buf := bytes.NewBuffer(pb)
+	buf := bytes.NewBuffer(pb[:len(addr)+len(b)])
 	if err = c.Protocol.EncodePkt(buf); err != nil {
 		return 0, err
 	}
 	if _, err = c.PacketConn.Write(buf.Bytes()); err != nil {
 		return 0, err
 	}
+	return len(b), nil
+}
 
-	return len(b), err
+func (c *PacketConn) WriteTo(b []byte, to string) (n int, err error) {
+	addr, err := socks.ParseAddr(to)
+	if err != nil {
+		return 0, err
+	}
+	return c.writeToAddr(b, addr)
 }
 
 // netPacketConn adapts *PacketConn to net.PacketConn and
@@ -143,5 +140,7 @@ func (c *netPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (int, error
 	if !ap.IsValid() {
 		return 0, fmt.Errorf("shadowsocksr: invalid destination address")
 	}
-	return c.PacketConn.WriteTo(p, ap.String())
+	var addrBuf [1 + net.IPv6len + 2]byte
+	addr := socks.AppendAddrPort(addrBuf[:0], ap)
+	return c.PacketConn.writeToAddr(p, addr)
 }

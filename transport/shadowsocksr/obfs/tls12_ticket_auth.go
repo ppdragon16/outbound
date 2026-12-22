@@ -95,11 +95,21 @@ func (t *tls12TicketAuth) getHost() string {
 	return host
 }
 
+const maxTLS12ObfsChunk = 16384
+
 func packData(buffer *bytes.Buffer, suffixData []byte) {
-	d := []byte{0x17, 0x3, 0x3, 0, 0}
-	binary.BigEndian.PutUint16(d[3:5], uint16(len(suffixData)&0xFFFF))
-	buffer.Write(d)
-	buffer.Write(suffixData)
+	var hdr [5]byte
+	hdr[0], hdr[1], hdr[2] = 0x17, 0x03, 0x03
+	for len(suffixData) > 0 {
+		chunk := len(suffixData)
+		if chunk > maxTLS12ObfsChunk {
+			chunk = maxTLS12ObfsChunk
+		}
+		binary.BigEndian.PutUint16(hdr[3:5], uint16(chunk))
+		buffer.Write(hdr[:])
+		buffer.Write(suffixData[:chunk])
+		suffixData = suffixData[chunk:]
+	}
 }
 
 func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
@@ -256,15 +266,19 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 		return t.decodeBuf.Bytes(), false, nil
 	}
 
-	if len(data) < 11+32+1+32 {
-		return nil, false, proto.ErrTLS12TicketAuthTooShortData
+	t.recvBuffer.Write(data)
+	const minServerHelloLen = 11 + 32 + 1 + 32
+	if t.recvBuffer.Len() < minServerHelloLen {
+		return nil, false, nil
 	}
+	raw := t.recvBuffer.Bytes()
+	hash := t.hmacSHA1(raw[11 : 11+22])
 
-	hash := t.hmacSHA1(data[11 : 11+22])
-
-	if !hmac.Equal(data[33:33+proto.ObfsHMACSHA1Len], hash) {
+	if !hmac.Equal(raw[33:33+proto.ObfsHMACSHA1Len], hash) {
+		t.recvBuffer.Reset()
 		return nil, false, proto.ErrTLS12TicketAuthHMACError
 	}
+	t.recvBuffer.Reset()
 	return nil, true, nil
 }
 

@@ -1,6 +1,8 @@
 package client
 
 import (
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -9,6 +11,17 @@ import (
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/protocol"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/utils"
 )
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
 
 type tcpConn struct {
 	Orig             *utils.QStream
@@ -22,8 +35,9 @@ type tcpConn struct {
 	dialDeadline  time.Time
 	readDeadline  time.Time
 	writeDeadline time.Time
+	establishMu   sync.Mutex
+	establishDone bool
 	respErr       error
-	establishOnce sync.Once
 }
 
 // handshakeDeadline returns the earlier nonzero deadline. Caller deadlines
@@ -36,28 +50,41 @@ func (c *tcpConn) handshakeDeadline(t time.Time) time.Time {
 }
 
 func (c *tcpConn) readFastOpenResponse() error {
-	c.establishOnce.Do(func() {
-		defer func() {
-			c.deadlineMu.Lock()
-			defer c.deadlineMu.Unlock()
-			if !c.dialDeadline.IsZero() {
-				// The response is consumed (or permanently failed):
-				// drop the dial cap and hand the deadlines back to the
-				// caller exactly as it set them.
-				c.dialDeadline = time.Time{}
-				_ = c.Orig.SetReadDeadline(c.readDeadline)
-				_ = c.Orig.SetWriteDeadline(c.writeDeadline)
-			}
-		}()
-		ok, msg, err := protocol.ReadTCPResponse(c.Orig)
-		if err != nil {
-			c.respErr = err
-			return
+	c.establishMu.Lock()
+	defer c.establishMu.Unlock()
+	if c.establishDone {
+		return c.respErr
+	}
+
+	cr := countingReader{r: c.Orig}
+	ok, msg, err := protocol.ReadTCPResponse(&cr)
+	if err != nil {
+		// If the caller's read deadline expired before any response byte
+		// arrived (and the dial timeout itself has not expired), allow a
+		// subsequent Read after extending the deadline to retry cleanly.
+		var ne net.Error
+		c.deadlineMu.Lock()
+		dialExpired := !c.dialDeadline.IsZero() && !time.Now().Before(c.dialDeadline)
+		c.deadlineMu.Unlock()
+		if cr.n == 0 && !dialExpired && errors.As(err, &ne) && ne.Timeout() {
+			return err
 		}
-		if !ok {
-			c.respErr = oops.Errorf("dial error: %s", msg)
-		}
-	})
+		c.respErr = err
+	} else if !ok {
+		c.respErr = oops.Errorf("dial error: %s", msg)
+	}
+	c.establishDone = true
+
+	c.deadlineMu.Lock()
+	if !c.dialDeadline.IsZero() {
+		// The response is consumed (or permanently failed):
+		// drop the dial cap and hand the deadlines back to the
+		// caller exactly as it set them.
+		c.dialDeadline = time.Time{}
+		_ = c.Orig.SetReadDeadline(c.readDeadline)
+		_ = c.Orig.SetWriteDeadline(c.writeDeadline)
+	}
+	c.deadlineMu.Unlock()
 	return c.respErr
 }
 

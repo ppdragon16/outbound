@@ -26,6 +26,9 @@ type Dialer struct {
 
 func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
 	conf := ciphers.AeadCiphersConf[header.Cipher]
+	if conf == nil {
+		return nil, fmt.Errorf("shadowsocks: unsupported cipher %q", header.Cipher)
+	}
 	key := common.EVPBytesToKey(header.Password, conf.KeyLen)
 	sg, err := NewRandomSaltGenerator(conf.SaltLen)
 	if err != nil {

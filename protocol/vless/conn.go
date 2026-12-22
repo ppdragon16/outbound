@@ -6,6 +6,7 @@ package vless
 import (
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -40,11 +41,11 @@ type Conn struct {
 	cmdKey              []byte
 	cachedProxyAddrIpIP netip.AddrPort
 
-	writeMutex  sync.Mutex
-	readMutex   sync.Mutex
-	onceWrite   bool
-	onceRead    sync.Once
-	readInitErr error
+	writeMutex      sync.Mutex
+	readMutex       sync.Mutex
+	onceWrite       bool
+	readInitialized bool
+	readInitErr     error
 	timerMu     sync.Mutex
 	flushTimer  *time.Timer
 	closed      atomic.Bool
@@ -250,14 +251,29 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 }
 
 func (c *Conn) ensureReadHeaderLocked() error {
-	c.onceRead.Do(func() {
-		if c.metadata.IsClient {
-			c.readInitErr = c.ReadRespHeader()
-		} else {
-			c.readInitErr = c.ReadReqHeader()
+	if c.readInitialized {
+		return nil
+	}
+	if c.readInitErr != nil {
+		return c.readInitErr
+	}
+	var err error
+	var consumed int
+	if c.metadata.IsClient {
+		consumed, err = c.readRespHeaderCount()
+	} else {
+		consumed, err = c.readReqHeaderCount()
+	}
+	if err != nil {
+		var ne net.Error
+		if consumed == 0 && errors.As(err, &ne) && ne.Timeout() {
+			return err
 		}
-	})
-	return c.readInitErr
+		c.readInitErr = err
+		return err
+	}
+	c.readInitialized = true
+	return nil
 }
 
 func (c *Conn) read(b []byte) (n int, err error) {
@@ -292,42 +308,52 @@ var (
 )
 
 func (c *Conn) ReadReqHeader() (err error) {
+	_, err = c.readReqHeaderCount()
+	return err
+}
+
+func (c *Conn) readReqHeaderCount() (consumed int, err error) {
 	buf := pool.GetBuffer(18)
 	defer pool.PutBuffer(buf)
-	if _, err = io.ReadFull(c.Conn, buf); err != nil {
-		return err
+	if consumed, err = io.ReadFull(c.Conn, buf); err != nil {
+		return consumed, err
 	}
 	if buf[0] != 0 {
-		return fmt.Errorf("version %v is not supprted", buf[0])
+		return consumed, fmt.Errorf("version %v is not supprted", buf[0])
 	}
 	if subtle.ConstantTimeCompare(c.cmdKey[:16], buf[1:17]) != 1 {
-		return FailAuthErr
+		return consumed, FailAuthErr
 	}
 	if _, err = io.CopyN(io.Discard, c.Conn, int64(buf[17])); err != nil { // ignore addons
-		return err
+		return consumed, err
 	}
-	buf = pool.GetBuffer(4)
-	defer pool.PutBuffer(buf)
-	if _, err = io.ReadFull(c.Conn, buf); err != nil {
-		return err
+	buf2 := pool.GetBuffer(4)
+	defer pool.PutBuffer(buf2)
+	if _, err = io.ReadFull(c.Conn, buf2); err != nil {
+		return consumed, err
 	}
-	if err = CompleteMetadataFromReader(&c.metadata, buf, c.Conn); err != nil {
-		return err
+	if err = CompleteMetadataFromReader(&c.metadata, buf2, c.Conn); err != nil {
+		return consumed, err
 	}
-	return nil
+	return consumed, nil
 }
 
 func (c *Conn) ReadRespHeader() (err error) {
+	_, err = c.readRespHeaderCount()
+	return err
+}
+
+func (c *Conn) readRespHeaderCount() (consumed int, err error) {
 	buf := pool.GetBuffer(2)
 	defer pool.PutBuffer(buf)
-	if _, err = io.ReadFull(c.Conn, buf); err != nil {
-		return err
+	if consumed, err = io.ReadFull(c.Conn, buf); err != nil {
+		return consumed, err
 	}
 	if buf[0] != 0 {
-		return fmt.Errorf("version %v is not supprted", buf[0])
+		return consumed, fmt.Errorf("version %v is not supprted", buf[0])
 	}
 	if _, err = io.CopyN(io.Discard, c.Conn, int64(buf[1])); err != nil {
-		return err
+		return consumed, err
 	}
-	return nil
+	return consumed, nil
 }

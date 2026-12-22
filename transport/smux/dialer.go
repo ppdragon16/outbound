@@ -210,9 +210,13 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		// pass. Assign the pruned slice only after the full scan — assigning it
 		// mid-loop would drop the not-yet-scanned live sessions.
 		var chosen *pooledSession
+		var toClose []*pooledSession
 		alive := s.sessions[:0]
 		for _, ps := range s.sessions {
 			if ps.IsClosed() || ps.IsStreamIDFull() {
+				if !ps.IsClosed() && ps.NumStreams() == 0 && ps.reserved == 0 {
+					toClose = append(toClose, ps)
+				}
 				continue
 			}
 			alive = append(alive, ps)
@@ -225,6 +229,9 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 			chosen.spare = false
 			chosen.reserved++
 			s.mu.Unlock()
+			for _, ps := range toClose {
+				_ = ps.Close()
+			}
 			s.maybeReplenish()
 			return chosen, nil
 		}
@@ -233,6 +240,9 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		if s.dialing < s.maxDialing() {
 			s.dialing++
 			s.mu.Unlock()
+			for _, ps := range toClose {
+				_ = ps.Close()
+			}
 
 			ps, err := s.dialSession(ctx)
 
@@ -266,6 +276,13 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		// Dial concurrency exhausted — wait for a dial to free a slot. The wait
 		// happens under s.mu (dialCond.Wait releases it while blocked and
 		// re-acquires it on wake), so the slot check and the wait are atomic.
+		if len(toClose) > 0 {
+			s.mu.Unlock()
+			for _, ps := range toClose {
+				_ = ps.Close()
+			}
+			continue
+		}
 		if ctx.Err() != nil {
 			s.mu.Unlock()
 			return nil, ctx.Err()

@@ -17,7 +17,6 @@ import (
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common"
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
-	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/transport/shadowsocksr/internal/crypto"
 )
 
@@ -259,11 +258,10 @@ func authChainAPktGetRandLen(ctx *crypto.Shift128plusContext, lastHash []byte) i
 }
 
 func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
-	authData := pool.GetBuffer(3)
-	defer pool.PutBuffer(authData)
-	rand.Read(authData)
+	var authData [3]byte
+	rand.Read(authData[:])
 
-	md5Data := a.hmac(a.Key, authData)
+	md5Data := a.hmac(a.Key, authData[:])
 
 	var rng crypto.Shift128plusContext
 	randDataLength := a.rndPkt(&rng, md5Data)
@@ -275,11 +273,19 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	}
 	rc4Cipher.XORKeyStream(buf.Bytes(), buf.Bytes())
 
-	extendBuf := make([]byte, randDataLength)
+	var extendStack [128]byte
+	var extendBuf []byte
+	if randDataLength <= len(extendStack) {
+		extendBuf = extendStack[:randDataLength]
+	} else {
+		extendBuf = make([]byte, randDataLength)
+	}
 	rand.Read(extendBuf)
 	buf.Write(extendBuf)
-	buf.Write(authData)
-	binary.Write(buf, binary.LittleEndian, binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
+	buf.Write(authData[:])
+	var uidBuf [4]byte
+	binary.LittleEndian.PutUint32(uidBuf[:], binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
+	buf.Write(uidBuf[:])
 	buf.Write(a.hmac(a.userKey, buf.Bytes())[:1])
 	return nil
 }
