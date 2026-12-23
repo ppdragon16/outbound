@@ -109,12 +109,12 @@ var classSizes = [numClasses]int{
 // Fits in a single 64-byte cache line.
 var bigClassLUT = [36]uint8{
 	0, 0, // 0..4096 handled by fast path
-	14,         // 4097..6144  -> 6K
-	15,         // 6145..8192  -> 8K
-	16, 16,     // 8193..12288 -> 12K
-	17, 17,     // 12289..16384 -> 16K
-	18, 18,     // 16385..20480 -> 20K
-	19, 19,     // 20481..24576 -> 24K
+	14,     // 4097..6144  -> 6K
+	15,     // 6145..8192  -> 8K
+	16, 16, // 8193..12288 -> 12K
+	17, 17, // 12289..16384 -> 16K
+	18, 18, // 16385..20480 -> 20K
+	19, 19, // 20481..24576 -> 24K
 	20, 20, 20, 20, // 24577..32768 -> 32K
 	21, 21, 21, 21, // 32769..40960 -> 40K
 	22, 22, 22, 22, // 40961..49152 -> 48K
@@ -211,42 +211,37 @@ type l1Shard struct {
 	_       cpu.CacheLinePad
 }
 
-// l1ShardTokens holds static shard indices [0..numL1Shards-1] whose addresses
-// are stored in l1AffinityPool for zero-allocation per-P shard affinity. When
-// GC clears l1AffinityPool, only the tiny routing hint is lost (never any
-// pooled buffers) and re-acquiring a token allocates zero heap memory.
+// activeL1Shards is the number of L1 shards in use; it is always a power of
+// two (l1ShardCountFor rounds up) so the shard index is a mask, not a modulo.
 var (
-	l1ShardTokens  [numL1Shards]uint8
-	l1AffinityPool sync.Pool
-	l1ShardSeq     atomic.Uint64
 	activeL1Shards int
+	l1ShardMask    uint8
 )
 
-func acquireL1Token() *uint8 {
-	if v := l1AffinityPool.Get(); v != nil {
-		return v.(*uint8)
+// l1ShardCountFor returns the L1 shard count for procs Ps: min(numL1Shards,
+// max(2, procs)) rounded up to a power of two (at most numL1Shards).
+func l1ShardCountFor(procs int) int {
+	n := min(numL1Shards, max(2, procs))
+	if n&(n-1) != 0 {
+		n = 1 << bits.Len(uint(n-1))
 	}
-	idx := uint8(l1ShardSeq.Add(1) % uint64(activeL1Shards))
-	return &l1ShardTokens[idx]
+	return n
 }
 
 // lockL1Shard acquires the P-preferred L1 shard mutex, probing the next shard
-// on contention to spread concurrent Ps without blocking.
+// on contention to spread concurrent Ps without blocking. The shard index
+// comes from shardPinIndex (runtime.procPin; see shardpin_*.go).
 func (p *classPool) lockL1Shard() (uint8, *l1Shard) {
-	tok := acquireL1Token()
-	idx := *tok
+	idx := shardPinIndex()
 	sh := &p.l1[idx]
 	if sh.mu.TryLock() {
-		l1AffinityPool.Put(tok)
 		return idx, sh
 	}
-	next := uint8((int(idx) + 1) % activeL1Shards)
+	next := (idx + 1) & l1ShardMask
 	sh2 := &p.l1[next]
 	if sh2.mu.TryLock() {
-		l1AffinityPool.Put(&l1ShardTokens[next])
 		return next, sh2
 	}
-	l1AffinityPool.Put(tok)
 	sh.mu.Lock()
 	return idx, sh
 }
@@ -373,22 +368,14 @@ func magCapForSize(size int) int {
 // creditQuantumForClass computes scaled local byte credit quanta for a size
 // class so small classes do not lock up large unused chunks of a tight budget.
 func creditQuantumForClass(size, magCap int) (shQ, l2Q int64) {
-	shQ = min(max(int64(size)*4, 2<<10), 64<<10)
-	if shQ < int64(size) {
-		shQ = int64(size)
-	}
-	l2Q = min(max(int64(size)*int64(magCap), 4<<10), 128<<10)
-	if l2Q < int64(size) {
-		l2Q = int64(size)
-	}
+	shQ = max(min(max(int64(size)*4, 2<<10), 64<<10), int64(size))
+	l2Q = max(min(max(int64(size)*int64(magCap), 4<<10), 128<<10), int64(size))
 	return shQ, l2Q
 }
 
 func init() {
-	for i := range numL1Shards {
-		l1ShardTokens[i] = uint8(i)
-	}
-	activeL1Shards = min(numL1Shards, max(2, runtime.GOMAXPROCS(0)))
+	activeL1Shards = l1ShardCountFor(runtime.GOMAXPROCS(0))
+	l1ShardMask = uint8(activeL1Shards - 1)
 	budget := defaultPoolBudget()
 	poolBudgetTotal.Store(budget)
 	for i := range numClasses {
@@ -1047,7 +1034,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 		}
 		scratch = p.scratch[:detach]
 		head, n := p.head, p.n
-		for j := 0; j < detach; j++ {
+		for j := range detach {
 			idx := (head + j) & p.mask
 			scratch[j] = p.ptrs[idx]
 			p.ptrs[idx] = nil
