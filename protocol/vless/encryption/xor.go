@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"lukechampine.com/blake3"
 )
@@ -21,12 +23,15 @@ func NewCTR(key, iv []byte) cipher.Stream {
 
 type XorConn struct {
 	net.Conn
-	CTR       cipher.Stream
-	PeerCTR   cipher.Stream
-	OutSkip   int
-	OutHeader []byte
-	InSkip    int
-	InHeader  []byte
+	CTR         cipher.Stream
+	PeerCTR     cipher.Stream
+	OutSkip     int
+	OutHeader   []byte
+	InSkip      int
+	InHeader    []byte
+	writeMu     sync.Mutex
+	writeBroken bool
+	writeErr    error
 }
 
 func NewXorConn(conn net.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip int) *XorConn {
@@ -44,6 +49,11 @@ func NewXorConn(conn net.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip int) 
 func (c *XorConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
 	}
 	for p := b; ; {
 		if len(p) <= c.OutSkip {
@@ -63,7 +73,9 @@ func (c *XorConn) Write(b []byte) (int, error) {
 		c.CTR.XORKeyStream(p[:need], p[:need])
 		p = p[need:]
 	}
-	if _, err := c.Conn.Write(b); err != nil {
+	if _, err := iout.WriteFull(c.Conn, b); err != nil {
+		c.writeBroken = true
+		c.writeErr = err
 		return 0, err
 	}
 	return len(b), nil
@@ -99,6 +111,8 @@ func (c *XorConn) Read(b []byte) (int, error) {
 }
 
 func (c *XorConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	return netproxy.ForwardCloseWrite(c.Conn)
 }
 

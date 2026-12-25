@@ -182,12 +182,18 @@ func (s *session) run() {
 			if empty {
 				s.onStreamsEmpty()
 			}
+		default:
+			return
 		}
 	}
 }
 
 // openStream sends a SessionStatusNew frame and returns a new stream.
 func (s *session) openStream(network string, host string, port int) (*stream, error) {
+	ip := net.ParseIP(host)
+	if ip == nil && len(host) > 255 {
+		return nil, fmt.Errorf("mux: domain name too long: %d", len(host))
+	}
 	s.cancelIdleTimer()
 
 	s.streamsMu.Lock()
@@ -227,7 +233,7 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	b = append(b, SessionStatusNew, OptionNone)
 	b = append(b, netType)
 	b = binary.BigEndian.AppendUint16(b, uint16(port))
-	if ip := net.ParseIP(host); ip != nil {
+	if ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
 			b = append(b, 0x01) // IPv4
 			b = append(b, ip4...)
@@ -236,13 +242,6 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 			b = append(b, ip.To16()...)
 		}
 	} else {
-		if len(host) > 255 {
-			pool.PutBuffer(b)
-			s.streamsMu.Lock()
-			delete(s.streams, id)
-			s.streamsMu.Unlock()
-			return nil, fmt.Errorf("mux: domain name too long: %d", len(host))
-		}
 		b = append(b, 0x02) // domain
 		b = append(b, byte(len(host)))
 		b = append(b, []byte(host)...)

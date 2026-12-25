@@ -316,6 +316,35 @@ func (d *directDialer) raceIPsNoCache(ctx context.Context, network string, ips [
 	return outcome.conn, outcome.addr, nil
 }
 
+const maxDNSCacheEntries = 4096
+
+func (d *directDialer) putDNSCache(addr string, ordered []string) {
+	now := time.Now()
+	d.dnsCacheMu.Lock()
+	if _, exists := d.dnsCache[addr]; !exists && len(d.dnsCache) >= maxDNSCacheEntries {
+		for k, v := range d.dnsCache {
+			if now.After(v.expireAt) {
+				delete(d.dnsCache, k)
+			}
+		}
+		if len(d.dnsCache) >= maxDNSCacheEntries {
+			evict := max(maxDNSCacheEntries/8, 1)
+			for k := range d.dnsCache {
+				delete(d.dnsCache, k)
+				evict--
+				if evict == 0 {
+					break
+				}
+			}
+		}
+	}
+	d.dnsCache[addr] = &dnsCacheEntry{
+		ips:      ordered,
+		expireAt: now.Add(d.option.CacheTTL),
+	}
+	d.dnsCacheMu.Unlock()
+}
+
 func (d *directDialer) cacheWinner(addr, winner string, ips []string) {
 	ordered := make([]string, 0, len(ips))
 	ordered = append(ordered, winner)
@@ -324,12 +353,7 @@ func (d *directDialer) cacheWinner(addr, winner string, ips []string) {
 			ordered = append(ordered, s)
 		}
 	}
-	d.dnsCacheMu.Lock()
-	d.dnsCache[addr] = &dnsCacheEntry{
-		ips:      ordered,
-		expireAt: time.Now().Add(d.option.CacheTTL),
-	}
-	d.dnsCacheMu.Unlock()
+	d.putDNSCache(addr, ordered)
 }
 
 // resolveAndDial resolves the host in addr to all IPs and races the dial
@@ -381,12 +405,7 @@ func (d *directDialer) raceIPs(ctx context.Context, network, addr string, ips []
 			ordered = append(ordered, s)
 		}
 	}
-	d.dnsCacheMu.Lock()
-	d.dnsCache[addr] = &dnsCacheEntry{
-		ips:      ordered,
-		expireAt: time.Now().Add(d.option.CacheTTL),
-	}
-	d.dnsCacheMu.Unlock()
+	d.putDNSCache(addr, ordered)
 
 	return outcome.conn, nil
 }

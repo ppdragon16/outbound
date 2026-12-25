@@ -43,6 +43,8 @@ type CommonConn struct {
 
 	readMu          sync.Mutex
 	writeMu         sync.Mutex
+	writeBroken     bool
+	writeErr        error
 	closeOnce       sync.Once
 	closeErr        error
 	readClosed      atomic.Bool
@@ -98,6 +100,9 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 
 	// 5 (header) + 8171 (payload) + 16 (AEAD tag) == 8192 (exact 8 KiB pool class).
 	// Coalesce up to 64 KiB (8 full records) into one pooled buffer and issue a
@@ -140,6 +145,8 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		recordLen := chunkOverhead + len(chunk)
 		if off > 0 && off+recordLen > len(outBytes) {
 			if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
+				c.writeBroken = true
+				c.writeErr = err
 				return written, err
 			}
 			written += batchPlain
@@ -159,6 +166,8 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	}
 	if off > 0 {
 		if _, err := iout.WriteFull(c.Conn, outBytes[:off]); err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 			return written, err
 		}
 	}

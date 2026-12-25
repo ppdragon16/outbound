@@ -35,6 +35,7 @@ type Dialer struct {
 	dialFn          common.DialFunc                // cached dial function, avoids per-call closure allocation
 	sharedTransport atomic.Pointer[quic.Transport] // shared QUIC transport across all clientImpls; created on first use
 	transportMu     sync.Mutex                     // serializes creation and teardown of sharedTransport
+	lifecycleMu     sync.Mutex                     // serializes Connect and Disconnect transitions
 	closed          bool                           // guarded by transportMu
 	nextDialer      netproxy.Dialer
 }
@@ -246,10 +247,16 @@ func (d *Dialer) DialCmdMsg(ctx context.Context, cmd protocol.MetadataCmd) (c ne
 
 // Connect implements netproxy.Dialer.
 func (d *Dialer) Connect() error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if err := d.nextDialer.Connect(); err != nil {
+		return err
+	}
 	d.transportMu.Lock()
 	d.closed = false
 	d.transportMu.Unlock()
-	return d.nextDialer.Connect()
+	d.clientRing.Reopen()
+	return nil
 }
 
 // Disconnect implements netproxy.Dialer.
@@ -257,12 +264,17 @@ func (d *Dialer) Connect() error {
 // or daemon shutdown). It cleans up all juicity-specific resources: shared
 // QUIC transport, client ring, and all clientImpl QUIC connections.
 func (d *Dialer) Disconnect() error {
-	// Close all clientImpls in the ring (cancels contexts, closes QUIC connections).
-	_ = d.clientRing.Close()
-	// Mark closed and tear down the shared QUIC transport atomically under
-	// transportMu so no concurrent dialFn can recreate and leak a transport.
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	// Mark closed first under transportMu so no concurrent dialFn can recreate
+	// and leak a transport while the ring is tearing down.
 	d.transportMu.Lock()
 	d.closed = true
+	d.transportMu.Unlock()
+	// Close all clientImpls in the ring (cancels contexts, closes QUIC connections).
+	_ = d.clientRing.Close()
+	// Tear down the shared QUIC transport atomically under transportMu.
+	d.transportMu.Lock()
 	if st := d.sharedTransport.Swap(nil); st != nil {
 		st.Close()
 		if st.Conn != nil {

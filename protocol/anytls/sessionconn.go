@@ -73,8 +73,9 @@ type sessionConn struct {
 	// buffer before any new frame is parsed.
 	pendRemaining int
 
-	eof  bool        // our FIN received from the server
-	dead atomic.Bool // protocol violation / misalignment; conn is unusable
+	eof     bool        // our FIN received from the server
+	refused bool        // server refused stream via cmdSYNACK; Read returns EOF while Close still sends FIN
+	dead    atomic.Bool // protocol violation / misalignment; conn is unusable
 
 	// finSent makes the client-side cmdFIN (CloseWrite / pool return)
 	// idempotent: both paths write it, and a duplicated FIN for an
@@ -137,28 +138,11 @@ func (s *session) newDirectConn(addr string) (*sessionConn, error) {
 		return nil, err
 	}
 
-	s.sid.Add(1)
-	sid := s.sid.Load()
+	sid := s.sid.Add(1)
 
-	if sid == 1 {
-		settings := newFrame(cmdSettings, 0)
-		settings.data = settingsBytes(s.GetPadding())
-		syn := newFrame(cmdSYN, sid)
-		initialData := newFrame(cmdPSH, sid)
-		initialData.data = tgtAddr
-
-		if _, err := writeFrames(s, settings, syn, initialData); err != nil {
-			s.Close()
-			return nil, err
-		}
-	} else {
-		syn := newFrame(cmdSYN, sid)
-		initialData := newFrame(cmdPSH, sid)
-		initialData.data = tgtAddr
-		if _, err := writeFrames(s, syn, initialData); err != nil {
-			s.Close()
-			return nil, err
-		}
+	if err := s.writeInitialStreamFrames(sid, tgtAddr); err != nil {
+		s.Close()
+		return nil, err
 	}
 
 	return &sessionConn{session: s, id: sid}, nil
@@ -193,7 +177,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 	if c.readHadError.Load() {
 		return 0, net.ErrClosed
 	}
-	if c.eof {
+	if c.eof || c.refused {
 		cleanEOF = true
 		return 0, io.EOF
 	}
@@ -299,6 +283,7 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 					if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 						logger.Logger.Debugf("anytls: server refused stream: %s", msg)
 					}
+					c.refused = true
 					cleanEOF = true
 					return 0, io.EOF
 				}

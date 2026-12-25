@@ -423,41 +423,47 @@ func (vc *Conn) write(p []byte) (err error) {
 		if p2 == nil {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				vc.toWriteDirect = fs.enableXTLS
-				vc.writeFilterApplicationData = false
 				err = writePadding(vc.writer, p, endCommand, nil, true)
+				if err == nil {
+					vc.toWriteDirect = fs.enableXTLS
+					vc.writeFilterApplicationData = false
+					if vc.toWriteDirect {
+						vc.writer.writeDirect = true
+					}
+				}
 			case finishEarlyForLegacyTLS:
-				vc.writeFilterApplicationData = false
 				err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS)
+				if err == nil {
+					vc.writeFilterApplicationData = false
+				}
 			default:
 				err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS)
-			}
-			if vc.toWriteDirect {
-				vc.writer.writeDirect = true
 			}
 		} else {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				vc.toWriteDirect = fs.enableXTLS
-				vc.writeFilterApplicationData = false
 				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, true); err != nil {
 					return err
 				}
 				err = writePadding(vc.writer, p2, endCommand, nil, startsWithAppData(p2))
+				if err == nil {
+					vc.toWriteDirect = fs.enableXTLS
+					vc.writeFilterApplicationData = false
+					if vc.toWriteDirect {
+						vc.writer.writeDirect = true
+					}
+				}
 			case finishEarlyForLegacyTLS:
-				vc.writeFilterApplicationData = false
 				if err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS); err != nil {
 					return err
 				}
+				vc.writeFilterApplicationData = false
 				_, err = iout.WriteFull(vc.writer, p2)
 			default:
 				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS); err != nil {
 					return err
 				}
 				err = writePadding(vc.writer, p2, commandPaddingContinue, nil, fs.isTLS)
-			}
-			if vc.toWriteDirect {
-				vc.writer.writeDirect = true
 			}
 		}
 		return err

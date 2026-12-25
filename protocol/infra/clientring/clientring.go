@@ -249,6 +249,23 @@ func (r *Ring[T]) Len() int {
 	return r.len
 }
 
+// Reopen transitions a previously closed ring back to open so a Dialer can be
+// reconnected after Disconnect. Safe to call on an already-open ring.
+func (r *Ring[T]) Reopen() {
+	if err := r.sem.Acquire(context.Background(), 1); err != nil {
+		return
+	}
+	defer r.sem.Release(1)
+	if !r.closed {
+		return
+	}
+	r.closed = false
+	if r.buf == nil {
+		r.buf = make([]*Node[T], initialRingCapacity)
+	}
+	r.head, r.len, r.cur = 0, 0, 0
+}
+
 // Close tears down every client in the ring. Each client is closed with the
 // permit released, because client teardown fires the setOnClose hook, whose
 // passiveRemove re-acquires the permit. All buffer manipulation happens

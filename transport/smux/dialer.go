@@ -224,6 +224,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 				chosen = ps
 			}
 		}
+		clear(s.sessions[len(alive):])
 		s.sessions = alive
 		if chosen != nil {
 			chosen.spare = false
@@ -548,7 +549,10 @@ func (s *Smux) removeSession(ps *pooledSession) {
 // removeSessionLocked removes a session from the pool. Caller must hold s.mu.
 func (s *Smux) removeSessionLocked(ps *pooledSession) {
 	if i := s.findSession(ps); i >= 0 {
-		s.sessions = append(s.sessions[:i], s.sessions[i+1:]...)
+		last := len(s.sessions) - 1
+		copy(s.sessions[i:], s.sessions[i+1:])
+		s.sessions[last] = nil
+		s.sessions = s.sessions[:last]
 	}
 }
 

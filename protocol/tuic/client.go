@@ -74,6 +74,13 @@ type clientImpl struct {
 }
 
 func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, dialFn common.DialFunc) (quic.Connection, error) {
+	var hsDur time.Duration
+	var reportHS bool
+	defer func() {
+		if reportHS {
+			protocol.ReportHandshake(t.ProxyAddress, hsDur)
+		}
+	}()
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
 	if t.closed.Load() {
@@ -198,7 +205,8 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		_ = t.handleMessage(quicConn) // always handleMessage because tuicV5 using datagram to send the Heartbeat
 	}()
 
-	protocol.ReportHandshake(t.ProxyAddress, time.Since(hsStart))
+	hsDur = time.Since(hsStart)
+	reportHS = true
 	// Track underConn only for non-shared transports, so Close() skips shared ones.
 	if t.sharedTransportPtr == nil {
 		t.underConn = transport.Conn

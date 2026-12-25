@@ -168,9 +168,9 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		}
 		_ = conn.SetDeadline(time.Time{})
 
-		if resp.Status == "101 Switching Protocols" &&
-			strings.ToLower(resp.Header.Get("Upgrade")) == "websocket" &&
-			strings.ToLower(resp.Header.Get("Connection")) == "upgrade" {
+		if resp.StatusCode == http.StatusSwitchingProtocols &&
+			strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") &&
+			headerContainsToken(resp.Header.Values("Connection"), "upgrade") {
 			return netproxy.NewBufferedConn(conn, br), nil
 		}
 		_ = resp.Body.Close()
@@ -182,6 +182,17 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
+}
+
+func headerContainsToken(values []string, token string) bool {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {

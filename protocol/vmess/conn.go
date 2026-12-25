@@ -1,7 +1,6 @@
 package vmess
 
 import (
-	"bytes"
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/binary"
@@ -59,6 +58,8 @@ type Conn struct {
 	NewAEAD func(key []byte) (cipher.AEAD, error)
 
 	writeMutex            sync.Mutex
+	writeBroken           bool
+	writeErr              error
 	writeBodyCipher       cipher.AEAD
 	writeNonceGenerator   BytesGenerator
 	writeChunkSizeParser  ChunkSizeEncoder
@@ -232,6 +233,8 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 		chunkLen := common.Min(payloadSize, len(b)-written)
 		if off > 0 && off+chunkLen+maxChunkOverhead > len(buf) {
 			if _, err = iout.WriteFull(c.Conn, buf[:off]); err != nil {
+				c.writeBroken = true
+				c.writeErr = err
 				return n, err
 			}
 			n += batchPlain
@@ -245,6 +248,8 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	}
 	if off > 0 {
 		if _, err = iout.WriteFull(c.Conn, buf[:off]); err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 			return n, err
 		}
 		n += batchPlain
@@ -266,12 +271,21 @@ func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 	}
 	data := c.sealFromPool(b)
 	defer pool.PutBuffer(data)
-	if preWrite != nil {
-		if _, err = c.Conn.Write(bytes.Join([][]byte{preWrite, data}, nil)); err != nil {
+	if len(preWrite) > 0 {
+		combined := pool.GetBuffer(len(preWrite) + len(data))
+		copy(combined, preWrite)
+		copy(combined[len(preWrite):], data)
+		_, err = iout.WriteFull(c.Conn, combined)
+		pool.PutBuffer(combined)
+		if err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 			return 0, err
 		}
 	} else {
-		if _, err = c.Conn.Write(data); err != nil {
+		if _, err = iout.WriteFull(c.Conn, data); err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 			return 0, err
 		}
 	}
@@ -385,6 +399,9 @@ func unmapAddrPort(ap netip.AddrPort) netip.AddrPort {
 func (c *Conn) write(b []byte) (n int, err error) {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	var encRespHeader []byte
 	c.initWrite.Do(func() {
 		defer func() { c.writeInitErr = err }()
@@ -426,10 +443,17 @@ func (c *Conn) write(b []byte) (n int, err error) {
 		data := c.sealFromPool(nil)
 		defer pool.PutBuffer(data)
 		if len(encRespHeader) > 0 {
-			bufs := net.Buffers{encRespHeader, data}
-			_, err = bufs.WriteTo(c.Conn)
+			combined := pool.GetBuffer(len(encRespHeader) + len(data))
+			copy(combined, encRespHeader)
+			copy(combined[len(encRespHeader):], data)
+			_, err = iout.WriteFull(c.Conn, combined)
+			pool.PutBuffer(combined)
 		} else {
-			_, err = c.Conn.Write(data)
+			_, err = iout.WriteFull(c.Conn, data)
+		}
+		if err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 		}
 		return 0, err
 	}

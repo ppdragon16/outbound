@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -357,7 +358,7 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if pc.ctx.Err() != nil {
 		return 0, errMasqueClosed
 	}
-	if d := pc.writeDeadline.Load(); d != 0 && time.Duration(d-time.Now().UnixNano()) <= 0 {
+	if d := pc.writeDeadline.Load(); d != 0 && time.Until(time.Unix(0, d)) <= 0 {
 		return 0, os.ErrDeadlineExceeded
 	}
 
@@ -376,7 +377,7 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if d := pc.writeDeadline.Load(); d == 0 {
 		sendErr = flow.str.SendDatagram(pc.wbuf)
 	} else {
-		rem := time.Duration(d - time.Now().UnixNano())
+		rem := time.Until(time.Unix(0, d))
 		if rem <= 0 {
 			return 0, os.ErrDeadlineExceeded
 		}
@@ -549,16 +550,24 @@ func (pc *packetConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (pc *packetConn) SetWriteDeadline(t time.Time) error {
+func deadlineUnixNano(t time.Time) int64 {
 	if t.IsZero() {
-		pc.writeDeadline.Store(0)
-	} else {
-		ns := t.UnixNano()
-		if ns == 0 {
-			ns = 1
-		}
-		pc.writeDeadline.Store(ns)
+		return 0
 	}
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	const maxNsec = math.MaxInt64 % int64(time.Second)
+	sec := t.Unix()
+	if sec < 0 || (sec == 0 && t.Nanosecond() <= 0) {
+		return 1
+	}
+	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
+		return math.MaxInt64
+	}
+	return t.UnixNano()
+}
+
+func (pc *packetConn) SetWriteDeadline(t time.Time) error {
+	pc.writeDeadline.Store(deadlineUnixNano(t))
 	return nil
 }
 

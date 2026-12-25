@@ -152,9 +152,11 @@ func (c *streamWrapper) readPending(p []byte) int {
 
 type verifiedConn struct {
 	net.Conn
-	readMu     sync.Mutex
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
+	readMu      sync.Mutex
+	writeMu     sync.Mutex
+	writeBroken bool
+	writeErr    error
+	closeOnce   sync.Once
 	closeErr   error
 	readClosed atomic.Bool
 	reader     *iout.AdaptiveReader
@@ -321,6 +323,9 @@ func (c *verifiedConn) sendAlert() {
 func (c *verifiedConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	total := len(p)
 	for len(p) > 0 {
 		length := len(p)
@@ -328,6 +333,8 @@ func (c *verifiedConn) Write(p []byte) (int, error) {
 			length = maxTLSPlaintext
 		}
 		if err := c.writeRecord(p[:length]); err != nil {
+			c.writeBroken = true
+			c.writeErr = err
 			return total - len(p), err
 		}
 		p = p[length:]

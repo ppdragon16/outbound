@@ -89,11 +89,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 const bufHardLimit = 128 << 10
 
 // swapBuf replaces the backing buffer with a pooled one of at least n bytes,
-// preserving any pending bytes. Called with c.mu held.
+// preserving any pending bytes without transiently zeroing c.pending.
+// Called with c.mu held.
 func (c *Conn) swapBuf(n int) {
 	newBuf := pool.GetBuffer(n)[:len(c.buf)]
 	copy(newBuf, c.buf)
-	c.release()
+	if c.buf != nil {
+		pool.PutBuffer(c.buf[:cap(c.buf)])
+	}
 	c.buf = newBuf
 }
 

@@ -743,10 +743,29 @@ func (s *stream) Close() error {
 		return io.ErrClosedPipe
 	}
 
-	// also close the write side if not already closed
+	// Recycle buffered receive tokens immediately under streamLock (now that
+	// s.die is closed, recvLoop will drop any subsequent cmdPSH for this stream
+	// without deducting tokens) so a stalled cmdFIN write cannot hold the
+	// global receive bucket for openCloseTimeout and stall sibling streams.
+	s.sess.streamLock.Lock()
+	if n := s.recycleTokens(); n > 0 {
+		if atomic.AddInt32(&s.sess.bucket, int32(n)) > 0 {
+			s.sess.notifyBucket()
+		}
+	}
+	s.sess.streamLock.Unlock()
+
+	// also close the write side if not already closed; avoid sending a
+	// duplicate cmdFIN if CloseWrite already sent one.
+	var sendFIN bool
 	s.writeClosedOnce.Do(func() {
 		close(s.chWriteClosed)
+		sendFIN = true
 	})
+	if !sendFIN {
+		s.sess.streamClosed(s.id)
+		return nil
+	}
 
 	// send FIN in order
 	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
@@ -757,6 +776,15 @@ func (s *stream) Close() error {
 	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA) // NOTE(x): use data channel, EOF as data.
 	s.sess.streamClosed(s.id)
 	return err
+}
+
+func (s *stream) isClosed() bool {
+	select {
+	case <-s.die:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetDieCh returns a readonly chan which can be readable

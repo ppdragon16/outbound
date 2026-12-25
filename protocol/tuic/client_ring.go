@@ -68,6 +68,11 @@ func (r *clientRing) ListenPacketWithDialer(ctx context.Context, metadata *proto
 	return conn, err
 }
 
+// Reopen restores a closed ring so Dialer.Connect can reuse it after Disconnect.
+func (r *clientRing) Reopen() {
+	r.ring.Reopen()
+}
+
 // Close closes all clientImpls in the ring and clears the ring.
 // It is called when the parent Dialer is being permanently removed
 // (e.g. via update-sub or daemon shutdown).

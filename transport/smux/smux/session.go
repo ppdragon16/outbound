@@ -547,7 +547,7 @@ func (s *Session) recvLoop() {
 
 			// push data to the corresponding stream
 			s.streamLock.Lock()
-			if stream, ok := s.streams[sid]; ok {
+			if stream, ok := s.streams[sid]; ok && !stream.isClosed() {
 				stream.pushBytes(buf)
 				// deduct tokens from the bucket
 				atomic.AddInt32(&s.bucket, -int32(written))

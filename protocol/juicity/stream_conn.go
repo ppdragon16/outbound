@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
 )
@@ -15,10 +16,12 @@ type Conn struct {
 	quic.Stream
 	Metadata *Metadata
 
-	writeMutex sync.Mutex
-	onceWrite  bool
-	closed     bool
-	flushTimer *time.Timer
+	writeMutex  sync.Mutex
+	onceWrite   bool
+	writeBroken bool
+	writeErr    error
+	closed      bool
+	flushTimer  *time.Timer
 
 	onceRead    sync.Once
 	readInitErr error
@@ -78,13 +81,18 @@ func (c *Conn) startInitialFlushTimer() {
 func (c *Conn) flushHeader() {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
-	if c.closed || c.onceWrite || !c.Metadata.IsClient {
+	if c.closed || c.onceWrite || c.writeBroken || !c.Metadata.IsClient {
 		return
 	}
 	c.flushTimer = nil
 	header := c.reqHeader()
 	defer pool.PutBuffer(header)
-	if _, err := c.Stream.Write(header); err != nil {
+	written, err := iout.WriteFull(c.Stream, header)
+	if err != nil {
+		if written > 0 {
+			c.writeBroken = true
+			c.writeErr = fmt.Errorf("write header: %w", err)
+		}
 		return
 	}
 	c.onceWrite = true
@@ -96,6 +104,9 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.closed {
 		return 0, net.ErrClosed
 	}
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	if c.flushTimer != nil {
 		c.flushTimer.Stop()
 		c.flushTimer = nil
@@ -104,15 +115,43 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		if c.Metadata.IsClient {
 			header := c.reqHeader()
 			defer pool.PutBuffer(header)
-			buffers := net.Buffers{header}
-			if len(b) > 0 {
-				buffers = append(buffers, b)
+			hdrLen := len(header)
+			// Coalesce header + initial payload into one pooled buffer (up to
+			// 32 KiB) so QUIC emits a single STREAM frame without overflowing
+			// pool classes. Track partial writes so a failed header can never
+			// be emitted twice and corrupt stream framing.
+			const maxInitialCoalesce = 32 << 10
+			if len(b) > 0 && hdrLen+len(b) <= maxInitialCoalesce {
+				buf := pool.GetBuffer(hdrLen + len(b))
+				copy(buf, header)
+				copy(buf[hdrLen:], b)
+				written, err := iout.WriteFull(c.Stream, buf)
+				pool.PutBuffer(buf)
+				if written >= hdrLen {
+					c.onceWrite = true
+					return written - hdrLen, err
+				}
+				wrapped := fmt.Errorf("write header: %w", err)
+				if written > 0 {
+					c.writeBroken = true
+					c.writeErr = wrapped
+				}
+				return 0, wrapped
 			}
-			if _, err = buffers.WriteTo(c.Stream); err != nil {
-				return 0, fmt.Errorf("write header: %w", err)
+			written, err := iout.WriteFull(c.Stream, header)
+			if err != nil {
+				wrapped := fmt.Errorf("write header: %w", err)
+				if written > 0 {
+					c.writeBroken = true
+					c.writeErr = wrapped
+				}
+				return 0, wrapped
 			}
 			c.onceWrite = true
-			return len(b), nil
+			if len(b) == 0 {
+				return 0, nil
+			}
+			return c.Stream.Write(b)
 		}
 	}
 	return c.Stream.Write(b)

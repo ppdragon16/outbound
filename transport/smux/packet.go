@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/socks5"
@@ -15,8 +16,10 @@ import (
 
 type UDPConn struct {
 	Conn
-	readMu  sync.Mutex
-	writeMu sync.Mutex
+	readMu      sync.Mutex
+	writeMu     sync.Mutex
+	writeBroken bool
+	writeErr    error
 	// Pre-allocated header buffers for ReadFromAddrPort and WriteToAddrPort.
 	// They live on the struct instead of the stack so that passing slices of
 	// them to io.ReadFull / io.Writer.Write (both interface methods) does NOT
@@ -79,6 +82,9 @@ func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err er
 func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	if len(b) > math.MaxUint16 {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
@@ -86,9 +92,11 @@ func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 	pkt := pool.GetBuffer(headerLen + len(b))
 	copy(pkt, c.wrBuf[:headerLen])
 	copy(pkt[headerLen:], b)
-	_, err = c.Conn.Write(pkt)
+	_, err = iout.WriteFull(&c.Conn, pkt)
 	pool.PutBuffer(pkt)
 	if err != nil {
+		c.writeBroken = true
+		c.writeErr = err
 		return 0, err
 	}
 	return len(b), nil

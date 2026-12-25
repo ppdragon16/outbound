@@ -76,10 +76,11 @@ func (s *Mux) DialContext(ctx context.Context, network, addr string) (c net.Conn
 		if err != nil {
 			return nil, fmt.Errorf("[Mux]: invalid addr %s: %w", addr, err)
 		}
-		port, err := strconv.Atoi(portStr)
+		portU64, err := strconv.ParseUint(portStr, 10, 16)
 		if err != nil {
 			return nil, fmt.Errorf("[Mux]: invalid port %s: %w", portStr, err)
 		}
+		port := int(portU64)
 
 		// Retry once: if openStream fails (session dead), getSession
 		// will skip the writeFailed session and give us a fresh one.

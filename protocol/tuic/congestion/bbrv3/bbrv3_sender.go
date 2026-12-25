@@ -283,17 +283,21 @@ func (b *bbr3Sender) OnPacketSent(
 ) {
 	b.pacer.SentPacket(sentTime, bytes)
 	// The fork's sentPacketHandler adds size to bytesInFlight BEFORE invoking
-	// this callback, so the parameter already includes the current packet
-	// (matching the sampler's bytes_in_flight semantics). Pre-send in-flight
-	// of zero means the connection was quiescent.
-	if bytesInFlight == bytes && b.sampler.IsAppLimited() {
+	// this callback for retransmittable packets. Recover priorInFlight so both
+	// handleRestartFromIdle and bandwidthSampler.OnPacketSent (which adds bytes
+	// itself and checks priorInFlight == 0 for A_0) see pre-send in-flight.
+	priorInFlight := bytesInFlight
+	if isRetransmittable && bytesInFlight >= bytes {
+		priorInFlight -= bytes
+	}
+	if priorInFlight == 0 && b.sampler.IsAppLimited() {
 		b.handleRestartFromIdle(sentTime)
 	}
-	if bytesInFlight > b.cwnd {
+	if bytesInFlight >= b.cwnd {
 		b.sentCwndLimited = true
 	}
 	b.bytesInFlight = bytesInFlight
-	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, priorInFlight, isRetransmittable)
 }
 
 func (b *bbr3Sender) CanSend(bytesInFlight congestion.ByteCount) bool {
@@ -624,7 +628,6 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	for _, p := range lostPackets {
 		b.bytesInFlight -= p.BytesLost
 	}
-	b.sentCwndLimited = false
 
 	// GenerateRateSample (§4.1 / §5.2.3): the sampler produces the max
 	// bandwidth sample, min RTT sample and send-time states for this event.
@@ -683,6 +686,10 @@ func (b *bbr3Sender) OnCongestionEventEx(
 		leastUnacked = b.sampler.lastSentPacket + 1
 	}
 	b.sampler.RemoveObsoletePackets(leastUnacked)
+	// Clear sentCwndLimited after updateProbeBWCyclePhase has consumed it so
+	// cwnd-limited transmission since the previous ACK drives ProbeBW_UP /
+	// inflight_lo upward probing.
+	b.sentCwndLimited = false
 }
 
 // handleLostPackets implements NoteLoss + HandleLostPacket (draft

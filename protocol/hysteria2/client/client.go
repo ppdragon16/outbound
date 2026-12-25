@@ -233,9 +233,10 @@ const (
 
 // dialOutcome is the result of a successful dial on a single candidate address.
 type dialOutcome struct {
-	pktConn net.PacketConn
-	conn    quic.EarlyConnection
-	resp    *http.Response // non-nil on success; consumed by applyPostHandshake or teardown
+	pktConn    net.PacketConn
+	conn       quic.EarlyConnection
+	resp       *http.Response // non-nil on success; consumed by applyPostHandshake or teardown
+	hsDuration time.Duration
 }
 
 // teardownDialOutcome closes a successful-but-unused dial outcome.
@@ -339,6 +340,10 @@ func (c *Client) Connect() (err error) {
 	c.udpSM = udpSM
 	c.mu.Unlock()
 
+	// Report only after the winning handshake has been committed (not for
+	// losing happy-eyeballs legs or superseded connects), and outside c.mu.
+	outproto.ReportHandshake(c.config.ServerAddr, outcome.hsDuration)
+
 	return nil
 }
 
@@ -386,13 +391,14 @@ func (c *Client) dialSinglePortAddr(ctx context.Context, addr net.Addr) (dialOut
 		pktConn = wrapped
 	}
 
+	hsStart := time.Now()
 	conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, addr)
 	if herr != nil {
 		pktConn.Close()
 		return dialOutcome{}, herr
 	}
 
-	return dialOutcome{pktConn: pktConn, conn: conn, resp: resp}, nil
+	return dialOutcome{pktConn: pktConn, conn: conn, resp: resp, hsDuration: time.Since(hsStart)}, nil
 }
 
 // connectPortHopping races the port-hopping handshake across all candidate
@@ -465,6 +471,7 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 			pktConn = opc
 		}
 
+		hsStart := time.Now()
 		conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, udpHopAddr)
 		attemptCancel()
 		if herr != nil {
@@ -477,7 +484,7 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 		// Handshake succeeded — return the outcome. applyPostHandshake runs
 		// once on the race winner (outside the race) to avoid concurrent
 		// access to c.udpSM.
-		return dialOutcome{pktConn: pktConn, conn: conn, resp: resp}, nil
+		return dialOutcome{pktConn: pktConn, conn: conn, resp: resp, hsDuration: time.Since(hsStart)}, nil
 	}
 
 	if lastErr != nil {
@@ -505,7 +512,6 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 // (nil on every failure path) *before* the deferred cleanup runs, which would
 // hide the handle exactly when it is needed.
 func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remoteAddr net.Addr) (_ quic.EarlyConnection, resp *http.Response, err error) {
-	hsStart := time.Now()
 	var established quic.EarlyConnection
 	// A connection established by a failed attempt must not outlive it: the
 	// caller owns only pktConn, so an orphan would keep its run loop writing to
@@ -550,8 +556,6 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 		resp.Body.Close()
 		return nil, nil, oops.Errorf("authentication error, HTTP status code: %v", resp.StatusCode)
 	}
-	// QUIC handshake plus the HTTP/3 auth round trip: the session is ready.
-	outproto.ReportHandshake(c.config.ServerAddr, time.Since(hsStart))
 	return established, resp, nil
 }
 

@@ -20,8 +20,9 @@ import (
 )
 
 type session struct {
-	conn     net.Conn
-	connLock sync.Mutex
+	conn         net.Conn
+	connLock     sync.Mutex
+	settingsSent bool // guarded by connLock; ensures cmdSettings precedes every cmdSYN
 
 	// writeDeadlineMu protects userWriteDeadline, activeWriteDeadline, and
 	// activeWriterSID, serializing deadline updates/restorations on s.conn so
@@ -96,33 +97,11 @@ func (s *session) newStream(addr string) (*stream, error) {
 		return nil, err
 	}
 
-	s.sid.Add(1)
-	sid := s.sid.Load()
+	sid := s.sid.Add(1)
 
-	// Batch settings+SYN+PSH into one write for the first stream to save
-	// an RTT and a TLS encoding. Subsequent streams send settings only
-	// once (as part of the first stream batch) followed by SYN+PSH.
-	if sid == 1 {
-		settings := newFrame(cmdSettings, 0)
-		settings.data = settingsBytes(s.GetPadding())
-		syn := newFrame(cmdSYN, sid)
-		initialData := newFrame(cmdPSH, sid)
-		initialData.data = tgtAddr
-
-		if _, err := writeFrames(s, settings, syn, initialData); err != nil {
-			s.Close()
-			return nil, err
-		}
-	} else {
-		syn := newFrame(cmdSYN, sid)
-		initialData := newFrame(cmdPSH, sid)
-		initialData.data = tgtAddr
-		if _, err := writeFrames(s, syn, initialData); err != nil {
-			s.Close()
-			return nil, err
-		}
-	}
-
+	// Register the stream before emitting SYN+PSH so an immediate peer reply
+	// (e.g. cmdSYNACK/cmdPSH/cmdFIN) processed by run() cannot race ahead of
+	// registration and be silently dropped.
 	stream := newStream(s, sid)
 	s.streamLock.Lock()
 	if s.closed.Load() {
@@ -133,7 +112,66 @@ func (s *session) newStream(addr string) (*stream, error) {
 	s.activeStreams.Add(1)
 	s.streamLock.Unlock()
 
+	if err := s.writeInitialStreamFrames(sid, tgtAddr); err != nil {
+		s.Close()
+		return nil, err
+	}
+
 	return stream, nil
+}
+
+// writeInitialStreamFrames batches cmdSettings (once, for whichever stream
+// acquires connLock first) with cmdSYN and cmdPSH(tgtAddr) in a single write
+// burst so cmdSettings always precedes every cmdSYN on the wire.
+func (s *session) writeInitialStreamFrames(sid uint32, tgtAddr []byte) error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	s.connLock.Lock()
+	defer s.connLock.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+
+	syn := newFrame(cmdSYN, sid)
+	initialData := newFrame(cmdPSH, sid)
+	initialData.data = tgtAddr
+
+	var framesBuf [3]frame
+	var frames []frame
+	if !s.settingsSent {
+		settings := newFrame(cmdSettings, 0)
+		settings.data = settingsBytes(s.GetPadding())
+		framesBuf[0] = settings
+		framesBuf[1] = syn
+		framesBuf[2] = initialData
+		frames = framesBuf[:3]
+	} else {
+		framesBuf[0] = syn
+		framesBuf[1] = initialData
+		frames = framesBuf[:2]
+	}
+
+	totalSize := 0
+	for _, f := range frames {
+		size, err := encodedFrameSize(f)
+		if err != nil {
+			return err
+		}
+		totalSize += size
+	}
+
+	buffer := pool.GetBuffer(totalSize)
+	defer pool.PutBuffer(buffer)
+	offset := 0
+	for _, f := range frames {
+		offset += encodeFrame(buffer[offset:], f)
+	}
+	if _, err := s.writeConnAndFlushLocked(buffer); err != nil {
+		return err
+	}
+	s.settingsSent = true
+	return nil
 }
 
 func (s *session) newPacketStream(addr, packetAddr string) (*packetStream, error) {

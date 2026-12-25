@@ -442,17 +442,24 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *stream) SetWriteDeadline(t time.Time) error {
+func deadlineUnixNano(t time.Time) int64 {
 	if t.IsZero() {
-		c.writeDeadline.Store(0)
-	} else {
-		ns := t.UnixNano()
-		if ns == 0 {
-			// Avoid colliding with the 0 = unset sentinel for time.Unix(0, 0).
-			ns = 1
-		}
-		c.writeDeadline.Store(ns)
+		return 0
 	}
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	const maxNsec = math.MaxInt64 % int64(time.Second)
+	sec := t.Unix()
+	if sec < 0 || (sec == 0 && t.Nanosecond() <= 0) {
+		return 1
+	}
+	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
+		return math.MaxInt64
+	}
+	return t.UnixNano()
+}
+
+func (c *stream) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline.Store(deadlineUnixNano(t))
 	if c.session != nil {
 		return c.session.updateActiveStreamWriteDeadline(c.id, t)
 	}
