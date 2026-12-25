@@ -69,3 +69,29 @@ func TestMaxAckHeightTrackerRecordsExtraBytes(t *testing.T) {
 		t.Fatalf("MaxAckHeightTracker.Get() = %d, want 6000 (not expectedBytesAcked)", got)
 	}
 }
+
+func TestBbr3OnPacketSentAckOnlyDoesNotRestartFromIdleAndMaxAckHeightNilSafe(t *testing.T) {
+	now := time.Unix(3000, 0)
+	clk := &fakeClock{now: now}
+	s := NewBbr3Sender(clk, 1200)
+	s.SetRTTStatsProvider(&fakeRTTStats{srtt: 20 * time.Millisecond})
+
+	// Sampler in BBRv3 disables its redundant maxAckHeightTracker; max_ack_height() must not panic.
+	if got := s.sampler.max_ack_height(); got != 0 {
+		t.Fatalf("max_ack_height() on disabled tracker = %d, want 0", got)
+	}
+
+	s.sampler.OnAppLimited()
+	s.idleRestart = false
+	// Non-retransmittable ACK-only packet when bytesInFlight==0 must NOT trigger handleRestartFromIdle.
+	s.OnPacketSent(now, 0, 1, 40, false)
+	if s.idleRestart {
+		t.Fatal("ACK-only packet spuriously triggered handleRestartFromIdle")
+	}
+
+	// Retransmittable packet from idle with appLimited MUST trigger handleRestartFromIdle.
+	s.OnPacketSent(now.Add(time.Millisecond), 1200, 2, 1200, true)
+	if !s.idleRestart {
+		t.Fatal("retransmittable packet from idle did not trigger handleRestartFromIdle")
+	}
+}

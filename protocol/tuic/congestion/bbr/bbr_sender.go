@@ -333,7 +333,7 @@ func (b *bbrSender) OnPacketSent(
 	if isRetransmittable && bytesInFlight >= bytes {
 		priorInFlight -= bytes
 	}
-	if priorInFlight == 0 {
+	if isRetransmittable && priorInFlight == 0 {
 		b.exitingQuiescence = true
 	}
 

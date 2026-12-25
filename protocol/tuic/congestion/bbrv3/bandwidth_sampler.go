@@ -791,6 +791,9 @@ func (b *bandwidthSampler) EndOfAppLimitedPhase() congestion.PacketNumber {
 }
 
 func (b *bandwidthSampler) max_ack_height() congestion.ByteCount {
+	if b.maxAckHeightTracker == nil {
+		return 0
+	}
 	return b.maxAckHeightTracker.Get()
 }
 

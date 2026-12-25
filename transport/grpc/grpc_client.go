@@ -28,7 +28,7 @@ import (
 // https://github.com/v2fly/v2ray-core/blob/v5.0.6/transport/internet/grpc/dial.go
 type clientConnMeta struct {
 	cc     *grpc.ClientConn
-	owners map[*Dialer]struct{}
+	owners map[*Dialer]uint64 // max disconnectGen for which each Dialer owns this entry
 }
 
 type grpcCCCacheKey struct {
@@ -402,6 +402,7 @@ type Dialer struct {
 
 func (d *Dialer) Disconnect() error {
 	d.mu.Lock()
+	oldGen := d.disconnectGen
 	d.disconnectGen++
 	keys := d.cachedKeys
 	d.cachedKeys = nil
@@ -415,11 +416,13 @@ func (d *Dialer) Disconnect() error {
 			if !ok || meta == nil {
 				continue
 			}
-			delete(meta.owners, d)
-			if len(meta.owners) == 0 {
-				delete(globalCCMap, key)
-				if meta.cc != nil {
-					toClose = append(toClose, meta.cc)
+			if ownerGen, owned := meta.owners[d]; owned && ownerGen <= oldGen {
+				delete(meta.owners, d)
+				if len(meta.owners) == 0 {
+					delete(globalCCMap, key)
+					if meta.cc != nil {
+						toClose = append(toClose, meta.cc)
+					}
 				}
 			}
 		}
@@ -434,14 +437,16 @@ func (d *Dialer) Disconnect() error {
 	return nil
 }
 
-func (d *Dialer) releaseOwnedKey(key grpcCCCacheKey) {
+func (d *Dialer) releaseOwnedKey(key grpcCCCacheKey, expectedMeta *clientConnMeta, gen uint64) {
 	var cc *grpc.ClientConn
 	globalCCAccess.Lock()
-	if meta, ok := globalCCMap[key]; ok && meta != nil {
-		delete(meta.owners, d)
-		if len(meta.owners) == 0 {
-			delete(globalCCMap, key)
-			cc = meta.cc
+	if meta, ok := globalCCMap[key]; ok && meta == expectedMeta && meta != nil {
+		if ownerGen, owned := meta.owners[d]; owned && ownerGen <= gen {
+			delete(meta.owners, d)
+			if len(meta.owners) == 0 {
+				delete(globalCCMap, key)
+				cc = meta.cc
+			}
 		}
 	}
 	globalCCAccess.Unlock()
@@ -504,7 +509,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 		gen := d.disconnectGen
 		d.mu.Unlock()
 
-		meta, cancel, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
+		meta, cancel, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
 		if err != nil {
 			cancel()
 			return nil, err
@@ -513,7 +518,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 			d.mu.Lock()
 			if d.disconnectGen != gen {
 				d.mu.Unlock()
-				d.releaseOwnedKey(cachedKey)
+				d.releaseOwnedKey(cachedKey, meta, gen)
 				return nil, net.ErrClosed
 			}
 			if d.cachedKeys == nil {
@@ -585,21 +590,23 @@ func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure
 }
 
 func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), error) {
-	meta, cancel, closeOnEnd, _, _, err := getGrpcClientConnForOwner(ctx, nil, dialer, serverName, address, allowInsecure, userAgent)
+	meta, cancel, closeOnEnd, _, _, err := getGrpcClientConnForOwner(ctx, nil, 0, dialer, serverName, address, allowInsecure, userAgent)
 	return meta, cancel, closeOnEnd, err
 }
 
-func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer) {
+func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	if owner == nil || meta == nil {
 		return
 	}
 	if meta.owners == nil {
-		meta.owners = make(map[*Dialer]struct{})
+		meta.owners = make(map[*Dialer]uint64)
 	}
-	meta.owners[owner] = struct{}{}
+	if prev, ok := meta.owners[owner]; !ok || ownerGen > prev {
+		meta.owners[owner] = ownerGen
+	}
 }
 
-func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), grpcCCCacheKey, bool, error) {
+func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), grpcCCCacheKey, bool, error) {
 	key, cacheable := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
 	if cacheable {
 		// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
@@ -608,7 +615,7 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, dialer netpro
 			globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
 		}
 		if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
-			addMetaOwnerLocked(cached, owner)
+			addMetaOwnerLocked(cached, owner, ownerGen)
 			globalCCAccess.Unlock()
 			// Cache hits return a no-op canceller: the shared ClientConn must
 			// outlive any single borrower.
@@ -678,12 +685,12 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, dialer netpro
 	}
 	globalCCAccess.Lock()
 	if existing, found := globalCCMap[key]; found && existing.cc.GetState() != connectivity.Shutdown {
-		addMetaOwnerLocked(existing, owner)
+		addMetaOwnerLocked(existing, owner, ownerGen)
 		globalCCAccess.Unlock()
 		_ = meta.cc.Close()
 		return existing, func() {}, nil, key, true, nil
 	}
-	addMetaOwnerLocked(meta, owner)
+	addMetaOwnerLocked(meta, owner, ownerGen)
 	globalCCMap[key] = meta
 	globalCCAccess.Unlock()
 	return meta, canceller, nil, key, true, err

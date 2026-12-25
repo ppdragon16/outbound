@@ -266,43 +266,32 @@ func (r *Ring[T]) Reopen() {
 	r.head, r.len, r.cur = 0, 0, 0
 }
 
-// Close tears down every client in the ring. Each client is closed with the
-// permit released, because client teardown fires the setOnClose hook, whose
-// passiveRemove re-acquires the permit. All buffer manipulation happens
-// under the permit; a hook firing during the released close window scans a
-// consistent buf and finds its node already gone. The drain runs to
-// completion no matter what: with a Background context the re-acquire
-// cannot fail, but even if it did the remaining clients are still closed
-// (best-effort, without the permit) rather than leaked.
+// Close tears down every client in the ring. All live nodes are detached under
+// a single permit acquisition and the ring is marked closed and reset before
+// releasing the permit, so client close hooks (passiveRemove) and concurrent
+// Reopen() calls never race with or lose nodes during teardown.
 func (r *Ring[T]) Close() error {
 	if err := r.sem.Acquire(context.Background(), 1); err != nil {
 		return err
 	}
 	r.closed = true
-
-	held := true
-	for r.len > 0 {
-		idx := r.head
-		node := r.buf[idx]
-		r.buf[idx] = nil
-		r.head = (r.head + 1) % cap(r.buf)
-		r.len--
-		if r.len == 0 {
-			r.head, r.cur = 0, 0
-		}
-		if held {
-			r.sem.Release(1)
-		}
-		_ = r.close(node.Client)
-		if err := r.sem.Acquire(context.Background(), 1); err != nil {
-			held = false // best-effort from here on, without exclusivity
-		} else {
-			held = true
+	var clients []T
+	if r.len > 0 {
+		clients = make([]T, 0, r.len)
+		for r.len > 0 {
+			idx := r.head
+			node := r.buf[idx]
+			r.buf[idx] = nil
+			r.head = (r.head + 1) % cap(r.buf)
+			r.len--
+			clients = append(clients, node.Client)
 		}
 	}
 	r.buf, r.head, r.len, r.cur = nil, 0, 0, 0
-	if held {
-		r.sem.Release(1)
+	r.sem.Release(1)
+
+	for _, client := range clients {
+		_ = r.close(client)
 	}
 	return nil
 }

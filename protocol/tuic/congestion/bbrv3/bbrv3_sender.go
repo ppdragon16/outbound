@@ -215,7 +215,7 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 	initialCwnd := initialCongestionWindowPackets * initialMaxDatagramSize
 	maxCwnd := congestion.MaxCongestionWindowPackets * initialMaxDatagramSize
 	b := &bbr3Sender{
-		clock:             clock,
+		clock: clock,
 		// BBRv3 computes ACK aggregation directly via updateACKAggregation /
 		// extraAckedFilter, so disable the redundant sampler-side tracker.
 		sampler:           newBandwidthSampler(0),
@@ -292,7 +292,7 @@ func (b *bbr3Sender) OnPacketSent(
 	if isRetransmittable && bytesInFlight >= bytes {
 		priorInFlight -= bytes
 	}
-	if priorInFlight == 0 && b.sampler.IsAppLimited() {
+	if isRetransmittable && priorInFlight == 0 && b.sampler.IsAppLimited() {
 		b.handleRestartFromIdle(sentTime)
 	}
 	if bytesInFlight >= b.cwnd {

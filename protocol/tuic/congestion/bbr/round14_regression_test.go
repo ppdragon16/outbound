@@ -13,12 +13,18 @@ func TestBbrOnPacketSentPriorInFlightAndExtraAcked(t *testing.T) {
 	now := time.Unix(1000, 0)
 	s := NewBbrSender(&round14FakeClock{now: now}, 1200)
 
-	// quic-go passes post-send bytesInFlight == bytes on first packet.
-	s.OnPacketSent(now, 1200, 1, 1200, true)
+	// ACK-only (non-retransmittable) packet when idle must NOT set exitingQuiescence.
+	s.OnPacketSent(now, 0, 1, 40, false)
+	if s.exitingQuiescence {
+		t.Fatal("ACK-only packet spuriously set exitingQuiescence")
+	}
+
+	// quic-go passes post-send bytesInFlight == bytes on first retransmittable packet.
+	s.OnPacketSent(now, 1200, 2, 1200, true)
 	if !s.exitingQuiescence {
 		t.Fatal("first retransmittable packet with bytesInFlight==bytes must set exitingQuiescence")
 	}
-	entry := s.sampler.connectionStateMap.GetEntry(1)
+	entry := s.sampler.connectionStateMap.GetEntry(2)
 	if entry == nil || entry.sendTimeState.bytesInFlight != 1200 {
 		t.Fatalf("sampler bytesInFlight = %+v, want 1200", entry)
 	}
