@@ -2,6 +2,8 @@ package bbr
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"net"
 	"time"
 
@@ -496,8 +498,10 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	var leastUnacked congestion.PacketNumber
 	if len(ackedPackets) != 0 {
 		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-	} else {
+	} else if len(lostPackets) != 0 {
 		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
+	} else {
+		leastUnacked = b.lastSentPacket + 1
 	}
 	b.sampler.RemoveObsoletePackets(leastUnacked)
 
@@ -570,6 +574,9 @@ func (b *bbrSender) getMinRtt() time.Duration {
 	// min_rtt could be available if the handshake packet gets neutered then
 	// gets acknowledged. This could only happen for QUIC crypto where we do not
 	// drop keys.
+	if b.rttStats == nil {
+		return 100 * time.Millisecond
+	}
 	minRtt := b.rttStats.MinRTT()
 	if minRtt == 0 {
 		return 100 * time.Millisecond
@@ -929,7 +936,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 }
 
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
-	return congestion.ByteCount(rtt) * congestion.ByteCount(bandwidth) / congestion.ByteCount(BytesPerSecond) / congestion.ByteCount(time.Second)
+	if rtt <= 0 || bandwidth <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(rtt), uint64(bandwidth))
+	const denom = uint64(BytesPerSecond) * uint64(time.Second)
+	if hi >= denom {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, denom)
+	if q > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return congestion.ByteCount(q)
 }
 
 func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {

@@ -111,6 +111,10 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
+	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, errors.New("shadowsocks2022: invalid destination address")
+	}
 	// SeparateHeader_PreEnc(16) + SeparateHeader(16) + IdentityHeaders(BlockSize * (len-1))
 	//  + Header(11) + Addr(max 19) + Payload + Tag
 	maxTotal := 16 + 16 + aes.BlockSize*(len(c.pskList)-1) + 11 + 19 + len(b) + c.cipherConf.TagLen
@@ -141,7 +145,6 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	binary.BigEndian.PutUint16(msgBuf[9:11], 0) // No padding
 
 	// Address info
-	addr := ap.Addr().Unmap()
 	addrInfo := socks5.AddressInfo{IP: addr, Port: ap.Port()}
 	if addr.Is4() {
 		addrInfo.Type = socks5.AddressTypeIPv4

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -30,6 +31,8 @@ type HTTPObfs struct {
 	headerBuf     []byte // accumulates the first response until "\r\n\r\n" arrives
 	firstRequest  bool
 	firstResponse bool
+	writeBroken   bool
+	writeErr      error
 	wMu           sync.Mutex
 	rMu           sync.Mutex
 }
@@ -217,6 +220,9 @@ func (ho *HTTPObfs) WriteTo(w io.Writer) (int64, error) {
 func (ho *HTTPObfs) Write(b []byte) (int, error) {
 	ho.wMu.Lock()
 	defer ho.wMu.Unlock()
+	if ho.writeBroken {
+		return 0, ho.writeErr
+	}
 	if ho.firstRequest {
 		host := ho.host
 		hostPort := ho.port
@@ -251,11 +257,19 @@ func (ho *HTTPObfs) Write(b []byte) (int, error) {
 		fastrand.Read(randBytes)
 		req.Header.Set("Sec-WebSocket-Key", base64.URLEncoding.EncodeToString(randBytes))
 		req.ContentLength = int64(len(b))
-		err = req.Write(ho.Conn)
-		ho.firstRequest = false
-		if err != nil {
+		var reqBuf bytes.Buffer
+		if err = req.Write(&reqBuf); err != nil {
 			return 0, err
 		}
+		written, err := iout.WriteFull(ho.Conn, reqBuf.Bytes())
+		if err != nil {
+			if written > 0 {
+				ho.writeBroken = true
+				ho.writeErr = err
+			}
+			return 0, err
+		}
+		ho.firstRequest = false
 		return len(b), nil
 	}
 

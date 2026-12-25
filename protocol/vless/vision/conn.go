@@ -106,6 +106,8 @@ type Conn struct {
 	reader                     *readWrapper
 	toWriteDirect              bool
 	toReadDirect               bool
+	writeBroken                bool
+	writeErr                   error
 
 	filterMu sync.Mutex // guards packetsToFilter, isTLS, isTLS12orAbove, enableXTLS, cipher, remainingServerHello
 	muWrite  sync.Mutex
@@ -361,16 +363,19 @@ func (vc *Conn) Write(p []byte) (int, error) {
 // }
 
 func (vc *Conn) write(p []byte) (err error) {
+	if vc.writeBroken {
+		return vc.writeErr
+	}
 	if vc.needHandshake {
-		vc.needHandshake = false
 		longPadding := len(p) == 0
 		if len(p) != 0 {
 			vc.FilterTLS(p)
 			longPadding = vc.filterSnapshot().isTLS
 		}
-		if err = writePadding(vc.writer, p, commandPaddingContinue, vc.userUUID, longPadding); err != nil {
+		if err = vc.writePadding(p, commandPaddingContinue, vc.userUUID, longPadding); err != nil {
 			return err
 		}
+		vc.needHandshake = false
 		if tlsConn, ok := vc.tlsConn.(*utls.Conn); ok {
 			if tlsConn.ConnectionState().Version != utls.VersionTLS13 {
 				return ErrNotTLS13
@@ -400,11 +405,11 @@ func (vc *Conn) write(p []byte) (err error) {
 		fs := vc.filterSnapshot()
 		if !fs.isTLS {
 			// disable XTLS
-			vc.writeFilterApplicationData = false
-			vc.stopFilter()
-			if err = writePadding(vc.writer, p, commandPaddingEnd, nil, false); err != nil {
+			if err = vc.writePadding(p, commandPaddingEnd, nil, false); err != nil {
 				return err
 			}
+			vc.writeFilterApplicationData = false
+			vc.stopFilter()
 			if p2 != nil {
 				_, err = iout.WriteFull(vc.writer, p2)
 			}
@@ -423,7 +428,7 @@ func (vc *Conn) write(p []byte) (err error) {
 		if p2 == nil {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				err = writePadding(vc.writer, p, endCommand, nil, true)
+				err = vc.writePadding(p, endCommand, nil, true)
 				if err == nil {
 					vc.toWriteDirect = fs.enableXTLS
 					vc.writeFilterApplicationData = false
@@ -432,20 +437,20 @@ func (vc *Conn) write(p []byte) (err error) {
 					}
 				}
 			case finishEarlyForLegacyTLS:
-				err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS)
+				err = vc.writePadding(p, commandPaddingEnd, nil, fs.isTLS)
 				if err == nil {
 					vc.writeFilterApplicationData = false
 				}
 			default:
-				err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS)
+				err = vc.writePadding(p, commandPaddingContinue, nil, fs.isTLS)
 			}
 		} else {
 			switch {
 			case isCompleteAppData && startsWithAppData(p):
-				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, true); err != nil {
+				if err = vc.writePadding(p, commandPaddingContinue, nil, true); err != nil {
 					return err
 				}
-				err = writePadding(vc.writer, p2, endCommand, nil, startsWithAppData(p2))
+				err = vc.writePadding(p2, endCommand, nil, startsWithAppData(p2))
 				if err == nil {
 					vc.toWriteDirect = fs.enableXTLS
 					vc.writeFilterApplicationData = false
@@ -454,21 +459,30 @@ func (vc *Conn) write(p []byte) (err error) {
 					}
 				}
 			case finishEarlyForLegacyTLS:
-				if err = writePadding(vc.writer, p, commandPaddingEnd, nil, fs.isTLS); err != nil {
+				if err = vc.writePadding(p, commandPaddingEnd, nil, fs.isTLS); err != nil {
 					return err
 				}
 				vc.writeFilterApplicationData = false
 				_, err = iout.WriteFull(vc.writer, p2)
 			default:
-				if err = writePadding(vc.writer, p, commandPaddingContinue, nil, fs.isTLS); err != nil {
+				if err = vc.writePadding(p, commandPaddingContinue, nil, fs.isTLS); err != nil {
 					return err
 				}
-				err = writePadding(vc.writer, p2, commandPaddingContinue, nil, fs.isTLS)
+				err = vc.writePadding(p2, commandPaddingContinue, nil, fs.isTLS)
 			}
 		}
 		return err
 	}
 	_, err = vc.writer.Write(p)
+	return err
+}
+
+func (vc *Conn) writePadding(p []byte, command byte, userUUID []byte, longPadding bool) error {
+	written, err := writePaddingCount(vc.writer, p, command, userUUID, longPadding)
+	if err != nil && written > 0 {
+		vc.writeBroken = true
+		vc.writeErr = err
+	}
 	return err
 }
 
@@ -478,19 +492,29 @@ func (vc *Conn) write(p []byte) (err error) {
 // frame instead of iout.MultiWrite splitting frames <= 4096 bytes into three
 // records. (Port of kdae 0fb28f7.)
 func writePadding(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
+	_, err := writePaddingCount(w, p, command, userUUID, longPadding)
+	return err
+}
+
+func writePaddingCount(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) (int, error) {
 	// The Vision frame header encodes contentLen as uint16. Chunk any oversized
 	// write into <= MaxUint16 frames so contentLen can never wrap on the wire.
+	totalWritten := 0
 	for len(p) > math.MaxUint16 {
-		if err := writePaddingFrame(w, p[:math.MaxUint16], commandPaddingContinue, userUUID, longPadding); err != nil {
-			return err
+		n, err := writePaddingFrame(w, p[:math.MaxUint16], commandPaddingContinue, userUUID, longPadding)
+		totalWritten += n
+		if err != nil {
+			return totalWritten, err
 		}
 		userUUID = nil
 		p = p[math.MaxUint16:]
 	}
-	return writePaddingFrame(w, p, command, userUUID, longPadding)
+	n, err := writePaddingFrame(w, p, command, userUUID, longPadding)
+	totalWritten += n
+	return totalWritten, err
 }
 
-func writePaddingFrame(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) error {
+func writePaddingFrame(w io.Writer, p []byte, command byte, userUUID []byte, longPadding bool) (int, error) {
 	contentLen := int32(len(p))
 	var paddingLen int32
 	if contentLen < 900 && longPadding {
@@ -518,8 +542,7 @@ func writePaddingFrame(w io.Writer, p []byte, command byte, userUUID []byte, lon
 	if paddingLen > 0 {
 		_, _ = fastrand.Read(frame[off:])
 	}
-	_, err := w.Write(frame)
-	return err
+	return iout.WriteFull(w, frame)
 }
 
 // isCompleteAppDataRecords reports whether b consists solely of one or more

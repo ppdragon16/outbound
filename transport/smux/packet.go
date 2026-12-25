@@ -2,6 +2,7 @@ package smux
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -80,6 +81,9 @@ func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err er
 }
 
 func (c *UDPConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
+	if !ap.Addr().IsValid() {
+		return 0, errors.New("smux: invalid destination address")
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.writeBroken {

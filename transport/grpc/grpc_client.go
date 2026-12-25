@@ -252,6 +252,12 @@ func (c *ClientConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
+	if c.ctx.Err() != nil {
+		return 0, io.EOF
+	}
+	if ctxWrite.Err() != nil {
+		return 0, os.ErrDeadlineExceeded
+	}
 	c.ensureSendLoop()
 	// Copy p into a pooled buffer owned by the persistent send loop so returning
 	// early on a concurrent SetWriteDeadline never lets the caller mutate p while

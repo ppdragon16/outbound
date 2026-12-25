@@ -309,7 +309,7 @@ func (st *stream) WriteTo(w io.Writer) (written int64, err error) {
 }
 
 func (st *stream) Write(b []byte) (n int, err error) {
-	if st.closed.Load() {
+	if st.closed.Load() || st.finSent.Load() {
 		return 0, net.ErrClosed
 	}
 

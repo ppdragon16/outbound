@@ -110,7 +110,9 @@ func (d *Defragger) Put() {
 func (d *Defragger) releaseAll() {
 	for i := range d.frags {
 		if d.frags[i].buf != nil {
-			d.ReleaseFn(d.frags[i].buf)
+			if d.ReleaseFn != nil {
+				d.ReleaseFn(d.frags[i].buf)
+			}
 			d.frags[i].buf = nil
 		}
 		d.frags[i].data = nil
@@ -187,11 +189,15 @@ func (d *Defragger) Feed(m *protocol.UDPMessage, p []byte) (int, bool, error) {
 			for i := range d.frags {
 				off += copy(p[off:], d.frags[i].data)
 				if d.frags[i].buf != nil {
-					d.ReleaseFn(d.frags[i].buf)
+					if d.ReleaseFn != nil {
+						d.ReleaseFn(d.frags[i].buf)
+					}
 					d.frags[i].buf = nil
 				}
 				d.frags[i].data = nil
 			}
+			d.frags = nil
+			d.count = 0
 			return off, true, nil
 		}
 	} else {

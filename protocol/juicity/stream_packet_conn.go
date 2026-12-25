@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
@@ -28,6 +29,8 @@ type PacketConn struct {
 	// receive memory that is being written).
 	writeScratch []byte
 	closed       bool
+	writeBroken  bool
+	writeErr     error
 	writeMu      sync.Mutex
 	readMu       sync.Mutex
 	// lenBuf and metaBuf avoid per-datagram pool round-trips in ReadFromAddrPort.
@@ -91,22 +94,28 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err e
 	if _, err = m.UnpackBuf(c.Conn, c.metaBuf[:]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
+	var mapErr error
 	if m.CachedAddr.IsValid() {
 		// Fast path: IP metadata types have the addr already parsed from
 		// raw bytes during Unpack, avoiding net.IP.String() allocation and
 		// the subsequent netip.ParseAddr(Hostname) round-trip.
 		ap = netip.AddrPortFrom(m.CachedAddr, m.Port)
 	} else {
-		ap, err = m.DomainIpMapping(&c.domainIpMapping)
-		if err != nil {
-			return 0, netip.AddrPort{}, fmt.Errorf("ReadFrom AddrPort: %w", err)
-		}
+		ap, mapErr = m.DomainIpMapping(&c.domainIpMapping)
 	}
 
 	if _, err = io.ReadFull(c.Conn, c.lenBuf[:]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 	length := int(binary.BigEndian.Uint16(c.lenBuf[:]))
+	if mapErr != nil {
+		// Drain the datagram payload so the stream remains frame-aligned for
+		// subsequent packets, and report a non-fatal datagram drop.
+		if _, err = io.CopyN(io.Discard, c.Conn, int64(length)); err != nil {
+			return 0, netip.AddrPort{}, err
+		}
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("ReadFrom AddrPort: %w", mapErr))
+	}
 	if length <= len(p) {
 		if n, err = io.ReadFull(c.Conn, p[:length]); err != nil {
 			return 0, netip.AddrPort{}, err
@@ -152,6 +161,9 @@ func (c *PacketConn) writeMetadata(metadata Metadata, p []byte) (int, error) {
 	if c.closed {
 		return 0, net.ErrClosed
 	}
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
 	if len(c.writeScratch) < need {
 		if c.writeScratch != nil {
 			pool.PutBuffer(c.writeScratch)
@@ -159,7 +171,12 @@ func (c *PacketConn) writeMetadata(metadata Metadata, p []byte) (int, error) {
 		c.writeScratch = pool.GetBuffer(need)
 	}
 	buf := SealUDP(metadata, c.writeScratch, p)
-	if _, err := c.Conn.Write(buf); err != nil {
+	written, err := iout.WriteFull(c.Conn, buf)
+	if err != nil {
+		if written > 0 {
+			c.writeBroken = true
+			c.writeErr = err
+		}
 		return 0, err
 	}
 	return len(p), nil

@@ -39,14 +39,13 @@ type SimpleObfs struct {
 func (s *SimpleObfs) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		rc, err := s.ParentDialer.DialContext(ctx, network, s.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("[simpleobfs]: dial to %s: %w", s.Addr, err)
-		}
-
 		_, port, err := net.SplitHostPort(s.Addr)
 		if err != nil {
 			return nil, err
+		}
+		rc, err := s.ParentDialer.DialContext(ctx, network, s.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("[simpleobfs]: dial to %s: %w", s.Addr, err)
 		}
 		switch s.ObfsType {
 		case HTTP:

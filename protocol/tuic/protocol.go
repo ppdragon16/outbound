@@ -650,7 +650,7 @@ func (c Address) WriteTo(writer BufferedWriter) (err error) {
 func (c Address) WriteToBytes(b []byte) (n int) {
 	b[0] = c.TYPE
 	if c.TYPE == AtypNone {
-		return
+		return 1
 	}
 	n = copy(b[1:], c.ADDR)
 	binary.BigEndian.PutUint16(b[1+n:], c.PORT)
@@ -677,6 +677,9 @@ func (c Address) UDPAddr() *net.UDPAddr {
 }
 
 func (c Address) BytesLen() int {
+	if c.TYPE == AtypNone {
+		return 1
+	}
 	return 1 + len(c.ADDR) + 2
 }
 

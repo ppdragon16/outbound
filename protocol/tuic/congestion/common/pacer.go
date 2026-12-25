@@ -2,6 +2,7 @@ package common
 
 import (
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/daeuniverse/quic-go/congestion"
@@ -40,21 +41,42 @@ func (p *Pacer) SentPacket(sendTime time.Time, size congestion.ByteCount) {
 
 func (p *Pacer) Budget(now time.Time) congestion.ByteCount {
 	bw := p.getBandwidth()
+	maxBurst := p.maxBurstSize(bw)
 	if p.lastSentTime.IsZero() {
-		return p.maxBurstSize(bw)
+		return maxBurst
 	}
-	budget := p.budgetAtLastSent + (bw*congestion.ByteCount(now.Sub(p.lastSentTime).Nanoseconds()))/1e9
-	if budget < 0 { // protect against overflows
-		budget = congestion.ByteCount(1<<62 - 1)
+	dt := now.Sub(p.lastSentTime)
+	if dt <= 0 || bw <= 0 {
+		return minByteCount(maxBurst, p.budgetAtLastSent)
 	}
-	return minByteCount(p.maxBurstSize(bw), budget)
+	hi, lo := bits.Mul64(uint64(bw), uint64(dt))
+	const nsPerSec = uint64(time.Second)
+	if hi >= nsPerSec {
+		return maxBurst
+	}
+	added, _ := bits.Div64(hi, lo, nsPerSec)
+	if added > math.MaxInt64 || p.budgetAtLastSent > math.MaxInt64-congestion.ByteCount(added) {
+		return maxBurst
+	}
+	return minByteCount(maxBurst, p.budgetAtLastSent+congestion.ByteCount(added))
 }
 
 func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
-	return maxByteCount(
-		congestion.ByteCount((congestion.MinPacingDelay+time.Millisecond).Nanoseconds())*bw/1e9,
-		maxBurstPackets*p.maxDatagramSize,
-	)
+	minBurst := maxBurstPackets * p.maxDatagramSize
+	if bw <= 0 {
+		return minBurst
+	}
+	burstWindow := uint64((congestion.MinPacingDelay + time.Millisecond).Nanoseconds())
+	hi, lo := bits.Mul64(burstWindow, uint64(bw))
+	const nsPerSec = uint64(time.Second)
+	if hi >= nsPerSec {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, nsPerSec)
+	if q > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return maxByteCount(congestion.ByteCount(q), minBurst)
 }
 
 // TimeUntilSend returns when the next packet should be sent.
@@ -63,11 +85,18 @@ func (p *Pacer) TimeUntilSend() time.Time {
 	if p.budgetAtLastSent >= p.maxDatagramSize {
 		return time.Time{}
 	}
-	return p.lastSentTime.Add(maxDuration(
-		congestion.MinPacingDelay,
-		time.Duration(math.Ceil(float64(p.maxDatagramSize-p.budgetAtLastSent)*1e9/
-			float64(p.getBandwidth())))*time.Nanosecond,
-	))
+	bw := p.getBandwidth()
+	if bw <= 0 {
+		return p.lastSentTime.Add(congestion.MinPacingDelay)
+	}
+	delayNs := math.Ceil(float64(p.maxDatagramSize-p.budgetAtLastSent) * 1e9 / float64(bw))
+	var delay time.Duration
+	if delayNs >= float64(math.MaxInt64) || math.IsNaN(delayNs) {
+		delay = time.Second
+	} else {
+		delay = time.Duration(delayNs) * time.Nanosecond
+	}
+	return p.lastSentTime.Add(maxDuration(congestion.MinPacingDelay, delay))
 }
 
 func (p *Pacer) SetMaxDatagramSize(s congestion.ByteCount) {

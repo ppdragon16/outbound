@@ -2,6 +2,7 @@ package bbrv3
 
 import (
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/daeuniverse/quic-go/congestion"
@@ -941,10 +942,36 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if bandwidth <= 0 || delta <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(bandwidth), uint64(delta))
+	const denom = uint64(time.Second) * 8
+	if hi >= denom {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, denom)
+	if q > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return congestion.ByteCount(q)
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
-	return time.Duration(bytes*8) * time.Second / time.Duration(bandwidth)
+	if bytes <= 0 || bandwidth <= 0 {
+		return 0
+	}
+	if uint64(bytes) > math.MaxUint64/8 {
+		return time.Duration(math.MaxInt64)
+	}
+	hi, lo := bits.Mul64(uint64(bytes)*8, uint64(time.Second))
+	denom := uint64(bandwidth)
+	if hi >= denom {
+		return time.Duration(math.MaxInt64)
+	}
+	q, _ := bits.Div64(hi, lo, denom)
+	if q > math.MaxInt64 {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(q)
 }

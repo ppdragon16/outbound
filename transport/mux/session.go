@@ -298,15 +298,18 @@ func (s *session) startIdleTimer() {
 		s.idleTimer.Stop()
 	}
 	s.idleTimer = time.AfterFunc(s.idleTimeout, func() {
-		// Double-check: race with cancelIdleTimer could mean a new
-		// stream arrived just as the timer fired. Only close if the
-		// session is truly idle.
-		s.streamsMu.RLock()
-		empty := len(s.streams) == 0
-		s.streamsMu.RUnlock()
-		if empty {
-			s.Close()
+		// Atomically check idle and claim closure under streamsMu.Lock() so a
+		// concurrent openStream cannot register a new stream in the gap.
+		s.streamsMu.Lock()
+		if len(s.streams) > 0 || !s.closed.CompareAndSwap(false, true) {
+			s.streamsMu.Unlock()
+			return
 		}
+		s.streamsMu.Unlock()
+
+		close(s.closeCh)
+		s.cancelIdleTimer()
+		_ = s.conn.Close()
 	})
 }
 

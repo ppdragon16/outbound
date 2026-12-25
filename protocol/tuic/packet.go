@@ -128,9 +128,10 @@ type quicStreamPacketConn struct {
 	// deFraggers reassembles fragmented packets by PKT_ID. Guarded by
 	// deFraggerMu so Close() can release incomplete fragments even if
 	// ReadFromAddrPort never resumes.
-	deFraggerMu sync.Mutex
-	deFraggers  map[uint16]*deFragger
-	lastSweep   time.Time
+	deFraggerMu   sync.Mutex
+	deFraggers    map[uint16]*deFragger
+	hasDeFraggers atomic.Bool
+	lastSweep     time.Time
 
 	readDeadline  protocol.Deadline
 	writeDeadline protocol.Deadline
@@ -299,8 +300,8 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 	incomingPackets := q.incomingPackets
 	q.mu.Unlock()
 	if incomingPackets != nil {
-		q.sweepDeFraggersIfDue()
 		for {
+			q.sweepDeFraggersIfDue()
 			dlCh := q.readDeadline.Wait()
 			packet, closed, timedOut := incomingPackets.PopFrontWait(dlCh)
 			if timedOut {
@@ -326,6 +327,10 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 				packet.Release()
 				return
 			}
+			if packet.FRAG_ID >= packet.FRAG_TOTAL {
+				packet.Release()
+				continue
+			}
 			q.deFraggerMu.Lock()
 			if q.closed.Load() {
 				q.deFraggerMu.Unlock()
@@ -349,10 +354,14 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 				d = getDeFragger()
 				d.expiresAt = time.Now().Add(deFraggerTimeout)
 				q.deFraggers[packet.PKT_ID] = d
+				q.hasDeFraggers.Store(true)
 			}
 			var assembled bool
 			if n, ap, assembled, err = d.Feed(packet, p); assembled {
 				delete(q.deFraggers, packet.PKT_ID)
+				if len(q.deFraggers) == 0 {
+					q.hasDeFraggers.Store(false)
+				}
 				q.deFraggerMu.Unlock()
 				putDeFragger(d)
 				return
@@ -368,9 +377,13 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 // sweepDeFraggersIfDue releases abandoned reassemblies whose fragments never
 // completed (a fragment was lost). Runs at most once per deFraggerSweepInterval.
 func (q *quicStreamPacketConn) sweepDeFraggersIfDue() {
+	if !q.hasDeFraggers.Load() {
+		return
+	}
 	q.deFraggerMu.Lock()
 	defer q.deFraggerMu.Unlock()
 	if len(q.deFraggers) == 0 {
+		q.hasDeFraggers.Store(false)
 		return
 	}
 	now := time.Now()
@@ -385,6 +398,9 @@ func (q *quicStreamPacketConn) sweepDeFraggersIfDue() {
 			putDeFragger(d)
 		}
 	}
+	if len(q.deFraggers) == 0 {
+		q.hasDeFraggers.Store(false)
+	}
 }
 
 // releaseDeFraggers releases every in-flight reassembly. Called both when
@@ -398,10 +414,14 @@ func (q *quicStreamPacketConn) releaseDeFraggers() {
 		putDeFragger(d)
 		delete(q.deFraggers, pktID)
 	}
+	q.hasDeFraggers.Store(false)
 }
 
 // WriteToAddrPort writes a packet to the given netip.AddrPort.
 func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
+	if !ap.Addr().IsValid() {
+		return 0, errors.New("tuic: invalid destination address")
+	}
 	if len(p) > 0xffff { // uint16 max
 		return 0, netproxy.DatagramDropped(&quic.DatagramTooLargeError{MaxDataLen: 0xffff})
 	}

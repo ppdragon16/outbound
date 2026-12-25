@@ -82,6 +82,9 @@ func WriteAddrInfoInplace(addr *AddressInfo, buf []byte) (int, error) {
 	curr += 1
 	switch addr.Type {
 	case AddressTypeIPv4:
+		if !addr.IP.Is4() {
+			return 0, ErrInvalidAddress
+		}
 		if len(buf) < curr+4+2 {
 			return 0, io.ErrShortBuffer
 		}
@@ -90,6 +93,9 @@ func WriteAddrInfoInplace(addr *AddressInfo, buf []byte) (int, error) {
 		copy(buf[curr:curr+4], ip4[:])
 		curr += 4
 	case AddressTypeIPv6:
+		if !addr.IP.Is6() {
+			return 0, ErrInvalidAddress
+		}
 		if len(buf) < curr+16+2 {
 			return 0, io.ErrShortBuffer
 		}
@@ -232,7 +238,10 @@ func PutAddrPortLen(buf []byte, ap netip.AddrPort, payloadLen uint16) int {
 }
 
 func WriteAddrPort(ap netip.AddrPort, w io.Writer) error {
-	addr := ap.Addr()
+	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return ErrInvalidAddress
+	}
 	port := ap.Port()
 
 	if addr.Is4() {

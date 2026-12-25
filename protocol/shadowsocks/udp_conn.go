@@ -2,7 +2,9 @@ package shadowsocks
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 
@@ -63,6 +65,9 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 
 func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, errors.New("shadowsocks: invalid destination address")
+	}
 	isV4 := addr.Is4()
 
 	// 1. Calculate address field length: ATYP(1) + IP(4 or 16) + Port(2)
@@ -110,8 +115,12 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	ciph.Seal(plaintext[:0], ciphers.ZeroNonce[:c.cipherConf.NonceLen], plaintext, nil)
 
 	// 6. Transmit
-	if _, err = c.Conn.Write(buf[:totalBufLen]); err != nil {
+	n, err := c.Conn.Write(buf[:totalBufLen])
+	if err != nil {
 		return 0, err
+	}
+	if n < totalBufLen {
+		return 0, io.ErrShortWrite
 	}
 	return len(b), nil
 }

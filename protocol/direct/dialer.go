@@ -169,8 +169,12 @@ func (d *directDialer) dialDomain(ctx context.Context, network, addr string) (ne
 
 	if ok {
 		if time.Now().Before(entry.expireAt) {
-			if conn, err := d.tryCachedIPs(ctx, network, addr, entry); err == nil {
+			conn, err := d.tryCachedIPs(ctx, network, addr, entry)
+			if err == nil {
 				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
 		d.invalidateCache(addr)

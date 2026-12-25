@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	chunkRingSize    = 16
-	maxChunkRingSize = 512
+	chunkRingSize      = 16
+	maxChunkRingSize   = 512
+	maxCoalescedBytes  = 128 << 10
 )
 
 // chunkRing is a bounded growable ring buffer of pool-backed []byte chunks.
@@ -59,6 +60,42 @@ func (r *chunkRing) push(chunk []byte) bool {
 	r.tail = (r.tail + 1) & (len(r.buf) - 1)
 	r.cnt++
 	r.avail += len(chunk)
+	return true
+}
+
+// tryAppendTail copies chunk into the spare capacity of the last queued buffer
+// when it fits, avoiding consuming an extra ring slot for small frames.
+func (r *chunkRing) tryAppendTail(chunk []byte) bool {
+	if r.cnt == 0 {
+		return false
+	}
+	lastIdx := (r.tail - 1) & (len(r.buf) - 1)
+	last := r.buf[lastIdx]
+	if len(last)+len(chunk) > cap(last) {
+		return false
+	}
+	r.buf[lastIdx] = append(last, chunk...)
+	r.avail += len(chunk)
+	return true
+}
+
+// compactAndPush merges all queued unread bytes and extra into a single pooled
+// buffer when the ring hits maxChunkRingSize with many tiny chunks (< maxCoalescedBytes),
+// preventing packetStream.ReadFromAddrPort from deadlocking on >512 tiny chunks.
+func (r *chunkRing) compactAndPush(extra []byte, recycled *[][]byte) bool {
+	total := r.avail + len(extra)
+	if total > maxCoalescedBytes {
+		return false
+	}
+	merged := pool.GetBuffer(total)
+	n := r.readCollect(merged[:r.avail], recycled)
+	copy(merged[n:], extra)
+	r.buf[0] = merged
+	r.head = 0
+	r.tail = 1
+	r.cnt = 1
+	r.off = 0
+	r.avail = total
 	return true
 }
 
@@ -288,9 +325,25 @@ func (c *stream) pushData(chunk []byte) {
 			pool.PutBuffer(chunk)
 			return
 		}
+		if c.readRing.tryAppendTail(chunk) {
+			c.readCond.Signal()
+			c.readMu.Unlock()
+			pool.PutBuffer(chunk)
+			return
+		}
 		if c.readRing.push(chunk) {
 			c.readCond.Signal()
 			c.readMu.Unlock()
+			return
+		}
+		var recycled [][]byte
+		if c.readRing.compactAndPush(chunk, &recycled) {
+			c.readCond.Signal()
+			c.readMu.Unlock()
+			pool.PutBuffer(chunk)
+			for _, b := range recycled {
+				pool.PutBuffer(b)
+			}
 			return
 		}
 		c.readCond.Wait()
@@ -337,6 +390,16 @@ func (c *stream) stopReadDeadlineTimer() {
 // Must be called with readMu held.
 func (c *stream) drainChunks() {
 	c.readRing.drain(pool.PutBuffer)
+}
+
+// remoteReject tears down a stream refused by the server via cmdSYNACK error
+// without blocking session.run() on stream.writeMu / cmdFIN writes.
+func (c *stream) remoteReject() {
+	if c.closed.CompareAndSwap(false, true) {
+		c.finSent.Store(true)
+		c.session.removeStream(c.id)
+		c.closeRead()
+	}
 }
 
 func (c *stream) remoteClose() {

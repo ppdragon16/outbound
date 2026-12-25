@@ -199,6 +199,12 @@ func (c *ServerConn) Write(p []byte) (n int, err error) {
 
 	c.muWriting.Lock()
 	defer c.muWriting.Unlock()
+	if c.ctx.Err() != nil {
+		return 0, io.EOF
+	}
+	if ctxWrite.Err() != nil {
+		return 0, os.ErrDeadlineExceeded
+	}
 	c.ensureSendLoop()
 	payload := pool.GetBuffer(len(p))
 	copy(payload, p)

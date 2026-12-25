@@ -227,14 +227,24 @@ func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err e
 
 	pc.muWrite.Lock()
 	defer pc.muWrite.Unlock()
+	if pc.writeBroken {
+		return 0, pc.writeErr
+	}
 	if pc.needHandshake {
-		pc.needHandshake = false
 		buf[4] = 1 // new
 	} else {
 		buf[4] = 2 // keep
 	}
-	if _, err = iout.WriteFull(pc.writer, buf); err != nil {
+	written, err := iout.WriteFull(pc.writer, buf)
+	if err != nil {
+		if written > 0 {
+			pc.writeBroken = true
+			pc.writeErr = err
+		}
 		return 0, err
+	}
+	if pc.needHandshake {
+		pc.needHandshake = false
 	}
 	return dataLen, nil
 }

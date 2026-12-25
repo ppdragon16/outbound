@@ -309,7 +309,7 @@ func (s *session) run() error {
 				stream, ok := s.streams[sid]
 				s.streamLock.RUnlock()
 				if ok {
-					stream.Close()
+					stream.remoteReject()
 				}
 				pool.PutBuffer(buf)
 			}

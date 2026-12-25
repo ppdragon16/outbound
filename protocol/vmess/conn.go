@@ -350,7 +350,7 @@ func (c *Conn) WriteReqHeader() (err error) {
 			c.writePaddingGenerator = PlainPaddingGenerator{}
 		}
 		c.writeNonceGenerator = GenerateChunkNonce(c.requestBodyIV[:], uint32(c.writeBodyCipher.NonceSize()))
-		_, err = c.Conn.Write(header)
+		_, err = iout.WriteFull(c.Conn, header)
 	})
 	// The once has already run: a failed init must surface on every call,
 	// or later writes proceed with nil cipher state and panic.

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -28,6 +29,8 @@ type TLSObfs struct {
 	hdrOff        int
 	firstRequest  bool
 	firstResponse bool
+	writeBroken   bool
+	writeErr      error
 	rMu           sync.Mutex
 	wMu           sync.Mutex
 	hdrBuf        [107]byte // 105-byte first-response prefix + 2-byte length (embedded to avoid heap escape)
@@ -128,22 +131,33 @@ func (to *TLSObfs) Write(b []byte) (int, error) {
 }
 
 func (to *TLSObfs) write(b []byte) (int, error) {
+	if to.writeBroken {
+		return 0, to.writeErr
+	}
 	if to.firstRequest {
 		helloMsg := makeClientHelloMsg(b, to.server)
-		_, err := to.Conn.Write(helloMsg)
-		to.firstRequest = false
+		written, err := iout.WriteFull(to.Conn, helloMsg)
 		if err != nil {
+			if written > 0 {
+				to.writeBroken = true
+				to.writeErr = err
+			}
 			return 0, err
 		}
+		to.firstRequest = false
 		return len(b), nil
 	}
 	buf := pool.GetBuffer(5 + len(b))[:0]
 	buf = append(buf, 0x17, 0x03, 0x03)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(b)))
 	buf = append(buf, b...)
-	_, err := to.Conn.Write(buf)
+	written, err := iout.WriteFull(to.Conn, buf)
 	pool.PutBuffer(buf)
 	if err != nil {
+		if written > 0 {
+			to.writeBroken = true
+			to.writeErr = err
+		}
 		return 0, err
 	}
 	return len(b), nil

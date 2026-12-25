@@ -26,6 +26,8 @@ package bbrv3
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"net"
 	"time"
 
@@ -640,7 +642,7 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	// and control parameters without advancing rounds or zeroing bwLatest.
 	rs := &rateSample{rtt: infRTT}
 	rs.newlyAcked = b.sampler.TotalBytesAcked() - totalAckedBefore
-	if len(ackedPackets) != 0 && sample.lastPacketSendState.isValid {
+	if rs.newlyAcked > 0 && sample.lastPacketSendState.isValid {
 		rs.valid = true
 		rs.deliveryRate = sample.sampleMaxBandwidth
 		rs.rtt = sample.sampleRtt
@@ -1078,14 +1080,25 @@ func (b *bbr3Sender) handleRestartFromIdle(now time.Time) {
 // 3/4 slack (cf. the pacing-aware heuristic in the olicesx fork's bbr3).
 func (b *bbr3Sender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 	rtt := b.minRtt
-	if rtt <= 0 {
+	if rtt <= 0 && b.rttStats != nil {
 		rtt = b.rttStats.SmoothedRTT()
 	}
 	if rtt <= 0 {
 		// No RTT information yet; do not mark (keeps early samples usable).
 		return
 	}
-	pacingInFlight := congestion.ByteCount(uint64(b.bandwidthForPacer()) * uint64(rtt) / uint64(time.Second))
+	var pacingInFlight congestion.ByteCount
+	if bw := b.bandwidthForPacer(); bw > 0 {
+		hi, lo := bits.Mul64(uint64(bw), uint64(rtt))
+		const denom = uint64(time.Second)
+		if hi >= denom {
+			pacingInFlight = math.MaxInt64
+		} else if q, _ := bits.Div64(hi, lo, denom); q > math.MaxInt64 {
+			pacingInFlight = math.MaxInt64
+		} else {
+			pacingInFlight = congestion.ByteCount(q)
+		}
+	}
 	limit := minByteCount2(b.cwnd, pacingInFlight)
 	if bytesInFlight >= limit*3/4 {
 		return
