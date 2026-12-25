@@ -379,22 +379,22 @@ func (vc *Conn) write(p []byte) (err error) {
 			return err
 		}
 		vc.needHandshake = false
+		var tlsVersion uint16
 		if tlsConn, ok := vc.tlsConn.(*utls.Conn); ok {
-			if tlsConn.ConnectionState().Version != utls.VersionTLS13 {
-				return ErrNotTLS13
-			}
+			tlsVersion = tlsConn.ConnectionState().Version
 		} else if tlsConn, ok := vc.tlsConn.(*tls.Conn); ok {
-			if tlsConn.ConnectionState().Version != tls.VersionTLS13 {
-				return ErrNotTLS13
-			}
+			tlsVersion = tlsConn.ConnectionState().Version
 		} else if utlsConn, ok := vc.tlsConn.(*utls.UConn); ok {
-			if utlsConn.ConnectionState().Version != utls.VersionTLS13 {
-				return ErrNotTLS13
-			}
+			tlsVersion = utlsConn.ConnectionState().Version
 		} else {
 			panic("fixme")
 		}
 		vc.tlsConn = nil
+		if tlsVersion != utls.VersionTLS13 {
+			vc.writeBroken = true
+			vc.writeErr = ErrNotTLS13
+			return ErrNotTLS13
+		}
 		return nil
 	}
 

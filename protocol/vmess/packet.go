@@ -1,6 +1,7 @@
 package vmess
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -74,6 +75,11 @@ func (c *Conn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 func (c *Conn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
 	if c.metadata.IsPacketAddr() {
+		addr := ap.Addr().Unmap()
+		if !addr.IsValid() {
+			return 0, netproxy.DatagramDropped(errors.New("vmess: invalid UDP destination address"))
+		}
+		ap = netip.AddrPortFrom(addr, ap.Port())
 		packetAddrLen := AddrPortToPacketAddrLength(ap)
 		buf := pool.GetBuffer(packetAddrLen + len(p))
 		defer pool.PutBuffer(buf)

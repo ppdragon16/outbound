@@ -197,6 +197,9 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	// 4. Deliver Data to User Buffer
 	dataOffset := portOffset + 2
 	payload := decrypted[dataOffset:]
+	if len(b) < len(payload) {
+		return 0, ap, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 
 	return copy(b, payload), ap, nil
 }

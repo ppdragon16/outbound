@@ -990,8 +990,8 @@ func (b *bbr3Sender) updateMinRTT(rs *rateSample, now time.Time) {
 // checkProbeRTT implements CheckProbeRTT (draft L3253-3265).
 func (b *bbr3Sender) checkProbeRTT(rs *rateSample, now time.Time) {
 	if b.state != stateProbeRTT && b.probeRttExpired && !b.idleRestart {
-		b.enterProbeRTT()
 		b.saveCwnd()
+		b.enterProbeRTT()
 		b.probeRttDoneStamp = time.Time{}
 		b.ackPhase = acksProbeStopping
 		b.startRound()

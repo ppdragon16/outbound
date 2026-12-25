@@ -3,6 +3,8 @@ package shadowsocks
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
 
@@ -168,16 +171,14 @@ func TestUDPConnReadFromAddrPortLargeReplyWithSmallCallerBuf(t *testing.T) {
 
 	callerBuf := make([]byte, 1500)
 	n, ap, err := u.ReadFromAddrPort(callerBuf)
-	if err != nil {
-		t.Fatalf("ReadFromAddrPort failed (wire truncated before AEAD?): %v", err)
+	var dropped *netproxy.ErrDatagramDropped
+	if !errors.As(err, &dropped) || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadFromAddrPort = (%d, %v, %v), want DatagramDropped(io.ErrShortBuffer) (not AEAD error or silent truncation)", n, ap, err)
 	}
-	if n != len(callerBuf) {
-		t.Fatalf("read len = %d, want %d", n, len(callerBuf))
+	if n != 0 {
+		t.Fatalf("read len = %d, want 0", n)
 	}
 	if ap != netip.MustParseAddrPort("8.8.8.8:53") {
 		t.Fatalf("addr = %v, want 8.8.8.8:53", ap)
-	}
-	if !bytes.Equal(callerBuf, payload[:len(callerBuf)]) {
-		t.Fatalf("payload mismatch")
 	}
 }

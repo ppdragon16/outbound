@@ -53,6 +53,7 @@ type session struct {
 	sid             atomic.Uint32
 	closed          atomic.Bool
 	writeBroken     atomic.Bool
+	writeErr        error // guarded by connLock; first write/flush error that set writeBroken
 	closeStreamChan chan uint32
 	doneCh          chan struct{}
 
@@ -552,9 +553,15 @@ func (s *session) writeConnWithStreamDeadline(b []byte, sid uint32, getDeadline 
 }
 
 func (s *session) writeConnAndFlushLocked(b []byte) (n int, err error) {
+	if s.writeBroken.Load() {
+		if s.writeErr != nil {
+			return 0, s.writeErr
+		}
+		return 0, net.ErrClosed
+	}
 	n, err = s.writeConnLocked(b)
 	if err != nil {
-		s.writeBroken.Store(true)
+		s.markWriteBrokenLocked(err)
 		return n, err
 	}
 	// Drain the TLS record coalescer so the burst leaves in one socket
@@ -562,11 +569,23 @@ func (s *session) writeConnAndFlushLocked(b []byte) (n int, err error) {
 	// records sit in the coalescing buffer.
 	if s.flusher != nil {
 		if ferr := s.flusher.Flush(); ferr != nil {
-			s.writeBroken.Store(true)
+			s.markWriteBrokenLocked(ferr)
 			return n, ferr
 		}
 	}
 	return n, nil
+}
+
+func (s *session) markWriteBrokenLocked(err error) {
+	if s.writeBroken.CompareAndSwap(false, true) {
+		s.writeErr = err
+		// On multiplexed sessions, a broken write stream leaves the framed
+		// wire desynchronized for all sibling streams; tear down the session
+		// asynchronously (outside connLock) so sibling streams fail fast.
+		if s.activeStreams.Load() > 0 {
+			go s.Close()
+		}
+	}
 }
 
 func (s *session) writeConnLocked(b []byte) (n int, err error) {

@@ -121,24 +121,37 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 		// 4. Append payload into the same pooled buffer up to bufSize, then write tail if any.
 		inlined := copy(buf[curr:], b)
-		if _, err := iout.WriteFull(c.Conn, buf[:curr+inlined]); err != nil {
-			c.writeBroken = true
-			return 0, fmt.Errorf("failed to write handshake: %w", err)
-		}
-		if inlined < len(b) {
-			if _, err := iout.WriteFull(c.Conn, b[inlined:]); err != nil {
+		nw, err := iout.WriteFull(c.Conn, buf[:curr+inlined])
+		if err != nil {
+			if nw > 0 {
 				c.writeBroken = true
-				return inlined, fmt.Errorf("failed to write handshake: %w", err)
+			}
+			payloadWritten := 0
+			if nw > curr {
+				payloadWritten = nw - curr
+			}
+			return payloadWritten, fmt.Errorf("failed to write handshake: %w", err)
+		}
+		c.onceWrite = true
+		if inlined < len(b) {
+			n2, err := iout.WriteFull(c.Conn, b[inlined:])
+			if err != nil {
+				if c.command == CommandUDP {
+					c.writeBroken = true
+				}
+				return inlined + n2, fmt.Errorf("failed to write handshake: %w", err)
 			}
 		}
 
-		c.onceWrite = true
 		return len(b), nil
 	}
 
-	if _, err := iout.WriteFull(c.Conn, b); err != nil {
-		c.writeBroken = true
-		return 0, err
+	nw, err := iout.WriteFull(c.Conn, b)
+	if err != nil {
+		if c.command == CommandUDP && nw > 0 {
+			c.writeBroken = true
+		}
+		return nw, err
 	}
-	return len(b), nil
+	return nw, nil
 }

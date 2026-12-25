@@ -351,7 +351,11 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if len(p) > maxDatagramSize {
 		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram exceeds %d bytes: %w", maxDatagramSize, io.ErrShortBuffer))
 	}
-	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	unmapped := addr.Addr().Unmap()
+	if !unmapped.IsValid() {
+		return 0, netproxy.DatagramDropped(errors.New("masque: invalid UDP destination address"))
+	}
+	addr = netip.AddrPortFrom(unmapped, addr.Port())
 	pc.writeMu.Lock()
 	defer pc.writeMu.Unlock()
 

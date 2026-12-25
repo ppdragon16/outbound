@@ -2,6 +2,7 @@ package anytls
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -660,6 +661,9 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 
 	if !ps.udpWriteAddr {
 		addr := ap.Addr().Unmap()
+		if !addr.IsValid() {
+			return 0, netproxy.DatagramDropped(errors.New("anytls: invalid UDP destination address"))
+		}
 		var tgtAddrLen int
 		if addr.Is4() {
 			tgtAddrLen = 7 // ATYP(1) + IPv4(4) + Port(2)

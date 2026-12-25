@@ -60,6 +60,11 @@ type udpConn struct {
 	receiveMu    sync.Mutex
 	readDeadline P.Deadline
 
+	// closeMu serializes Close() draining ReceiveCh against feed() enqueuing
+	// datagrams that loaded this conn from sm.connMap just before Delete().
+	closeMu sync.Mutex
+	closed  bool
+
 	// writeScratch is a session-private serialization buffer, grown once to
 	// MaxUDPSize and released on Close, so the UDP send path no longer takes
 	// a Get/Put round trip from the shared pool per datagram. Guarded by
@@ -224,6 +229,11 @@ func (u *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
+	addr := ap.Addr().Unmap()
+	if !addr.IsValid() {
+		return 0, netproxy.DatagramDropped(errors.New("hysteria2: invalid UDP destination address"))
+	}
+	ap = netip.AddrPortFrom(addr, ap.Port())
 	// Try no frag first. msg is a stack value: the whole serialize/fragment
 	// chain takes UDPMessage by value (read-only), so it never escapes.
 	msg := protocol.UDPMessage{
@@ -338,24 +348,28 @@ func (u *udpConn) Close() error {
 	u.releaseDeFraggers()
 	u.receiveMu.Unlock()
 	// Drain datagrams still queued for this session and release them back to
-	// quic-go. connMap.Delete happened above, so no new feed() can target
-	// this session; anything left in ReceiveCh will never be read again and
-	// would otherwise leak its quic-go datagram buffer (up to
-	// udpMessageChanSize per session).
+	// quic-go. Holding closeMu while setting closed=true and draining
+	// serializes against any feed() that loaded this conn from connMap before
+	// Delete() above, so no datagram buffer can be enqueued after draining.
+	u.closeMu.Lock()
+	u.closed = true
 	for {
 		select {
 		case buf := <-u.ReceiveCh:
 			u.sm.conn.ReleaseDatagram(buf)
 		default:
-			u.writeMu.Lock()
-			if u.writeScratch != nil {
-				pool.PutBuffer(u.writeScratch)
-				u.writeScratch = nil
-			}
-			u.writeMu.Unlock()
-			return nil
+			goto drained
 		}
 	}
+drained:
+	u.closeMu.Unlock()
+	u.writeMu.Lock()
+	if u.writeScratch != nil {
+		pool.PutBuffer(u.writeScratch)
+		u.writeScratch = nil
+	}
+	u.writeMu.Unlock()
+	return nil
 }
 
 func (u *udpConn) SetDeadline(t time.Time) error {
@@ -467,13 +481,21 @@ func (m *udpSessionManager) feed(datagram []byte) {
 	// via ReleaseDatagram when done. (Previously the datagram was memcpy'd
 	// into a pool buffer to release the quic buffer early — one full-packet
 	// copy per datagram on the hot path.)
+	u := conn.(*udpConn)
+	u.closeMu.Lock()
+	if u.closed {
+		u.closeMu.Unlock()
+		m.conn.ReleaseDatagram(datagram)
+		return
+	}
 	select {
-	case conn.(*udpConn).ReceiveCh <- datagram:
+	case u.ReceiveCh <- datagram:
 		// OK
 	default:
 		// Channel full, drop the message.
 		m.conn.ReleaseDatagram(datagram)
 	}
+	u.closeMu.Unlock()
 }
 
 // NewUDP creates a new UDP session.
