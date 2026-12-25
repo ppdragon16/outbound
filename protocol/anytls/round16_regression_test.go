@@ -65,7 +65,7 @@ func TestSessionWriteBrokenRejectsSubsequentWritesAndClosesMultiplexed(t *testin
 
 	// Multiplexed session must tear down asynchronously so sibling streams fail fast.
 	deadline := time.Now().Add(2 * time.Second)
-	for !s.Closed() && time.Now().Before(deadline) {
+	for (!s.Closed() || !fc.closed.Load()) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !s.Closed() || !fc.closed.Load() {
