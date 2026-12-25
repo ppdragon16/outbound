@@ -508,8 +508,6 @@ func newBandwidthSampler(maxAckHeightTrackerWindowLength roundTripCount) *bandwi
 	}
 	b.recentAckPoints.Clear()
 
-	b.a0Candidates.Init(defaultCandidatesBufferSize)
-
 	return b
 }
 
@@ -547,6 +545,7 @@ func (b *bandwidthSampler) EnableOverestimateAvoidance() {
 	}
 
 	b.overestimateAvoidance = true
+	b.a0Candidates.Init(defaultCandidatesBufferSize)
 	b.maxAckHeightTracker.SetAckAggregationBandwidthThreshold(2.0)
 }
 

@@ -166,9 +166,11 @@ type verifiedConn struct {
 	pending    []byte
 	readBuffer []byte
 	readHdr    [tlsHeaderSize]byte
+	readSum    [sha1.Size]byte
 	readTarget int
 	readOffset int
 	writeHdr   [tlsHMACHeaderSize]byte
+	writeSum   [sha1.Size]byte
 	writeVec   [2][]byte
 }
 
@@ -250,13 +252,13 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("shadow-tls: remote alert: %w", net.ErrClosed)
 		case applicationData:
 			if c.hmacIgnore != nil {
-				if verifyApplicationData(frame, c.hmacIgnore, false) {
+				if verifyApplicationDataInto(frame, c.hmacIgnore, false, &c.readSum) {
 					c.releaseReadBufferLocked()
 					continue
 				}
 				c.hmacIgnore = nil
 			}
-			if !verifyApplicationData(frame, c.hmacVerify, true) {
+			if !verifyApplicationDataInto(frame, c.hmacVerify, true, &c.readSum) {
 				c.releaseReadBufferLocked()
 				c.sendAlert()
 				return 0, errors.New("shadow-tls: application data verification failed")
@@ -356,8 +358,7 @@ func (c *verifiedConn) writeRecord(p []byte) error {
 	header[2] = 3
 	binary.BigEndian.PutUint16(header[3:tlsHeaderSize], uint16(hmacSize+len(p)))
 	_, _ = c.hmacAdd.Write(p)
-	var sum [sha1.Size]byte
-	hmacHash := c.hmacAdd.Sum(sum[:0])[:hmacSize]
+	hmacHash := c.hmacAdd.Sum(c.writeSum[:0])[:hmacSize]
 	_, _ = c.hmacAdd.Write(hmacHash)
 	copy(header[tlsHeaderSize:], hmacHash)
 	c.writeVec[0] = header[:]
@@ -377,12 +378,16 @@ func (c *verifiedConn) CloseWrite() error {
 func (c *verifiedConn) Upstream() any { return c.Conn }
 
 func verifyApplicationData(frame []byte, h hash.Hash, update bool) bool {
+	var sum [sha1.Size]byte
+	return verifyApplicationDataInto(frame, h, update, &sum)
+}
+
+func verifyApplicationDataInto(frame []byte, h hash.Hash, update bool, sumBuf *[sha1.Size]byte) bool {
 	if len(frame) < tlsHMACHeaderSize || frame[0] != applicationData || frame[1] != 3 || frame[2] != 3 {
 		return false
 	}
 	_, _ = h.Write(frame[tlsHMACHeaderSize:])
-	var sum [sha1.Size]byte
-	hmacHash := h.Sum(sum[:0])[:hmacSize]
+	hmacHash := h.Sum(sumBuf[:0])[:hmacSize]
 	if update {
 		_, _ = h.Write(hmacHash)
 	}
