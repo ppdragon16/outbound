@@ -495,15 +495,11 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
 	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
 	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	var leastUnacked congestion.PacketNumber
 	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
+		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
 	} else if len(lostPackets) != 0 {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
-	} else {
-		leastUnacked = b.lastSentPacket + 1
+		b.sampler.RemoveObsoletePackets(lostPackets[len(lostPackets)-1].PacketNumber + 1)
 	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
 
 	if isRoundStart {
 		b.numLossEventsInRound = 0

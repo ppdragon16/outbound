@@ -181,16 +181,20 @@ func newVerifiedConn(conn net.Conn, hmacAdd, hmacVerify, hmacIgnore hash.Hash) *
 	}
 }
 
-func (c *verifiedConn) releaseReaderLocked() {
-	if c.reader != nil {
-		c.reader.Release()
-		c.reader = nil
-	}
+func (c *verifiedConn) releaseReadBufferLocked() {
 	if c.readBuffer != nil {
 		pool.PutBuffer(c.readBuffer)
 		c.readBuffer = nil
 	}
 	c.pending = nil
+}
+
+func (c *verifiedConn) releaseReaderLocked() {
+	if c.reader != nil {
+		c.reader.Release()
+		c.reader = nil
+	}
+	c.releaseReadBufferLocked()
 	c.readOffset = 0
 	c.readTarget = 0
 }
@@ -234,30 +238,37 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				return 0, err
 			}
+			c.releaseReadBufferLocked()
+			c.readOffset = 0
+			c.readTarget = 0
 			c.sendAlert()
 			return 0, err
 		}
 		switch frame[0] {
 		case alert:
+			c.releaseReadBufferLocked()
 			return 0, fmt.Errorf("shadow-tls: remote alert: %w", net.ErrClosed)
 		case applicationData:
 			if c.hmacIgnore != nil {
 				if verifyApplicationData(frame, c.hmacIgnore, false) {
+					c.releaseReadBufferLocked()
 					continue
 				}
 				c.hmacIgnore = nil
 			}
 			if !verifyApplicationData(frame, c.hmacVerify, true) {
+				c.releaseReadBufferLocked()
 				c.sendAlert()
 				return 0, errors.New("shadow-tls: application data verification failed")
 			}
 			c.pending = frame[tlsHMACHeaderSize:]
 			if len(c.pending) == 0 {
-				c.readPending(nil)
+				c.releaseReadBufferLocked()
 				continue
 			}
 			return c.readPending(p), nil
 		default:
+			c.releaseReadBufferLocked()
 			c.sendAlert()
 			return 0, fmt.Errorf("shadow-tls: unexpected TLS record type: %d", frame[0])
 		}
@@ -279,6 +290,10 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		}
 		length := int(binary.BigEndian.Uint16(c.readHdr[3:]))
 		c.readTarget = tlsHeaderSize + length
+		if c.readBuffer != nil {
+			pool.PutBuffer(c.readBuffer)
+			c.readBuffer = nil
+		}
 		c.readBuffer = pool.GetBuffer(c.readTarget)
 		copy(c.readBuffer[:tlsHeaderSize], c.readHdr[:])
 	}

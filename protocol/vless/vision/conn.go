@@ -320,6 +320,9 @@ func (vc *Conn) read(b []byte) (int, error) {
 func (vc *Conn) Write(p []byte) (int, error) {
 	vc.muWrite.Lock()
 	defer vc.muWrite.Unlock()
+	if vc.writeBroken {
+		return 0, vc.writeErr
+	}
 	// logrus.Println("VISION CONN WRITE", hex.EncodeToString(p), "vc.writeFilterApplicationData", vc.writeFilterApplicationData)
 	if vc.writeFilterApplicationData {
 		err := vc.write(p)
@@ -411,7 +414,10 @@ func (vc *Conn) write(p []byte) (err error) {
 			vc.writeFilterApplicationData = false
 			vc.stopFilter()
 			if p2 != nil {
-				_, err = iout.WriteFull(vc.writer, p2)
+				if _, err = iout.WriteFull(vc.writer, p2); err != nil {
+					vc.writeBroken = true
+					vc.writeErr = err
+				}
 			}
 			return err
 		}
@@ -451,7 +457,10 @@ func (vc *Conn) write(p []byte) (err error) {
 					return err
 				}
 				err = vc.writePadding(p2, endCommand, nil, startsWithAppData(p2))
-				if err == nil {
+				if err != nil {
+					vc.writeBroken = true
+					vc.writeErr = err
+				} else {
 					vc.toWriteDirect = fs.enableXTLS
 					vc.writeFilterApplicationData = false
 					if vc.toWriteDirect {
@@ -463,12 +472,18 @@ func (vc *Conn) write(p []byte) (err error) {
 					return err
 				}
 				vc.writeFilterApplicationData = false
-				_, err = iout.WriteFull(vc.writer, p2)
+				if _, err = iout.WriteFull(vc.writer, p2); err != nil {
+					vc.writeBroken = true
+					vc.writeErr = err
+				}
 			default:
 				if err = vc.writePadding(p, commandPaddingContinue, nil, fs.isTLS); err != nil {
 					return err
 				}
-				err = vc.writePadding(p2, commandPaddingContinue, nil, fs.isTLS)
+				if err = vc.writePadding(p2, commandPaddingContinue, nil, fs.isTLS); err != nil {
+					vc.writeBroken = true
+					vc.writeErr = err
+				}
 			}
 		}
 		return err

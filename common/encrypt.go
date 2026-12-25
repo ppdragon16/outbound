@@ -9,50 +9,63 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
+type hmacScratch struct {
+	h     hash.Hash
+	kPad  [64]byte
+	ipad  [64]byte
+	inner [20]byte
+	out   [20]byte
+}
+
 var (
-	md5HashPool  = sync.Pool{New: func() any { return md5.New() }}
-	sha1HashPool = sync.Pool{New: func() any { return sha1.New() }}
+	md5HmacPool  = sync.Pool{New: func() any { return &hmacScratch{h: md5.New()} }}
+	sha1HmacPool = sync.Pool{New: func() any { return &hmacScratch{h: sha1.New()} }}
 )
 
-// hmacInto computes RFC 2104 HMAC using a pooled 64-byte-block hash into dst[:0],
-// eliminating hmac.New's per-call heap allocations on hot packet framing paths.
+// hmacInto computes RFC 2104 HMAC using a pooled 64-byte-block hash and scratch
+// buffers, copying the digest into dst[:0] so neither internal scratch arrays nor
+// caller stack buffers escape through the hash.Hash interface.
 func hmacInto(p *sync.Pool, dst, key, data []byte) []byte {
-	h := p.Get().(hash.Hash)
+	s := p.Get().(*hmacScratch)
+	h := s.h
 	h.Reset()
-	var kPad [64]byte
+	clear(s.kPad[:])
 	if len(key) > 64 {
 		h.Write(key)
-		h.Sum(kPad[:0])
+		h.Sum(s.kPad[:0])
 		h.Reset()
 	} else {
-		copy(kPad[:], key)
+		copy(s.kPad[:], key)
 	}
-	var ipad [64]byte
-	for i := range kPad {
-		ipad[i] = kPad[i] ^ 0x36
+	for i := range s.kPad {
+		s.ipad[i] = s.kPad[i] ^ 0x36
 	}
-	h.Write(ipad[:])
+	h.Write(s.ipad[:])
 	h.Write(data)
-	var inner [20]byte
-	innerSum := h.Sum(inner[:0])
+	innerSum := h.Sum(s.inner[:0])
 	h.Reset()
-	for i := range kPad {
-		kPad[i] ^= 0x5c
+	for i := range s.kPad {
+		s.kPad[i] ^= 0x5c
 	}
-	h.Write(kPad[:])
+	h.Write(s.kPad[:])
 	h.Write(innerSum)
-	out := h.Sum(dst[:0])
+	sum := h.Sum(s.out[:0])
+	dst = append(dst[:0], sum...)
+	clear(s.kPad[:])
+	clear(s.ipad[:])
+	clear(s.inner[:])
+	clear(s.out[:])
 	h.Reset()
-	p.Put(h)
-	return out
+	p.Put(s)
+	return dst
 }
 
 func HmacMD5Into(dst, key, data []byte) []byte {
-	return hmacInto(&md5HashPool, dst, key, data)[:16]
+	return hmacInto(&md5HmacPool, dst, key, data)[:16]
 }
 
 func HmacSHA1Into(dst, key, data []byte) []byte {
-	return hmacInto(&sha1HashPool, dst, key, data)[:20]
+	return hmacInto(&sha1HmacPool, dst, key, data)[:20]
 }
 
 func HmacMD5(key []byte, data []byte) []byte {

@@ -34,3 +34,25 @@ func TestHmacIntoMatchesStdlib(t *testing.T) {
 		}
 	}
 }
+
+func TestHmacIntoZeroAllocs(t *testing.T) {
+	key := []byte("short-key-for-ssr-hmac")
+	msg := []byte("payload-frame-header-bytes")
+	// Warm pools before measuring steady-state allocations.
+	var dst [20]byte
+	_ = HmacMD5Into(dst[:0], key, msg)
+	_ = HmacSHA1Into(dst[:0], key, msg)
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		var buf [20]byte
+		_ = HmacMD5Into(buf[:0], key, msg)
+	}); allocs != 0 {
+		t.Fatalf("HmacMD5Into allocated %.1f times per call, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		var buf [20]byte
+		_ = HmacSHA1Into(buf[:0], key, msg)
+	}); allocs != 0 {
+		t.Fatalf("HmacSHA1Into allocated %.1f times per call, want 0", allocs)
+	}
+}

@@ -92,3 +92,48 @@ func TestVisionDefersStateUntilWriteSucceedsAndLatchesWriteBroken(t *testing.T) 
 		t.Fatal("PacketConn partial write did not latch writeBroken")
 	}
 }
+
+type failOnCallOverlayConn struct {
+	net.Conn
+	failAt int
+	calls  int
+	writes int
+}
+
+func (c *failOnCallOverlayConn) Write(p []byte) (int, error) {
+	c.calls++
+	c.writes++
+	if c.calls >= c.failAt {
+		return 0, errors.New("injected second-chunk write failure")
+	}
+	return len(p), nil
+}
+
+func TestVisionSplitWriteP2FailureLatchesWriteBrokenAndBlocksDirectWrite(t *testing.T) {
+	// Payload of size BufferSize triggers ReshapeBytes split (p, p2 != nil).
+	// First chunk p succeeds (setting writeFilterApplicationData=false for non-TLS),
+	// then p2 fails with 0 bytes written: Conn.Write must latch writeBroken and block
+	// subsequent Conn.Write calls even though writeFilterApplicationData is now false.
+	fc := &failOnCallOverlayConn{failAt: 2}
+	vc := &Conn{
+		overlayConn:                fc,
+		needHandshake:              false,
+		writeFilterApplicationData: true,
+	}
+	vc.writer = &writeWrapper{vision: vc}
+
+	payload := bytes.Repeat([]byte("A"), BufferSize)
+	if n, err := vc.Write(payload); err == nil || n != 0 {
+		t.Fatalf("expected split Write to fail on p2: n=%d err=%v", n, err)
+	}
+	if !vc.writeBroken {
+		t.Fatal("p2 failure after p succeeded must latch writeBroken")
+	}
+	writesBefore := fc.writes
+	if n, err := vc.Write([]byte("retry")); err == nil || n != 0 {
+		t.Fatalf("expected retry Write after writeBroken to fail: n=%d err=%v", n, err)
+	}
+	if fc.writes != writesBefore {
+		t.Fatalf("Conn.Write bypassed writeBroken when writeFilterApplicationData=%v", vc.writeFilterApplicationData)
+	}
+}

@@ -681,15 +681,11 @@ func (b *bbr3Sender) OnCongestionEventEx(
 
 	// Sampler cleanup, same least-unacked estimate as v1 (fast retransmit
 	// bounds the error by packetThreshold).
-	var leastUnacked congestion.PacketNumber
 	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
+		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
 	} else if len(lostPackets) != 0 {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
-	} else {
-		leastUnacked = b.sampler.lastSentPacket + 1
+		b.sampler.RemoveObsoletePackets(lostPackets[len(lostPackets)-1].PacketNumber + 1)
 	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
 	// Clear sentCwndLimited after updateProbeBWCyclePhase has consumed it so
 	// cwnd-limited transmission since the previous ACK drives ProbeBW_UP /
 	// inflight_lo upward probing.

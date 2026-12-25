@@ -961,10 +961,7 @@ func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwi
 	if bytes <= 0 || bandwidth <= 0 {
 		return 0
 	}
-	if uint64(bytes) > math.MaxUint64/8 {
-		return time.Duration(math.MaxInt64)
-	}
-	hi, lo := bits.Mul64(uint64(bytes)*8, uint64(time.Second))
+	hi, lo := bits.Mul64(uint64(bytes), uint64(time.Second)*8)
 	denom := uint64(bandwidth)
 	if hi >= denom {
 		return time.Duration(math.MaxInt64)
