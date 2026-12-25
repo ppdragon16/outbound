@@ -528,8 +528,12 @@ func (b *bandwidthSampler) toRelNs(t time.Time) int64 {
 }
 
 func newBandwidthSampler(maxAckHeightTrackerWindowLength roundTripCount) *bandwidthSampler {
+	var ackTracker *maxAckHeightTracker
+	if maxAckHeightTrackerWindowLength > 0 {
+		ackTracker = newMaxAckHeightTracker(maxAckHeightTrackerWindowLength)
+	}
 	b := &bandwidthSampler{
-		maxAckHeightTracker:       newMaxAckHeightTracker(maxAckHeightTrackerWindowLength),
+		maxAckHeightTracker:       ackTracker,
 		connectionStateMap:        newPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize),
 		lastSentPacket:            invalidPacketNumber,
 		lastAckedPacket:           invalidPacketNumber,
@@ -545,22 +549,37 @@ func newBandwidthSampler(maxAckHeightTrackerWindowLength roundTripCount) *bandwi
 }
 
 func (b *bandwidthSampler) MaxAckHeight() congestion.ByteCount {
+	if b.maxAckHeightTracker == nil {
+		return 0
+	}
 	return b.maxAckHeightTracker.Get()
 }
 
 func (b *bandwidthSampler) NumAckAggregationEpochs() uint64 {
+	if b.maxAckHeightTracker == nil {
+		return 0
+	}
 	return b.maxAckHeightTracker.NumAckAggregationEpochs()
 }
 
 func (b *bandwidthSampler) SetMaxAckHeightTrackerWindowLength(length roundTripCount) {
+	if b.maxAckHeightTracker == nil {
+		return
+	}
 	b.maxAckHeightTracker.SetFilterWindowLength(length)
 }
 
 func (b *bandwidthSampler) ResetMaxAckHeightTracker(newHeight congestion.ByteCount, newTime roundTripCount) {
+	if b.maxAckHeightTracker == nil {
+		return
+	}
 	b.maxAckHeightTracker.Reset(newHeight, newTime)
 }
 
 func (b *bandwidthSampler) SetStartNewAggregationEpochAfterFullRound(value bool) {
+	if b.maxAckHeightTracker == nil {
+		return
+	}
 	b.maxAckHeightTracker.SetStartNewAggregationEpochAfterFullRound(value)
 }
 
@@ -569,6 +588,9 @@ func (b *bandwidthSampler) SetLimitMaxAckHeightTrackerBySendRate(value bool) {
 }
 
 func (b *bandwidthSampler) SetReduceExtraAckedOnBandwidthIncrease(value bool) {
+	if b.maxAckHeightTracker == nil {
+		return
+	}
 	b.maxAckHeightTracker.SetReduceExtraAckedOnBandwidthIncrease(value)
 }
 
@@ -578,7 +600,9 @@ func (b *bandwidthSampler) EnableOverestimateAvoidance() {
 	}
 
 	b.overestimateAvoidance = true
-	b.maxAckHeightTracker.SetAckAggregationBandwidthThreshold(2.0)
+	if b.maxAckHeightTracker != nil {
+		b.maxAckHeightTracker.SetAckAggregationBandwidthThreshold(2.0)
+	}
 }
 
 func (b *bandwidthSampler) IsOverestimateAvoidanceEnabled() bool {
@@ -879,6 +903,10 @@ func (b *bandwidthSampler) onAckEventEnd(
 	isNewMaxBandwidth bool,
 	roundTripCount roundTripCount,
 ) congestion.ByteCount {
+	if b.maxAckHeightTracker == nil {
+		b.totalBytesAckedAfterLastAckEvent = b.totalBytesAcked
+		return 0
+	}
 	newlyAckedBytes := b.totalBytesAcked - b.totalBytesAckedAfterLastAckEvent
 	if newlyAckedBytes == 0 {
 		return 0

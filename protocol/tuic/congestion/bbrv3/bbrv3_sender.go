@@ -216,7 +216,9 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 	maxCwnd := congestion.MaxCongestionWindowPackets * initialMaxDatagramSize
 	b := &bbr3Sender{
 		clock:             clock,
-		sampler:           newBandwidthSampler(extraAckedFilterLen),
+		// BBRv3 computes ACK aggregation directly via updateACKAggregation /
+		// extraAckedFilter, so disable the redundant sampler-side tracker.
+		sampler:           newBandwidthSampler(0),
 		maxBwFilter:       NewWindowedFilter(maxBwFilterLen, MaxFilter[Bandwidth]),
 		extraAckedFilter:  NewWindowedFilter(extraAckedFilterLen, MaxFilter[congestion.ByteCount]),
 		bwShortterm:       infBandwidth,

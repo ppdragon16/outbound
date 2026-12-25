@@ -788,7 +788,7 @@ func releaseCredit(credit *int64, bytes, quantum int64) {
 func (p *classPool) stealL1(skip uint8, stash *[maxMagCap]*byte) (*byte, int) {
 	want := max(p.magCap/2, 1)
 	for off := 1; off < activeL1Shards; off++ {
-		s := (int(skip) + off) % activeL1Shards
+		s := (int(skip) + off) & int(l1ShardMask)
 		sh := &p.l1[s]
 		if !sh.mu.TryLock() {
 			continue
