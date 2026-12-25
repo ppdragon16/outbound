@@ -34,9 +34,11 @@ type authChainA struct {
 	decScratch     []byte
 	tcpMss         atomic.Int32
 	cipher         *ciphers.StreamCipher
-	hasSentHeader  bool
-	lastClientHash []byte
-	lastServerHash []byte
+	hasSentHeader     bool
+	lastClientHash    []byte
+	lastServerHash    []byte
+	lastClientHashBuf [20]byte
+	lastServerHashBuf [20]byte
 	userKey        []byte
 	userKeyLen     int
 	uid            [4]byte
@@ -54,7 +56,7 @@ type authChainA struct {
 func NewAuthChainA() IProtocol {
 	a := &authChainA{
 		salt:       "auth_chain_a",
-		hmac:       common.HmacMD5,
+		hmac:       common.HmacMD5Into,
 		hashDigest: common.SHA1Sum,
 		rnd:        authChainAGetRandLen,
 		rndPkt:     authChainAPktGetRandLen,
@@ -177,7 +179,7 @@ func (a *authChainA) packData(outData []byte, data []byte, randLength int) {
 	copy(key, a.userKey)
 	a.chunkID++
 	binary.LittleEndian.PutUint32(key[a.userKeyLen:], a.chunkID)
-	a.lastClientHash = a.hmac(key, outData[:outLength])
+	a.lastClientHash = a.hmac(a.lastClientHashBuf[:0], key, outData[:outLength])
 	copy(outData[outLength:], a.lastClientHash[:2])
 }
 
@@ -208,7 +210,7 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 	// first 12 bytes
 	{
 		rand.Read(outData[:4])
-		a.lastClientHash = a.hmac(key, outData[:4])
+		a.lastClientHash = a.hmac(a.lastClientHashBuf[:0], key, outData[:4])
 		copy(outData[4:], a.lastClientHash[:8])
 	}
 	var base64UserKey string
@@ -233,7 +235,7 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 	}
 	// final HMAC
 	{
-		a.lastServerHash = a.hmac(a.userKey, encrypt[0:20])
+		a.lastServerHash = a.hmac(a.lastServerHashBuf[:0], a.userKey, encrypt[0:20])
 
 		copy(outData[12:], encrypt)
 		copy(outData[12+20:], a.lastServerHash[:4])
@@ -269,7 +271,8 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	var authData [3]byte
 	rand.Read(authData[:])
 
-	md5Data := a.hmac(a.Key, authData[:])
+	var md5Buf [20]byte
+	md5Data := a.hmac(md5Buf[:0], a.Key, authData[:])
 
 	var rng crypto.Shift128plusContext
 	randDataLength := a.rndPkt(&rng, md5Data)
@@ -294,7 +297,8 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	var uidBuf [4]byte
 	binary.LittleEndian.PutUint32(uidBuf[:], binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
 	buf.Write(uidBuf[:])
-	buf.Write(a.hmac(a.userKey, buf.Bytes())[:1])
+	var tagBuf [20]byte
+	buf.Write(a.hmac(tagBuf[:0], a.userKey, buf.Bytes())[:1])
 	return nil
 }
 
@@ -302,10 +306,11 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 	if len(in) < 9 {
 		return nil, ErrAuthChainDataLengthError
 	}
-	if !bytes.Equal(a.hmac(a.userKey, in[:len(in)-1])[:1], in[len(in)-1:]) {
+	var hmacBuf [20]byte
+	if !bytes.Equal(a.hmac(hmacBuf[:0], a.userKey, in[:len(in)-1])[:1], in[len(in)-1:]) {
 		return nil, ErrAuthChainIncorrectHMAC
 	}
-	md5Data := a.hmac(a.Key, in[len(in)-8:len(in)-1])
+	md5Data := a.hmac(hmacBuf[:0], a.Key, in[len(in)-8:len(in)-1])
 
 	var rng crypto.Shift128plusContext
 	randDataLength := a.rndPkt(&rng, md5Data)
@@ -383,6 +388,7 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 	}
 	readlenth := 0
 	copy(key, a.userKey)
+	var hashBuf [20]byte
 	for len(plainData) > 4 {
 		binary.LittleEndian.PutUint32(key[len(a.userKey):], a.recvID)
 		dataLen := (int)((uint(plainData[1]^a.lastServerHash[15]) << 8) + uint(plainData[0]^a.lastServerHash[14]))
@@ -396,7 +402,7 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 			break
 		}
 
-		hash := a.hmac(key, plainData[:length-2])
+		hash := a.hmac(hashBuf[:0], key, plainData[:length-2])
 		if !bytes.Equal(hash[:2], plainData[length-2:length]) {
 			return nil, 0, ErrAuthChainIncorrectHMAC
 		}
@@ -425,7 +431,8 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 			}
 			a.tcpMss.Store(int32(mss))
 		}
-		a.lastServerHash = hash
+		copy(a.lastServerHashBuf[:], hash)
+		a.lastServerHash = a.lastServerHashBuf[:len(hash)]
 		a.recvID++
 		plainData = plainData[length:]
 		readlenth += length

@@ -1,23 +1,68 @@
 package common
 
 import (
-	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha1"
+	"hash"
+	"sync"
 
 	"github.com/daeuniverse/outbound/pool"
 )
 
+var (
+	md5HashPool  = sync.Pool{New: func() any { return md5.New() }}
+	sha1HashPool = sync.Pool{New: func() any { return sha1.New() }}
+)
+
+// hmacInto computes RFC 2104 HMAC using a pooled 64-byte-block hash into dst[:0],
+// eliminating hmac.New's per-call heap allocations on hot packet framing paths.
+func hmacInto(p *sync.Pool, dst, key, data []byte) []byte {
+	h := p.Get().(hash.Hash)
+	h.Reset()
+	var kPad [64]byte
+	if len(key) > 64 {
+		h.Write(key)
+		h.Sum(kPad[:0])
+		h.Reset()
+	} else {
+		copy(kPad[:], key)
+	}
+	var ipad [64]byte
+	for i := range kPad {
+		ipad[i] = kPad[i] ^ 0x36
+	}
+	h.Write(ipad[:])
+	h.Write(data)
+	var inner [20]byte
+	innerSum := h.Sum(inner[:0])
+	h.Reset()
+	for i := range kPad {
+		kPad[i] ^= 0x5c
+	}
+	h.Write(kPad[:])
+	h.Write(innerSum)
+	out := h.Sum(dst[:0])
+	h.Reset()
+	p.Put(h)
+	return out
+}
+
+func HmacMD5Into(dst, key, data []byte) []byte {
+	return hmacInto(&md5HashPool, dst, key, data)[:16]
+}
+
+func HmacSHA1Into(dst, key, data []byte) []byte {
+	return hmacInto(&sha1HashPool, dst, key, data)[:20]
+}
+
 func HmacMD5(key []byte, data []byte) []byte {
-	hmacMD5 := hmac.New(md5.New, key)
-	hmacMD5.Write(data)
-	return hmacMD5.Sum(nil)[:16]
+	var out [16]byte
+	return HmacMD5Into(out[:0], key, data)
 }
 
 func HmacSHA1(key []byte, data []byte) []byte {
-	hmacSHA1 := hmac.New(sha1.New, key)
-	hmacSHA1.Write(data)
-	return hmacSHA1.Sum(nil)[:20]
+	var out [20]byte
+	return HmacSHA1Into(out[:0], key, data)
 }
 
 func MD5Sum(d []byte) []byte {

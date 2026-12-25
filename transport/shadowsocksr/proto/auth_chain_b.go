@@ -16,7 +16,7 @@ func init() {
 func NewAuthChainB() IProtocol {
 	a := &authChainA{
 		salt:       "auth_chain_b",
-		hmac:       common.HmacMD5,
+		hmac:       common.HmacMD5Into,
 		hashDigest: common.SHA1Sum,
 		rnd:        authChainBGetRandLen,
 		rndPkt:     authChainAPktGetRandLen,

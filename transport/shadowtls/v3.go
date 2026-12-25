@@ -165,6 +165,7 @@ type verifiedConn struct {
 	hmacIgnore hash.Hash
 	pending    []byte
 	readBuffer []byte
+	readHdr    [tlsHeaderSize]byte
 	readTarget int
 	readOffset int
 	writeHdr   [tlsHMACHeaderSize]byte
@@ -188,10 +189,10 @@ func (c *verifiedConn) releaseReaderLocked() {
 	if c.readBuffer != nil {
 		pool.PutBuffer(c.readBuffer)
 		c.readBuffer = nil
-		c.pending = nil
-		c.readOffset = 0
-		c.readTarget = 0
 	}
+	c.pending = nil
+	c.readOffset = 0
+	c.readTarget = 0
 }
 
 func (c *verifiedConn) Close() error {
@@ -264,31 +265,22 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 }
 
 func (c *verifiedConn) readRecord() ([]byte, error) {
-	// Borrow c.readBuffer from pool while receiving/draining a TLS record and
-	// release it once drained (or on Close) so idle connections don't pin 16 KiB.
+	// Borrow c.readBuffer from pool only after reading the 5-byte TLS record
+	// header into the embedded readHdr array so each record takes a single
+	// GetBuffer/PutBuffer round trip and idle conns pin zero pool memory.
 	if c.reader == nil {
 		c.reader = iout.NewAdaptiveReader(c.Conn)
 	}
-	if c.readBuffer == nil {
-		c.readBuffer = pool.GetBuffer(tlsHeaderSize)
-	}
 	if c.readOffset < tlsHeaderSize {
-		c.readBuffer = c.readBuffer[:tlsHeaderSize]
-		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:tlsHeaderSize])
+		n, err := io.ReadFull(c.reader, c.readHdr[c.readOffset:tlsHeaderSize])
 		c.readOffset += n
 		if err != nil {
 			return nil, err
 		}
-		length := int(binary.BigEndian.Uint16(c.readBuffer[3:]))
+		length := int(binary.BigEndian.Uint16(c.readHdr[3:]))
 		c.readTarget = tlsHeaderSize + length
-		if cap(c.readBuffer) < c.readTarget {
-			next := pool.GetBuffer(c.readTarget)
-			copy(next, c.readBuffer[:tlsHeaderSize])
-			pool.PutBuffer(c.readBuffer)
-			c.readBuffer = next
-		} else {
-			c.readBuffer = c.readBuffer[:c.readTarget]
-		}
+		c.readBuffer = pool.GetBuffer(c.readTarget)
+		copy(c.readBuffer[:tlsHeaderSize], c.readHdr[:])
 	}
 	if c.readOffset < c.readTarget {
 		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:c.readTarget])

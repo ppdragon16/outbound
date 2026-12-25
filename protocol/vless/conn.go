@@ -51,6 +51,7 @@ type Conn struct {
 	readInitErr     error
 	timerMu         sync.Mutex
 	flushTimer      *time.Timer
+	hasFlushTimer   atomic.Bool
 	closed          atomic.Bool
 
 	addonsBytes []byte
@@ -77,12 +78,15 @@ func (c *Conn) CloseWrite() error {
 // without waiting on writeMutex (which Write holds across blocking I/O).
 func (c *Conn) Close() error {
 	c.closed.Store(true)
-	c.timerMu.Lock()
-	if c.flushTimer != nil {
-		c.flushTimer.Stop()
-		c.flushTimer = nil
+	if c.hasFlushTimer.Load() {
+		c.timerMu.Lock()
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+			c.flushTimer = nil
+			c.hasFlushTimer.Store(false)
+		}
+		c.timerMu.Unlock()
 	}
-	c.timerMu.Unlock()
 	return c.Conn.Close()
 }
 
@@ -122,6 +126,7 @@ func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKe
 			// avoid the situation where the server sends messages first
 			_, _ = c.Write(nil)
 		})
+		c.hasFlushTimer.Store(true)
 		c.timerMu.Unlock()
 	}
 	return c, nil
@@ -171,12 +176,15 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	c.timerMu.Lock()
-	if c.flushTimer != nil {
-		c.flushTimer.Stop()
-		c.flushTimer = nil
+	if c.hasFlushTimer.Load() {
+		c.timerMu.Lock()
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+			c.flushTimer = nil
+			c.hasFlushTimer.Store(false)
+		}
+		c.timerMu.Unlock()
 	}
-	c.timerMu.Unlock()
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
 		if len(b) > math.MaxUint16 {
 			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)

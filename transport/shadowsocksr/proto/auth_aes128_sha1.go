@@ -13,7 +13,7 @@ func init() {
 func NewAuthAES128SHA1() IProtocol {
 	a := &authAES128{
 		salt:       "auth_aes128_sha1",
-		hmac:       common.HmacSHA1,
+		hmac:       common.HmacSHA1Into,
 		hashDigest: common.SHA1Sum,
 		packID:     1,
 		recvInfo: recvInfo{

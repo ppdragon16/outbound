@@ -21,7 +21,7 @@ func init() {
 func NewAuthAES128MD5() IProtocol {
 	a := &authAES128{
 		salt:       "auth_aes128_md5",
-		hmac:       common.HmacMD5,
+		hmac:       common.HmacMD5Into,
 		hashDigest: common.MD5Sum,
 		packID:     1,
 		recvInfo: recvInfo{
@@ -104,7 +104,8 @@ func (a *authAES128) packData(data []byte) (outData []byte) {
 	}
 	copy(key, a.userKey)
 	binary.LittleEndian.PutUint32(key[len(key)-4:], a.packID)
-	h := a.hmac(key, outData[0:2])
+	var hmacBuf [20]byte
+	h := a.hmac(hmacBuf[:0], key, outData[0:2])
 	copy(outData[2:4], h[:2])
 	// 4~rand length+4, rand number
 	rand.Read(outData[4 : 4+randLength])
@@ -122,7 +123,7 @@ func (a *authAES128) packData(data []byte) (outData []byte) {
 		copy(outData[randLength+4:], data)
 	}
 	a.packID++
-	h = a.hmac(key, outData[:outLength-4])
+	h = a.hmac(hmacBuf[:0], key, outData[:outLength-4])
 	copy(outData[outLength-4:], h[:4])
 	return
 }
@@ -193,17 +194,18 @@ func (a *authAES128) packAuthData(data []byte) (outData []byte) {
 	copy(encrypt[:4], a.uid[:])
 	copy(encrypt[4:4+16], encryptData)
 
-	h := a.hmac(key, encrypt[0:20])
+	var hmacBuf [20]byte
+	h := a.hmac(hmacBuf[:0], key, encrypt[0:20])
 	copy(encrypt[20:], h[:4])
 
 	rand.Read(outData[0:1])
-	h = a.hmac(key, outData[0:1])
+	h = a.hmac(hmacBuf[:0], key, outData[0:1])
 	copy(outData[1:], h[0:7-1])
 
 	copy(outData[7:], encrypt)
 	copy(outData[dataOffset:], data)
 
-	h = a.hmac(a.userKey, outData[0:outLength-4])
+	h = a.hmac(hmacBuf[:0], a.userKey, outData[0:outLength-4])
 	copy(outData[outLength-4:], h[:4])
 
 	return
@@ -211,7 +213,8 @@ func (a *authAES128) packAuthData(data []byte) (outData []byte) {
 
 func (a *authAES128) EncodePkt(buf *bytes.Buffer) (err error) {
 	buf.Write(a.uid[:])
-	buf.Write(a.hmac(a.userKey, buf.Bytes())[:4])
+	var hmacBuf [20]byte
+	buf.Write(a.hmac(hmacBuf[:0], a.userKey, buf.Bytes())[:4])
 	return nil
 }
 
@@ -219,7 +222,8 @@ func (a *authAES128) DecodePkt(in []byte) (out []byte, err error) {
 	if len(in) < 4 {
 		return nil, ErrAuthAES128DataLengthError
 	}
-	if !bytes.Equal(a.hmac(a.Key, in[:len(in)-4])[:4], in[len(in)-4:]) {
+	var hmacBuf [20]byte
+	if !bytes.Equal(a.hmac(hmacBuf[:0], a.Key, in[:len(in)-4])[:4], in[len(in)-4:]) {
 		return nil, ErrAuthAES128IncorrectChecksum
 	}
 	return in[:len(in)-4], nil
@@ -264,10 +268,11 @@ func (a *authAES128) Decode(plainData []byte) ([]byte, int, error) {
 		key = make([]byte, keyLen)
 	}
 	copy(key, a.userKey)
+	var hmacBuf [20]byte
 	for plainLength > 4 {
 		binary.LittleEndian.PutUint32(key[len(key)-4:], a.recvID)
 
-		h := a.hmac(key, plainData[0:2])
+		h := a.hmac(hmacBuf[:0], key, plainData[0:2])
 		if h[0] != plainData[2] || h[1] != plainData[3] {
 			return nil, 0, ErrAuthAES128IncorrectHMAC
 		}
@@ -278,7 +283,7 @@ func (a *authAES128) Decode(plainData []byte) ([]byte, int, error) {
 		if length > plainLength {
 			break
 		}
-		h = a.hmac(key, plainData[:length-4])
+		h = a.hmac(hmacBuf[:0], key, plainData[:length-4])
 		if !bytes.Equal(h[:4], plainData[length-4:length]) {
 			return nil, 0, ErrAuthAES128IncorrectChecksum
 		}
