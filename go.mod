@@ -44,6 +44,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 )
 
-replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v0.0.0-next.utls.32
+replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v0.0.0-next.utls.33
 
-replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.8.2-pooled.21
+replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.8.2-pooled.22
