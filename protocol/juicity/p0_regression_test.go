@@ -75,9 +75,9 @@ func TestFastHKDFSHA1MatchesStdlib(t *testing.T) {
 				t.Fatalf("stdlib hkdf.Key: %v", err)
 			}
 			got := make([]byte, tc.keyLen)
-			fastHKDFSHA1(tc.secret, tc.salt, tc.info, got)
+			ciphers.FastHKDFSHA1(tc.secret, tc.salt, tc.info, got)
 			if !bytes.Equal(got, want) {
-				t.Fatalf("fastHKDFSHA1 mismatch:\n got: %x\nwant: %x", got, want)
+				t.Fatalf("FastHKDFSHA1 mismatch:\n got: %x\nwant: %x", got, want)
 			}
 		})
 	}

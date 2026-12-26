@@ -191,17 +191,19 @@ func (m UDPMessage) Size() int {
 }
 
 func (m UDPMessage) Serialize(buf []byte) int {
-	// Make sure the buffer is big enough
-	if len(buf) < m.Size() {
+	var addrScratch [64]byte
+	addrBytes := m.AddrPort.AppendTo(addrScratch[:0])
+	lAddr := len(addrBytes)
+	total := 8 + int(quicvarint.Len(uint64(lAddr))) + lAddr + len(m.Data)
+	if len(buf) < total {
 		return -1
 	}
 	binary.BigEndian.PutUint32(buf, m.SessionID)
 	binary.BigEndian.PutUint16(buf[4:], m.PacketID)
 	buf[6] = m.FragID
 	buf[7] = m.FragCount
-	lAddr := addrPortStrLen(m.AddrPort)
 	i := varintPut(buf[8:], uint64(lAddr))
-	i += putAddrPort(buf[8+i:], m.AddrPort)
+	i += copy(buf[8+i:], addrBytes)
 	i += copy(buf[8+i:], m.Data)
 	return 8 + i
 }
@@ -216,75 +218,8 @@ func addrPortStrLen(ap netip.AddrPort) int {
 			byteWidth(ip4[2]) + 1 + byteWidth(ip4[3]) + 1 +
 			lenUint16(ap.Port())
 	}
-	// IPv6: [...] + colon + port
-	return 1 + canonicalAddrLen(addr) + 1 + 1 + lenUint16(ap.Port())
-}
-
-// putAddrPort writes the wire-format string representation of ap into buf.
-// Returns bytes written. buf must have at least addrPortStrLen(ap) bytes.
-func putAddrPort(buf []byte, ap netip.AddrPort) int {
-	addr := ap.Addr()
-	if addr.Is4() {
-		ip4 := addr.As4()
-		n := putByte(buf, ip4[0])
-		buf[n] = '.'
-		n++
-		n += putByte(buf[n:], ip4[1])
-		buf[n] = '.'
-		n++
-		n += putByte(buf[n:], ip4[2])
-		buf[n] = '.'
-		n++
-		n += putByte(buf[n:], ip4[3])
-		buf[n] = ':'
-		n++
-		n += putUint16(buf[n:], ap.Port())
-		return n
-	}
-	// IPv6
-	buf[0] = '['
-	end := addr.AppendTo(buf[1:1])
-	n := 1 + len(end)
-	buf[n] = ']'
-	n++
-	buf[n] = ':'
-	n++
-	n += putUint16(buf[n:], ap.Port())
-	return n
-}
-
-// ipv6CanonicalLen returns the length of the canonical RFC 5952 string
-// representation of an IPv6 address without brackets.
-// canonicalAddrLen returns the length of the canonical text form of addr, in
-// bytes, as putAddrPort writes it.
-//
-// It is derived from netip's own AppendTo (on a stack buffer, so it allocates
-// nothing) instead of re-deriving RFC 5952's rules. A hand-rolled version
-// silently disagreed with the writer on one point - it compressed a single zero
-// group into "::", which RFC 5952 forbids - so for addresses such as
-// 2a03:2880:f350:80:face:b00c:0:3 the accounting came out one byte short.
-// UDPMessage.Size() then under-reported the serialized length by one, and a
-// fragment cut to exactly the datagram limit was serialized one byte over that
-// limit and rejected by quic-go ("DATAGRAM frame too large").
-func canonicalAddrLen(addr netip.Addr) int {
-	// Room for "[" + an IPv6 address with scope zone + "]".
 	var buf [64]byte
-	return len(addr.AppendTo(buf[:0]))
-}
-
-// hexDigitCount returns the number of lowercase hex digits needed for v,
-// with no leading zeros (except 0 itself, which needs 1 digit).
-func hexDigitCount(v int) int {
-	switch {
-	case v < 0x10:
-		return 1
-	case v < 0x100:
-		return 2
-	case v < 0x1000:
-		return 3
-	default:
-		return 4
-	}
+	return len(ap.AppendTo(buf[:0]))
 }
 
 // byteWidth returns the number of decimal digits in v.
@@ -296,24 +231,6 @@ func byteWidth(v byte) int {
 		return 2
 	}
 	return 3
-}
-
-// putByte writes the decimal representation of v into buf.
-// Returns bytes written.
-func putByte(buf []byte, v byte) int {
-	if v >= 100 {
-		buf[0] = byte(v/100) + '0'
-		buf[1] = byte(v/10%10) + '0'
-		buf[2] = byte(v%10) + '0'
-		return 3
-	}
-	if v >= 10 {
-		buf[0] = byte(v/10) + '0'
-		buf[1] = byte(v%10) + '0'
-		return 2
-	}
-	buf[0] = byte(v) + '0'
-	return 1
 }
 
 // lenUint16 returns the number of decimal digits needed to represent n.
@@ -330,45 +247,6 @@ func lenUint16(n uint16) int {
 	default:
 		return 5
 	}
-}
-
-// putUint16 writes the decimal representation of v into buf.
-// Returns bytes written.
-func putUint16(buf []byte, v uint16) int {
-	if v >= 10000 {
-		buf[0] = byte(v/10000) + '0'
-		v %= 10000
-		buf[1] = byte(v/1000) + '0'
-		v %= 1000
-		buf[2] = byte(v/100) + '0'
-		v %= 100
-		buf[3] = byte(v/10) + '0'
-		buf[4] = byte(v%10) + '0'
-		return 5
-	}
-	if v >= 1000 {
-		buf[0] = byte(v/1000) + '0'
-		v %= 1000
-		buf[1] = byte(v/100) + '0'
-		v %= 100
-		buf[2] = byte(v/10) + '0'
-		buf[3] = byte(v%10) + '0'
-		return 4
-	}
-	if v >= 100 {
-		buf[0] = byte(v/100) + '0'
-		v %= 100
-		buf[1] = byte(v/10) + '0'
-		buf[2] = byte(v%10) + '0'
-		return 3
-	}
-	if v >= 10 {
-		buf[0] = byte(v/10) + '0'
-		buf[1] = byte(v%10) + '0'
-		return 2
-	}
-	buf[0] = byte(v) + '0'
-	return 1
 }
 
 // parseAddrPortBytes parses a wire-format address (IP:port or [IP]:port)

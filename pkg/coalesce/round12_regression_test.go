@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/common"
 )
 
 type round12RecordConn struct {
@@ -26,12 +28,12 @@ func (c *round12RecordConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestDeadlineUnixNanoOutOfRangeClamping(t *testing.T) {
 	farFuture := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineUnixNano(farFuture); got != math.MaxInt64 {
-		t.Fatalf("deadlineUnixNano(9999) = %d, want math.MaxInt64", got)
+	if got := common.DeadlineUnixNano(farFuture); got != math.MaxInt64 {
+		t.Fatalf("DeadlineUnixNano(9999) = %d, want math.MaxInt64", got)
 	}
 	pre1678 := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineUnixNano(pre1678); got != 1 {
-		t.Fatalf("deadlineUnixNano(1600) = %d, want 1", got)
+	if got := common.DeadlineUnixNano(pre1678); got != 1 {
+		t.Fatalf("DeadlineUnixNano(1600) = %d, want 1", got)
 	}
 
 	raw := &round12RecordConn{}

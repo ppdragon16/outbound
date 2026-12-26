@@ -27,22 +27,6 @@ func init() {
 	dialer.FromLinkRegister("wss", NewWs)
 }
 
-func parseRange(str string) (min, max int64, err error) {
-	stringArr := strings.Split(str, "-")
-	if len(stringArr) != 2 {
-		return 0, 0, fmt.Errorf("invalid range: %s", str)
-	}
-	min, err = strconv.ParseInt(stringArr[0], 10, 64)
-	if err != nil {
-		return 0, 0, err
-	}
-	max, err = strconv.ParseInt(stringArr[1], 10, 64)
-	if err != nil {
-		return 0, 0, err
-	}
-	return min, max, nil
-}
-
 // Ws is a base Ws struct
 type Ws struct {
 	protocol.StatelessDialer
@@ -111,19 +95,10 @@ func NewWs(link string) (dialer.Dialer, *dialer.Property, error) {
 	if t.Hostname == "" {
 		t.Hostname = u.Hostname()
 	}
-	t.PassthroughUdp, _ = strconv.ParseBool(u.Query().Get("passthroughUdp"))
+	t.PassthroughUdp, _ = strconv.ParseBool(query.Get("passthroughUdp"))
 
 	if u.Scheme == "wss" {
-		t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allowInsecure"))
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allow_insecure"))
-		}
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("allowinsecure"))
-		}
-		if !t.AllowInsecure {
-			t.AllowInsecure, _ = strconv.ParseBool(u.Query().Get("skipVerify"))
-		}
+		t.AllowInsecure = dialer.ParseAllowInsecure(query)
 	}
 
 	return t, &dialer.Property{
@@ -186,13 +161,13 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	ws.tlsClientConfig.NextProtos = ws.alpn
 	if option.TlsFragment {
 		ws.tlsFragmentation = true
-		minLen, maxLen, err := parseRange(option.TlsFragmentLength)
+		minLen, maxLen, err := transportTls.ParseFragmentRange(option.TlsFragmentLength)
 		if err != nil {
 			return nil, err
 		}
 		ws.fragmentMinLength = minLen
 		ws.fragmentMaxLength = maxLen
-		minInterval, maxInterval, err := parseRange(option.TlsFragmentInterval)
+		minInterval, maxInterval, err := transportTls.ParseFragmentRange(option.TlsFragmentInterval)
 		if err != nil {
 			return nil, err
 		}
@@ -246,38 +221,9 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 					InsecureSkipVerify: s.tlsClientConfig.InsecureSkipVerify,
 					RootCAs:            s.tlsClientConfig.RootCAs,
 				}
-				// Browser fingerprints carry their own ALPN extension (h2 +
-				// http/1.1) which OVERRIDES Config.NextProtos. Rewrite the
-				// spec's ALPN extension BEFORE building handshake state so
-				// BuildHandshakeState only runs once (and always close uConn
-				// on error so pooled ClientHello buffers are never leaked).
-				var uConn *utls.UConn
-				if spec, specErr := utls.UTLSIdToSpec(s.utlsID); specErr == nil {
-					for _, ext := range spec.Extensions {
-						if alpn, ok := ext.(*utls.ALPNExtension); ok {
-							alpn.AlpnProtocols = s.alpn
-						}
-					}
-					uConn = utls.UClient(c, tlsCfg, utls.HelloCustom)
-					if err := uConn.ApplyPreset(&spec); err != nil {
-						uConn.Close()
-						return nil, err
-					}
-				} else {
-					uConn = utls.UClient(c, tlsCfg, s.utlsID)
-					if err := uConn.BuildHandshakeState(); err != nil {
-						uConn.Close()
-						return nil, err
-					}
-					for _, ext := range uConn.Extensions {
-						if alpn, ok := ext.(*utls.ALPNExtension); ok {
-							alpn.AlpnProtocols = s.alpn
-						}
-					}
-					if err := uConn.MarshalClientHello(); err != nil {
-						uConn.Close()
-						return nil, err
-					}
+				uConn, err := transportTls.NewUClient(c, tlsCfg, s.utlsID)
+				if err != nil {
+					return nil, err
 				}
 				if err := uConn.HandshakeContext(ctx); err != nil {
 					uConn.Close()

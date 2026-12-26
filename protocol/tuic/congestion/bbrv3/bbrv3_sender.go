@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"net"
 	"time"
 
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -39,7 +38,6 @@ import (
 const (
 	minBps = 65536 // 64 kbps; pacer floor (see bandwidthForPacer)
 
-	invalidPacketNumber            = -1
 	initialCongestionWindowPackets = 32
 
 	// draft §2.5/§2.6: startup/drain gains.
@@ -221,8 +219,8 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 		// BBRv3 computes ACK aggregation directly via updateACKAggregation /
 		// extraAckedFilter, so disable the redundant sampler-side tracker.
 		sampler:           newBandwidthSampler(0),
-		maxBwFilter:       NewWindowedFilter(maxBwFilterLen, MaxFilter[Bandwidth]),
-		extraAckedFilter:  NewWindowedFilter(extraAckedFilterLen, MaxFilter[congestion.ByteCount]),
+		maxBwFilter:       common.NewWindowedFilter(maxBwFilterLen, common.MaxFilter[Bandwidth]),
+		extraAckedFilter:  common.NewWindowedFilter(extraAckedFilterLen, common.MaxFilter[congestion.ByteCount]),
 		bwShortterm:       infBandwidth,
 		inflightLongterm:  infByteCount,
 		inflightShortterm: infByteCount,
@@ -529,7 +527,7 @@ func (b *bbr3Sender) isRenoCoexistenceProbeTime() bool {
 
 // targetInflight implements TargetInflight (draft L2831-2832).
 func (b *bbr3Sender) targetInflight() congestion.ByteCount {
-	return minByteCount2(b.bdp(), b.cwnd)
+	return min(b.bdp(), b.cwnd)
 }
 
 func (b *bbr3Sender) hasElapsedInPhase(now time.Time, interval time.Duration) bool {
@@ -546,7 +544,7 @@ func (b *bbr3Sender) inflightWithHeadroom() congestion.ByteCount {
 	if hr < b.mss {
 		hr = b.mss
 	}
-	return maxByteCount2(b.inflightLongterm-hr, b.minCwnd)
+	return max(b.inflightLongterm-hr, b.minCwnd)
 }
 
 // raiseInflightLongtermSlope implements RaiseInflightLongtermSlope (draft
@@ -557,7 +555,7 @@ func (b *bbr3Sender) raiseInflightLongtermSlope() {
 		b.bwProbeUpRounds++
 	}
 	inc := b.cwnd / congestion.ByteCount(growthThisRound)
-	b.probeUpAckedPerInc = maxByteCount2(inc, b.mss)
+	b.probeUpAckedPerInc = max(inc, b.mss)
 }
 
 // probeInflightLongtermUpward implements ProbeInflightLongtermUpward (draft
@@ -753,7 +751,7 @@ func (b *bbr3Sender) handleInflightTooHigh(rs *rateSample, now time.Time) {
 	b.prevProbeTooHigh = true
 	b.isBwProbeSample = false // only react once per bw probe
 	if !rs.isAppLimited {
-		b.inflightLongterm = maxByteCount2(rs.txInFlight,
+		b.inflightLongterm = max(rs.txInFlight,
 			congestion.ByteCount(beta*float64(b.targetInflight())))
 	}
 	if b.state == stateProbeBWUp {
@@ -857,8 +855,8 @@ func (b *bbr3Sender) initLowerBounds() {
 
 // lossLowerBounds implements LossLowerBounds (draft L4068-4072).
 func (b *bbr3Sender) lossLowerBounds() {
-	b.bwShortterm = maxBandwidth2(b.bwLatest, Bandwidth(beta*float64(b.bwShortterm)))
-	b.inflightShortterm = maxByteCount2(b.inflightLatest,
+	b.bwShortterm = max(b.bwLatest, Bandwidth(beta*float64(b.bwShortterm)))
+	b.inflightShortterm = max(b.inflightLatest,
 		congestion.ByteCount(beta*float64(b.inflightShortterm)))
 }
 
@@ -870,7 +868,7 @@ func (b *bbr3Sender) resetShortTermModel() {
 
 // boundBWForModel implements BoundBWForModel (draft L4078-4079).
 func (b *bbr3Sender) boundBWForModel() {
-	b.bw = minBandwidth2(b.maxBw(), b.bwShortterm)
+	b.bw = min(b.maxBw(), b.bwShortterm)
 }
 
 // updateACKAggregation implements UpdateACKAggregation (draft L3813-3834).
@@ -954,7 +952,7 @@ func (b *bbr3Sender) checkStartupHighLoss() {
 		return
 	}
 	b.fullBwReached = true
-	b.inflightLongterm = maxByteCount2(b.bdp(), b.inflightLatest)
+	b.inflightLongterm = max(b.bdp(), b.inflightLatest)
 }
 
 // checkDrainDone implements CheckDrainDone (draft L2368-2372). Inflight()
@@ -1095,7 +1093,7 @@ func (b *bbr3Sender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 			pacingInFlight = congestion.ByteCount(q)
 		}
 	}
-	limit := minByteCount2(b.cwnd, pacingInFlight)
+	limit := min(b.cwnd, pacingInFlight)
 	if bytesInFlight >= limit*3/4 {
 		return
 	}
@@ -1193,7 +1191,7 @@ func (b *bbr3Sender) setSendQuantum() {
 	if q > 64*1024 {
 		q = 64 * 1024
 	}
-	b.sendQuantum = maxByteCount2(q, 2*b.mss)
+	b.sendQuantum = max(q, 2*b.mss)
 }
 
 // bdp implements BDPMultiple's BBR.bdp computation (draft L4429-4433).
@@ -1273,13 +1271,13 @@ func (b *bbr3Sender) saveCwnd() {
 	if b.state != stateProbeRTT {
 		b.priorCwnd = b.cwnd
 	} else {
-		b.priorCwnd = maxByteCount2(b.priorCwnd, b.cwnd)
+		b.priorCwnd = max(b.priorCwnd, b.cwnd)
 	}
 }
 
 // restoreCwnd implements RestoreCwnd (draft L4547-4548).
 func (b *bbr3Sender) restoreCwnd() {
-	b.cwnd = maxByteCount2(b.cwnd, b.priorCwnd)
+	b.cwnd = max(b.cwnd, b.priorCwnd)
 }
 
 // probeRTTCwnd implements ProbeRTTCwnd (draft L4559-4562).
@@ -1287,7 +1285,7 @@ func (b *bbr3Sender) restoreCwnd() {
 // the bounded BBR.bw, not the raw max_bw filter value.
 func (b *bbr3Sender) probeRTTCwnd() congestion.ByteCount {
 	c := b.inflightAtBW(b.bw, probeRTTCwndGain)
-	return maxByteCount2(c, b.minCwnd)
+	return max(c, b.minCwnd)
 }
 
 // boundCwndForProbeRTT implements BoundCwndForProbeRTT (draft L4564-4566).
@@ -1308,8 +1306,8 @@ func (b *bbr3Sender) boundCwndForModel() {
 	} else if b.state == stateProbeRTT || b.state == stateProbeBWCruise {
 		cap = b.inflightWithHeadroom()
 	}
-	cap = minByteCount2(cap, b.inflightShortterm)
-	cap = maxByteCount2(cap, b.minCwnd)
+	cap = min(cap, b.inflightShortterm)
+	cap = max(cap, b.minCwnd)
 	if b.cwnd > cap {
 		b.cwnd = cap
 	}
@@ -1330,45 +1328,4 @@ func (b *bbr3Sender) bandwidthForPacer() congestion.ByteCount {
 		return minBps
 	}
 	return bps
-}
-
-// ------------------------------------------------------------------- helpers
-
-func minByteCount2(a, b congestion.ByteCount) congestion.ByteCount {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxByteCount2(a, b congestion.ByteCount) congestion.ByteCount {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minBandwidth2(a, b Bandwidth) Bandwidth {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxBandwidth2(a, b Bandwidth) Bandwidth {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// GetInitialPacketSize mirrors the v1 helper.
-func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {
-	if udpAddr, ok := addr.(*net.UDPAddr); ok {
-		if udpAddr.IP.To4() != nil {
-			return congestion.InitialPacketSizeIPv4
-		}
-		return congestion.InitialPacketSizeIPv6
-	}
-	return congestion.MinInitialPacketSize
 }

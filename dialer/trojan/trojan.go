@@ -145,19 +145,11 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		err = fmt.Errorf("invalid trojan format")
 		return
 	}
-	allowInsecure, _ := strconv.ParseBool(t.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("skipVerify"))
-	}
-	sni := t.Query().Get("peer")
+	q := t.Query()
+	allowInsecure := dialer.ParseAllowInsecure(q)
+	sni := q.Get("peer")
 	if sni == "" {
-		sni = t.Query().Get("sni")
+		sni = q.Get("sni")
 	}
 	if sni == "" {
 		sni = t.Hostname()
@@ -175,16 +167,16 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		AllowInsecure: allowInsecure,
 		Protocol:      "trojan",
 	}
-	if t.Query().Get("type") != "" {
+	if q.Get("type") != "" {
 		t.Scheme = "trojan-go"
 	}
 	if t.Scheme == "trojan-go" {
 		data.Protocol = "trojan-go"
-		data.Encryption = t.Query().Get("encryption")
-		data.Host = t.Query().Get("host")
-		data.Path = t.Query().Get("path")
-		data.Type = t.Query().Get("type")
-		data.ServiceName = t.Query().Get("serviceName")
+		data.Encryption = q.Get("encryption")
+		data.Host = q.Get("host")
+		data.Path = q.Get("path")
+		data.Type = q.Get("type")
+		data.ServiceName = q.Get("serviceName")
 		if data.Type == "grpc" && data.ServiceName == "" {
 			data.ServiceName = data.Path
 		}

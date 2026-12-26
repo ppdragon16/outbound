@@ -59,25 +59,16 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("error when parsing port: %w", err)
 	}
-	allowInsecure, _ := strconv.ParseBool(u.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(u.Query().Get("skipVerify"))
-	}
+	q := u.Query()
 	return &HTTP{
 		Name:          u.Fragment,
 		Server:        u.Hostname(),
 		Port:          port,
 		Username:      u.User.Username(),
 		Password:      pwd,
-		SNI:           u.Query().Get("sni"),
+		SNI:           q.Get("sni"),
 		Protocol:      u.Scheme,
-		AllowInsecure: allowInsecure,
+		AllowInsecure: dialer.ParseAllowInsecure(q),
 	}, nil
 }
 

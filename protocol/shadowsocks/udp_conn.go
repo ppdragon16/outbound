@@ -35,19 +35,8 @@ func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg Sa
 	}, nil
 }
 
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
-
 func (c *UdpConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	ap, err := ToAddrPort(addr)
+	ap, err := protocol.ToAddrPort(addr)
 	if err != nil {
 		return 0, err
 	}

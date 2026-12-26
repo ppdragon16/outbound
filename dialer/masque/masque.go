@@ -67,9 +67,10 @@ func parseMasqueURL(link string) (*Masque, error) {
 	if u.Host == "" {
 		return nil, dialer.InvalidParameterErr
 	}
-	sni := u.Query().Get("peer")
+	q := u.Query()
+	sni := q.Get("peer")
 	if sni == "" {
-		sni = u.Query().Get("sni")
+		sni = q.Get("sni")
 	}
 	name := u.Fragment
 	if name == "" {
@@ -80,13 +81,13 @@ func parseMasqueURL(link string) (*Masque, error) {
 		Name:              name,
 		Host:              u.Host,
 		Sni:               sni,
-		Insecure:          u.Query().Get("insecure") == "1",
-		QuicV2:            quicV2Requested(u.Query()),
-		ZeroRTT:           protocol.ZeroRTTRequested(u.Query()),
-		MTU:               mtuRequested(u.Query()),
-		CongestionControl: strings.ToLower(u.Query().Get("congestion_control")),
-		Strict:            strictRequested(u.Query()),
-		Bandwidth:         bandwidthRequested(u.Query()),
+		Insecure:          q.Get("insecure") == "1",
+		QuicV2:            dialer.QuicV2Requested(q),
+		ZeroRTT:           protocol.ZeroRTTRequested(q),
+		MTU:               mtuRequested(q),
+		CongestionControl: strings.ToLower(q.Get("congestion_control")),
+		Strict:            strictRequested(q),
+		Bandwidth:         bandwidthRequested(q),
 	}, nil
 }
 
@@ -115,15 +116,6 @@ func mtuRequested(q url.Values) int {
 		return 0
 	}
 	return mtu
-}
-
-// quicV2Requested reports whether the link asks for QUIC v2 first.
-func quicV2Requested(q url.Values) bool {
-	v := q.Get("quic_version")
-	if v == "" {
-		v = q.Get("quic-version")
-	}
-	return v == "2" || v == "v2" || q.Get("quicv2") == "1"
 }
 
 // Dialer builds the runtime dialer, optionally layered on parent.

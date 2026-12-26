@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion/common"
 	"github.com/daeuniverse/quic-go/congestion"
 )
 
@@ -72,7 +73,7 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 // TestEmplaceRefusesDuplicateAndOutOfOrderInserts pins the queue-level guard
 // the property above rests on.
 func TestEmplaceRefusesDuplicateAndOutOfOrderInserts(t *testing.T) {
-	q := newPacketNumberIndexedQueue[connectionStateOnSentPacket](8)
+	q := common.NewPacketNumberIndexedQueue[connectionStateOnSentPacket](8)
 
 	if !q.Emplace(1, connectionStateOnSentPacket{sentTimeNs: 0, size: 1200}) {
 		t.Fatal("first insert rejected")

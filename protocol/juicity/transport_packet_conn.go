@@ -13,19 +13,9 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/quic-go"
 )
-
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
 
 type TransportPacketConn struct {
 	*quic.Transport
@@ -150,7 +140,7 @@ func (c *TransportPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 
 // WriteTo implements net.PacketConn.
 func (c *TransportPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	ap, err := ToAddrPort(addr)
+	ap, err := protocol.ToAddrPort(addr)
 	if err != nil {
 		return 0, err
 	}

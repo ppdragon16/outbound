@@ -149,7 +149,8 @@ func (q *quicStreamPacketConn) growScratch(need int) {
 	if q.writeScratch != nil {
 		pool.PutBuffer(q.writeScratch)
 	}
-	q.writeScratch = pool.GetBuffer(need)
+	buf := pool.GetBuffer(need)
+	q.writeScratch = buf[:cap(buf)]
 }
 
 func (q *quicStreamPacketConn) Close() error {
@@ -264,18 +265,6 @@ func tuicAddrToAddrPort(a *Address) (netip.AddrPort, bool) {
 	}
 }
 
-// ToAddrPort converts a net.Addr to netip.AddrPort, preferring the AddrPort()
-// method (zero-allocation for net.UDPAddr), falling back to parsing the string form.
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	if addr, ok := addr.(interface{ AddrPort() netip.AddrPort }); ok {
-		if ap := addr.AddrPort(); ap.IsValid() {
-			return ap, nil
-		}
-	}
-	addrStr := addr.String()
-	return netip.ParseAddrPort(addrStr)
-}
-
 // ReadFrom implements net.PacketConn. Thin wrapper around ReadFromAddrPort.
 func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	n, ap, err := q.ReadFromAddrPort(p)
@@ -287,7 +276,7 @@ func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err err
 
 // WriteTo implements net.PacketConn. Thin wrapper around WriteToAddrPort.
 func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	ap, err := ToAddrPort(addr)
+	ap, err := protocol.ToAddrPort(addr)
 	if err != nil {
 		return 0, err
 	}

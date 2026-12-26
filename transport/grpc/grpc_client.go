@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
-	"os"
 	"reflect"
 	"sync"
 	"time"
@@ -14,15 +12,12 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/cert"
 	proto "github.com/daeuniverse/outbound/pkg/gun_proto"
-	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/status"
 )
 
 // https://github.com/v2fly/v2ray-core/blob/v5.0.6/transport/internet/grpc/dial.go
@@ -59,329 +54,23 @@ func CleanGlobalClientConnectionCache() {
 type ccCanceller func()
 
 type ClientConn struct {
-	tun       proto.GunService_TunClient
-	closer    context.CancelFunc
-	muReading sync.Mutex // muReading protects reading
-	muWriting sync.Mutex // muWriting protects writing
-	muRecv    sync.Mutex // muRecv protects recv
-	muSend    sync.Mutex // muSend protects send
-	buf       []byte
-	offset    int
-
-	recvOnce sync.Once
-	recvCh   chan RecvResp
-
-	sendOnce   sync.Once
-	sendReqCh  chan grpcSendReq
-	sendClosed chan struct{}
-	sendDone   chan error
-
-	deadlineMu    sync.Mutex
-	readDeadline  *time.Timer
-	writeDeadline *time.Timer
-
-	ctxRead     context.Context
-	cancelRead  func()
-	ctxWrite    context.Context
-	cancelWrite func()
-	ctx         context.Context
-	cancel      func()
+	gunConn
+	tun    proto.GunService_TunClient
+	closer context.CancelFunc
 }
 
 func NewClientConn(tun proto.GunService_TunClient, closer context.CancelFunc) *ClientConn {
-	ctx, cancel := context.WithCancel(context.Background())
-	ctxRead, cancelRead := context.WithCancel(context.Background())
-	ctxWrite, cancelWrite := context.WithCancel(context.Background())
 	return &ClientConn{
-		tun:         tun,
-		closer:      closer,
-		ctx:         ctx,
-		cancel:      cancel,
-		ctxRead:     ctxRead,
-		cancelRead:  cancelRead,
-		ctxWrite:    ctxWrite,
-		cancelWrite: cancelWrite,
+		gunConn: makeGunConn(tun, closer),
+		tun:     tun,
+		closer:  closer,
 	}
 }
 
-type RecvResp struct {
-	hunk *proto.Hunk
-	err  error
-}
-
-type grpcSendReq struct {
-	payload []byte
-	done    chan error
-}
-
-func (c *ClientConn) readCtx() context.Context {
-	c.deadlineMu.Lock()
-	ctx := c.ctxRead
-	c.deadlineMu.Unlock()
-	return ctx
-}
-
-func (c *ClientConn) writeCtx() context.Context {
-	c.deadlineMu.Lock()
-	ctx := c.ctxWrite
-	c.deadlineMu.Unlock()
-	return ctx
-}
-
-func (c *ClientConn) ensureSendLoop() {
-	c.sendOnce.Do(func() {
-		c.sendReqCh = make(chan grpcSendReq)
-		c.sendClosed = make(chan struct{})
-		c.sendDone = make(chan error, 1)
-		go func() {
-			defer close(c.sendClosed)
-			var hunk proto.Hunk
-			for {
-				select {
-				case <-c.ctx.Done():
-					return
-				case req := <-c.sendReqCh:
-					hunk.Data = req.payload
-					c.muSend.Lock()
-					e := c.tun.Send(&hunk)
-					c.muSend.Unlock()
-					hunk.Data = nil
-					pool.PutBuffer(req.payload)
-					req.done <- e
-					if e != nil {
-						return
-					}
-				}
-			}
-		}()
-	})
-}
-
-func (c *ClientConn) ensureRecvLoop() {
-	c.recvOnce.Do(func() {
-		c.recvCh = make(chan RecvResp)
-		go func() {
-			defer close(c.recvCh)
-			for {
-				c.muRecv.Lock()
-				recv, e := c.tun.Recv()
-				c.muRecv.Unlock()
-				select {
-				case c.recvCh <- RecvResp{hunk: recv, err: e}:
-				case <-c.ctx.Done():
-					return
-				}
-				if e != nil {
-					return
-				}
-			}
-		}()
-	})
-}
-
-func (c *ClientConn) Read(p []byte) (n int, err error) {
-	ctxRead := c.readCtx()
-	select {
-	case <-ctxRead.Done():
-		return 0, os.ErrDeadlineExceeded
-	case <-c.ctx.Done():
-		return 0, io.EOF
-	default:
-	}
-
-	c.muReading.Lock()
-	defer c.muReading.Unlock()
-	if c.ctx.Err() != nil {
-		return 0, io.EOF
-	}
-	if c.buf != nil {
-		n = copy(p, c.buf[c.offset:])
-		c.offset += n
-		if c.offset == len(c.buf) {
-			pool.PutBuffer(c.buf)
-			c.buf = nil
-		}
-		return n, nil
-	}
-	c.ensureRecvLoop()
-	for {
-		select {
-		case <-ctxRead.Done():
-			return 0, os.ErrDeadlineExceeded
-		case <-c.ctx.Done():
-			return 0, io.EOF
-		case recvResp, ok := <-c.recvCh:
-			if !ok {
-				return 0, io.EOF
-			}
-			err = recvResp.err
-			if err != nil {
-				if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
-					err = io.EOF
-				}
-				return 0, err
-			}
-			if recvResp.hunk == nil || len(recvResp.hunk.Data) == 0 {
-				if len(p) == 0 {
-					return 0, nil
-				}
-				continue
-			}
-			n = copy(p, recvResp.hunk.Data)
-			if rem := len(recvResp.hunk.Data) - n; rem > 0 {
-				if c.ctx.Err() == nil {
-					c.buf = pool.GetBuffer(rem)
-					copy(c.buf, recvResp.hunk.Data[n:])
-					c.offset = 0
-				}
-			}
-			return n, nil
-		}
-	}
-}
-
-func (c *ClientConn) Write(p []byte) (n int, err error) {
-	ctxWrite := c.writeCtx()
-	select {
-	case <-ctxWrite.Done():
-		return 0, os.ErrDeadlineExceeded
-	case <-c.ctx.Done():
-		return 0, io.EOF
-	default:
-	}
-
-	c.muWriting.Lock()
-	defer c.muWriting.Unlock()
-	if c.ctx.Err() != nil {
-		return 0, io.EOF
-	}
-	if ctxWrite.Err() != nil {
-		return 0, os.ErrDeadlineExceeded
-	}
-	c.ensureSendLoop()
-	// Copy p into a pooled buffer owned by the persistent send loop so returning
-	// early on a concurrent SetWriteDeadline never lets the caller mutate p while
-	// Send reads it.
-	payload := pool.GetBuffer(len(p))
-	copy(payload, p)
-	done := c.sendDone
-	select {
-	case c.sendReqCh <- grpcSendReq{payload: payload, done: done}:
-	case <-ctxWrite.Done():
-		pool.PutBuffer(payload)
-		return 0, os.ErrDeadlineExceeded
-	case <-c.sendClosed:
-		pool.PutBuffer(payload)
-		return 0, io.EOF
-	case <-c.ctx.Done():
-		pool.PutBuffer(payload)
-		return 0, io.EOF
-	}
-	select {
-	case <-ctxWrite.Done():
-		// Previous send still owns done; allocate a fresh channel for the next Write.
-		c.sendDone = make(chan error, 1)
-		return 0, os.ErrDeadlineExceeded
-	case <-c.ctx.Done():
-		return 0, io.EOF
-	case err = <-done:
-		if err != nil {
-			if code := status.Code(err); code == codes.Unavailable || code == codes.OutOfRange {
-				err = io.EOF
-			}
-			return 0, err
-		}
-		return len(p), nil
-	}
-}
-
-func (c *ClientConn) Close() error {
-	// Cancel c.ctx BEFORE acquiring deadlineMu so any concurrent Set*Deadline
-	// observes c.ctx.Err() != nil and cannot arm a new timer after cleanup.
-	select {
-	case <-c.ctx.Done():
-	default:
-		c.cancel()
-	}
-	c.deadlineMu.Lock()
-	if c.readDeadline != nil {
-		c.readDeadline.Stop()
-		c.readDeadline = nil
-	}
-	if c.writeDeadline != nil {
-		c.writeDeadline.Stop()
-		c.writeDeadline = nil
-	}
-	c.deadlineMu.Unlock()
-	c.closer()
-	c.muReading.Lock()
-	if c.buf != nil {
-		pool.PutBuffer(c.buf)
-		c.buf = nil
-	}
-	c.muReading.Unlock()
-	return nil
-}
 func (c *ClientConn) CloseWrite() error {
 	c.muSend.Lock()
 	defer c.muSend.Unlock()
 	return c.tun.CloseSend()
-}
-
-// setDeadlineLocked updates one direction while preserving the context used by
-// pending I/O. Only an expired context needs replacing. Caller holds deadlineMu.
-func (c *ClientConn) setDeadlineLocked(slot **time.Timer, ctx *context.Context, cancel *func(), t time.Time) {
-	if *slot != nil {
-		(*slot).Stop()
-		*slot = nil
-	}
-	if c.ctx.Err() != nil {
-		return
-	}
-	if !t.IsZero() && !t.After(time.Now()) {
-		(*cancel)()
-		return
-	}
-	if (*ctx).Err() != nil {
-		*ctx, *cancel = context.WithCancel(context.Background())
-	}
-	if t.IsZero() {
-		return
-	}
-	cancelDeadline := *cancel
-	var timer *time.Timer
-	timer = time.AfterFunc(time.Until(t), func() {
-		c.deadlineMu.Lock()
-		defer c.deadlineMu.Unlock()
-		// Stop does not wait for a callback already blocked on deadlineMu.
-		// The slot identity prevents that old epoch from cancelling new I/O.
-		if *slot == timer {
-			cancelDeadline()
-		}
-	})
-	*slot = timer
-}
-
-func (c *ClientConn) SetDeadline(t time.Time) error {
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
-	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
-	return nil
-}
-
-func (c *ClientConn) SetReadDeadline(t time.Time) error {
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
-	return nil
-}
-
-func (c *ClientConn) SetWriteDeadline(t time.Time) error {
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
-	return nil
 }
 
 func (c *ClientConn) LocalAddr() net.Addr {

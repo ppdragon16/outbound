@@ -71,13 +71,13 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 
 	if option.TlsFragment {
 		t.fragmentation = true
-		minLen, maxLen, err := parseRange(option.TlsFragmentLength)
+		minLen, maxLen, err := ParseFragmentRange(option.TlsFragmentLength)
 		if err != nil {
 			return nil, err
 		}
 		t.fragmentMinLength = minLen
 		t.fragmentMaxLength = maxLen
-		minInterval, maxInterval, err := parseRange(option.TlsFragmentInterval)
+		minInterval, maxInterval, err := ParseFragmentRange(option.TlsFragmentInterval)
 		if err != nil {
 			return nil, err
 		}
@@ -135,42 +135,12 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			tlsConn = utls.Client(rc, s.tlsConfig)
 
 		case "utls":
-			if len(s.utlsConfig.NextProtos) > 0 {
-				var uConn *utls.UConn
-				if spec, specErr := utls.UTLSIdToSpec(*s.utlsID); specErr == nil {
-					for _, ext := range spec.Extensions {
-						if alpn, ok := ext.(*utls.ALPNExtension); ok {
-							alpn.AlpnProtocols = s.utlsConfig.NextProtos
-						}
-					}
-					uConn = utls.UClient(rc, s.utlsConfig.Clone(), utls.HelloCustom)
-					if err := uConn.ApplyPreset(&spec); err != nil {
-						uConn.Close()
-						rc.Close()
-						return nil, err
-					}
-				} else {
-					uConn = utls.UClient(rc, s.utlsConfig.Clone(), *s.utlsID)
-					if err := uConn.BuildHandshakeState(); err != nil {
-						uConn.Close()
-						rc.Close()
-						return nil, err
-					}
-					for _, ext := range uConn.Extensions {
-						if alpn, ok := ext.(*utls.ALPNExtension); ok {
-							alpn.AlpnProtocols = s.utlsConfig.NextProtos
-						}
-					}
-					if err := uConn.MarshalClientHello(); err != nil {
-						uConn.Close()
-						rc.Close()
-						return nil, err
-					}
-				}
-				tlsConn = uConn
-			} else {
-				tlsConn = utls.UClient(rc, s.utlsConfig.Clone(), *s.utlsID)
+			uConn, err := NewUClient(rc, s.utlsConfig.Clone(), *s.utlsID)
+			if err != nil {
+				rc.Close()
+				return nil, err
 			}
+			tlsConn = uConn
 
 		default:
 			rc.Close()

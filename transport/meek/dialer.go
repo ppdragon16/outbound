@@ -100,20 +100,20 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 	return m, nil
 }
 
+var defaultClientConfig = &config{
+	MaxWriteSize:             65536,
+	WaitSubsequentWriteMs:    10,
+	InitialPollingIntervalMs: 100,
+	MaxPollingIntervalMs:     1000,
+	MinPollingIntervalMs:     10,
+	BackoffFactor:            1.5,
+	FailedRetryIntervalMs:    1000,
+}
+
 func (m *Dialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		clientConfig := &config{
-			MaxWriteSize:             65536,
-			WaitSubsequentWriteMs:    10,
-			InitialPollingIntervalMs: 100,
-			MaxPollingIntervalMs:     1000,
-			MinPollingIntervalMs:     10,
-			BackoffFactor:            1.5,
-			FailedRetryIntervalMs:    1000,
-		}
-
-		assembler := newAssemblerClient(m.tripper, clientConfig)
+		assembler := newAssemblerClient(m.tripper, defaultClientConfig)
 		session, err := assembler.NewSession(ctx)
 		if err != nil {
 			return nil, err

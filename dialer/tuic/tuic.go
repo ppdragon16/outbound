@@ -80,16 +80,9 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 		flags |= protocol.Flags_Quic_ZeroRTT
 	}
 	// Per-link bandwidth and RTT win over the global options.
-	rxBytesPerSec := s.MaxRx
-	if rxBytesPerSec == 0 && option.BandwidthMaxRx != "" {
-		rxBytesPerSec, err = bandwidth.Parse(option.BandwidthMaxRx)
-		if err != nil {
-			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", err)
-		}
-	}
-	rtt := s.RTT
-	if rtt == 0 {
-		rtt = option.BandwidthRTT
+	rxBytesPerSec, rtt, err := dialer.ResolveQuicRx(s.MaxRx, s.RTT, option)
+	if err != nil {
+		return nil, err
 	}
 	if d, err = protocol.NewDialer("tuic", d, protocol.Header{
 		ProxyAddress:      net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
@@ -115,48 +108,33 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 // QuicV2Requested reports whether a link asks for QUIC v2 (RFC 9369) in the
 // first packet via ?quic_version=2 (or the quicv2=1 alias).
 func QuicV2Requested(q url.Values) bool {
-	v := q.Get("quic_version")
-	if v == "" {
-		v = q.Get("quic-version")
-	}
-	return v == "2" || v == "v2" || q.Get("quicv2") == "1"
+	return dialer.QuicV2Requested(q)
 }
 
 func ParseTuicURL(u string) (data *Tuic, err error) {
-	//trojan://password@server:port#escape(remarks)
+	//tuic://uuid:password@server:port#escape(remarks)
 	t, err := url.Parse(u)
 	if err != nil {
-		err = fmt.Errorf("invalid trojan format")
+		err = fmt.Errorf("invalid tuic format")
 		return
 	}
+	q := t.Query()
 	var alpn []string
-	if t.Query().Has("alpn") {
-		alpn = strings.Split(t.Query().Get("alpn"), ",")
+	if q.Has("alpn") {
+		alpn = strings.Split(q.Get("alpn"), ",")
 		for i := range alpn {
 			alpn[i] = strings.TrimSpace(alpn[i])
 		}
 	}
-	allowInsecure, _ := strconv.ParseBool(t.Query().Get("allowInsecure"))
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allow_insecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("allowinsecure"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("skipVerify"))
-	}
-	if !allowInsecure {
-		allowInsecure, _ = strconv.ParseBool(t.Query().Get("insecure"))
-	}
-	sni := t.Query().Get("peer")
+	allowInsecure := dialer.ParseAllowInsecure(q)
+	sni := q.Get("peer")
 	if sni == "" {
-		sni = t.Query().Get("sni")
+		sni = q.Get("sni")
 	}
 	if sni == "" {
 		sni = t.Hostname()
 	}
-	disableSni, _ := strconv.ParseBool(t.Query().Get("disable_sni"))
+	disableSni, _ := strconv.ParseBool(q.Get("disable_sni"))
 	if disableSni {
 		sni = ""
 		allowInsecure = true
@@ -165,16 +143,13 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
-	maxRx, err := bandwidth.FromQuery(t.Query(), "maxRx", "max_rx")
+	maxRx, err := bandwidth.FromQuery(q, "maxRx", "max_rx")
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
-	var rtt time.Duration
-	if v := t.Query().Get("rtt"); v != "" {
-		rtt, err = time.ParseDuration(v)
-		if err != nil || rtt <= 0 {
-			return nil, dialer.InvalidParameterErr
-		}
+	rtt, err := dialer.ParseRTT(q)
+	if err != nil {
+		return nil, err
 	}
 	password, _ := t.User.Password()
 	data = &Tuic{
@@ -186,14 +161,14 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 		Sni:               sni,
 		AllowInsecure:     allowInsecure,
 		DisableSni:        disableSni,
-		CongestionControl: t.Query().Get("congestion_control"),
-		QuicV2:            QuicV2Requested(t.Query()),
-		ZeroRTT:           protocol.ZeroRTTRequested(t.Query()),
-		Cwnd:              cwndFromQuery(t),
+		CongestionControl: q.Get("congestion_control"),
+		QuicV2:            dialer.QuicV2Requested(q),
+		ZeroRTT:           protocol.ZeroRTTRequested(q),
+		Cwnd:              cwndFromQuery(q),
 		MaxRx:             maxRx,
 		RTT:               rtt,
 		Alpn:              alpn,
-		UdpRelayMode:      strings.ToLower(t.Query().Get("udp_relay_mode")),
+		UdpRelayMode:      strings.ToLower(q.Get("udp_relay_mode")),
 		Protocol:          "tuic",
 	}
 	return data, nil
@@ -202,8 +177,8 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 // cwndFromQuery parses the "cwnd" query parameter. Negative values are
 // treated as unset so a malformed link degrades to the default congestion
 // controller instead of panicking downstream.
-func cwndFromQuery(u *url.URL) int {
-	cwnd, err := strconv.Atoi(u.Query().Get("cwnd"))
+func cwndFromQuery(q url.Values) int {
+	cwnd, err := strconv.Atoi(q.Get("cwnd"))
 	if err != nil || cwnd < 0 {
 		return 0
 	}

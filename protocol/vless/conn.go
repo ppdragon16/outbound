@@ -57,6 +57,7 @@ type Conn struct {
 	addonsBytes []byte
 	readWrapper netproxy.ReadWrapper
 	readLenBuf  [2]byte
+	respHdrBuf  [2]byte
 }
 
 // Unwrap returns the underlying net.Conn, allowing transport layers
@@ -395,16 +396,17 @@ func (c *Conn) ReadRespHeader() (err error) {
 }
 
 func (c *Conn) readRespHeaderCount() (consumed int, err error) {
-	buf := pool.GetBuffer(2)
-	defer pool.PutBuffer(buf)
+	buf := c.respHdrBuf[:]
 	if consumed, err = io.ReadFull(c.Conn, buf); err != nil {
 		return consumed, err
 	}
 	if buf[0] != 0 {
 		return consumed, fmt.Errorf("version %v is not supprted", buf[0])
 	}
-	if _, err = io.CopyN(io.Discard, c.Conn, int64(buf[1])); err != nil {
-		return consumed, err
+	if buf[1] > 0 {
+		if _, err = io.CopyN(io.Discard, c.Conn, int64(buf[1])); err != nil {
+			return consumed, err
+		}
 	}
 	return consumed, nil
 }

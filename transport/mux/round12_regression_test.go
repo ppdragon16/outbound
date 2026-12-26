@@ -8,19 +8,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 )
 
 func TestDeadlineNanoUnixEpochAndPreEpoch(t *testing.T) {
-	if got := deadlineNano(time.Time{}); got != 0 {
-		t.Fatalf("deadlineNano(zero) = %d, want 0", got)
+	if got := common.DeadlineUnixNano(time.Time{}); got != 0 {
+		t.Fatalf("DeadlineUnixNano(zero) = %d, want 0", got)
 	}
-	if got := deadlineNano(time.Unix(0, 0)); got == 0 {
-		t.Fatal("deadlineNano(Unix(0,0)) = 0, want non-zero expired sentinel")
+	if got := common.DeadlineUnixNano(time.Unix(0, 0)); got == 0 {
+		t.Fatal("DeadlineUnixNano(Unix(0,0)) = 0, want non-zero expired sentinel")
 	}
-	if got := deadlineNano(time.Unix(-10, 0)); got == 0 {
-		t.Fatal("deadlineNano(pre-epoch) = 0, want non-zero expired sentinel")
+	if got := common.DeadlineUnixNano(time.Unix(-10, 0)); got == 0 {
+		t.Fatal("DeadlineUnixNano(pre-epoch) = 0, want non-zero expired sentinel")
 	}
 }
 
@@ -59,12 +60,12 @@ func TestOpenStreamSkipsOccupiedIDOnWraparound(t *testing.T) {
 
 func TestDeadlineNanoOutOfRangeClamping(t *testing.T) {
 	farFuture := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineNano(farFuture); got != math.MaxInt64 {
-		t.Fatalf("deadlineNano(9999) = %d, want math.MaxInt64", got)
+	if got := common.DeadlineUnixNano(farFuture); got != math.MaxInt64 {
+		t.Fatalf("DeadlineUnixNano(9999) = %d, want math.MaxInt64", got)
 	}
 	pre1678 := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineNano(pre1678); got != 1 {
-		t.Fatalf("deadlineNano(1600) = %d, want 1", got)
+	if got := common.DeadlineUnixNano(pre1678); got != 1 {
+		t.Fatalf("DeadlineUnixNano(1600) = %d, want 1", got)
 	}
 }
 

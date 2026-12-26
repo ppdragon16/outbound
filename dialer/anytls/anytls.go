@@ -61,9 +61,10 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	if err != nil {
 		return nil, err
 	}
-	sni := u.Query().Get("peer")
+	q := u.Query()
+	sni := q.Get("peer")
 	if len(sni) == 0 {
-		sni = u.Query().Get("sni")
+		sni = q.Get("sni")
 	}
 	if len(sni) == 0 {
 		// disable the SNI
@@ -77,17 +78,17 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	// Parse idle session configuration (optional).
 	var idleCheckInterval, idleTimeout time.Duration
 	var minIdleSession *int
-	if s := u.Query().Get("idleCheckInterval"); s != "" {
+	if s := q.Get("idleCheckInterval"); s != "" {
 		idleCheckInterval, _ = time.ParseDuration(s)
 	}
-	if s := u.Query().Get("idleTimeout"); s != "" {
+	if s := q.Get("idleTimeout"); s != "" {
 		idleTimeout, _ = time.ParseDuration(s)
 	}
 	// Presence of the key is what matters: `minIdleSession=0` (or a
 	// negative value) explicitly disables the idle pool, while omitting
 	// the key keeps the default watermark. A malformed value is ignored
 	// (falls back to the default) rather than silently disabling the pool.
-	if s := u.Query().Get("minIdleSession"); s != "" {
+	if s := q.Get("minIdleSession"); s != "" {
 		if v, err := strconv.Atoi(s); err == nil {
 			minIdleSession = &v
 		}
@@ -95,7 +96,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 
 	// The session-as-conn fast path is the default; an explicit
 	// `mode=stream` opts back into the classic stream path.
-	sessionAsConn := u.Query().Get("mode") != "stream"
+	sessionAsConn := q.Get("mode") != "stream"
 
 	antls := &Anytls{
 		link:                     link,
@@ -103,7 +104,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		Auth:                     u.User.Username(),
 		Host:                     u.Host,
 		Sni:                      sni,
-		Insecure:                 u.Query().Get("insecure") == "1",
+		Insecure:                 q.Get("insecure") == "1",
 		IdleSessionCheckInterval: idleCheckInterval,
 		IdleSessionTimeout:       idleTimeout,
 		MinIdleSession:           minIdleSession,

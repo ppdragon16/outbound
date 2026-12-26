@@ -67,7 +67,7 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg Sa
 }
 
 func (c *TCPConn) releaseReadStateLocked() {
-	c.bufReader.reset()
+	c.bufReader.Reset()
 	if c.reader != nil {
 		c.reader.Release()
 		c.reader = nil
@@ -108,7 +108,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	}
 
 	// 1. Prioritize reading from buffered leftover data (zero-copy)
-	if n = c.bufReader.read(b); n > 0 {
+	if n = c.bufReader.Read(b); n > 0 {
 		return n, nil
 	}
 
@@ -191,7 +191,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			// decrypted has the same backing array (and size-class cap) as
 			// tempBuf, but len == payloadLength: filling tempBuf would make the
 			// ReusableReader hand the AEAD tag to the caller as plaintext.
-			c.bufReader.fill(decrypted, n)
+			c.bufReader.Fill(decrypted, n)
 		} else {
 			pool.PutBuffer(tempBuf)
 		}
@@ -335,24 +335,24 @@ type ReusableReader struct {
 	offset int
 }
 
-func (r *ReusableReader) fill(data []byte, consumed int) {
+func (r *ReusableReader) Fill(data []byte, consumed int) {
 	r.data = data
 	r.offset = consumed
 }
 
-func (r *ReusableReader) read(p []byte) int {
-	if r.data == nil {
+func (r *ReusableReader) Read(p []byte) int {
+	if r.offset >= len(r.data) {
 		return 0
 	}
 	n := copy(p, r.data[r.offset:])
 	r.offset += n
 	if r.offset >= len(r.data) {
-		r.reset()
+		r.Reset()
 	}
 	return n
 }
 
-func (r *ReusableReader) reset() {
+func (r *ReusableReader) Reset() {
 	if r.data != nil {
 		pool.PutBuffer(r.data)
 		r.data = nil

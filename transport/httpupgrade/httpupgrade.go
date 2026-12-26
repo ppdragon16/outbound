@@ -171,7 +171,10 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		if resp.StatusCode == http.StatusSwitchingProtocols &&
 			strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") &&
 			headerContainsToken(resp.Header.Values("Connection"), "upgrade") {
-			return netproxy.NewBufferedConn(conn, br), nil
+			if br.Buffered() > 0 {
+				return netproxy.NewBufferedConn(conn, br), nil
+			}
+			return conn, nil
 		}
 		_ = resp.Body.Close()
 		_ = conn.Close()

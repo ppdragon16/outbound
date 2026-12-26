@@ -15,13 +15,13 @@
 package coalesce
 
 import (
-	"math"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -135,39 +135,18 @@ func (c *Conn) Flush() error {
 	return err
 }
 
-// deadlineUnixNano converts a deadline to unixnano for atomic.Int64 storage
-// (0 means no deadline). Timestamps at or before the Unix epoch (including
-// pre-1678 dates where UnixNano wraps) clamp to 1 so they remain expired, and
-// far-future timestamps (>2262) clamp to math.MaxInt64 so they never wrap
-// negative and expire early.
-func deadlineUnixNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	const maxSec = math.MaxInt64 / int64(time.Second)
-	const maxNsec = math.MaxInt64 % int64(time.Second)
-	sec := t.Unix()
-	if sec <= 0 {
-		return 1
-	}
-	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
-		return math.MaxInt64
-	}
-	return t.UnixNano()
-}
-
 // SetDeadline updates the tracked write deadline for Flush and forwards the
 // full deadline to the underlying conn, so clearing deadlines via
 // SetDeadline(time.Time{}) also clears wdNano.
 func (c *Conn) SetDeadline(t time.Time) error {
-	c.wdNano.Store(deadlineUnixNano(t))
+	c.wdNano.Store(common.DeadlineUnixNano(t))
 	return c.Conn.SetDeadline(t)
 }
 
 // SetWriteDeadline records the deadline for Flush and forwards it so the
 // kernel enforces it during the flush write itself.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	c.wdNano.Store(deadlineUnixNano(t))
+	c.wdNano.Store(common.DeadlineUnixNano(t))
 	return c.Conn.SetWriteDeadline(t)
 }
 

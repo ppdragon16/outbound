@@ -79,7 +79,7 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 // WriteTo implements net.PacketConn. Thin wrapper around WriteToAddrPort.
 func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	ap, err := ToAddrPort(addr)
+	ap, err := protocol.ToAddrPort(addr)
 	if err != nil {
 		return 0, err
 	}
@@ -168,7 +168,8 @@ func (c *PacketConn) writeMetadata(metadata Metadata, p []byte) (int, error) {
 		if c.writeScratch != nil {
 			pool.PutBuffer(c.writeScratch)
 		}
-		c.writeScratch = pool.GetBuffer(need)
+		buf := pool.GetBuffer(need)
+		c.writeScratch = buf[:cap(buf)]
 	}
 	buf := SealUDP(metadata, c.writeScratch, p)
 	written, err := iout.WriteFull(c.Conn, buf)

@@ -75,17 +75,6 @@ type udpConn struct {
 	writeMu      sync.Mutex
 }
 
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
-
 func (u *udpConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	n, ap, err := u.ReadFromAddrPort(p)
 	if err != nil {
@@ -221,7 +210,7 @@ func (u *udpConn) releaseDeFraggers() {
 }
 
 func (u *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	ap, aErr := ToAddrPort(addr)
+	ap, aErr := P.ToAddrPort(addr)
 	if aErr != nil {
 		return 0, aErr
 	}

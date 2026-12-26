@@ -44,10 +44,53 @@ const maxResponseHeaderSize = 8192
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the obfs layer as a transport FIN.
 func (ho *HTTPObfs) CloseWrite() error {
-	if cw, ok := ho.Conn.(netproxy.CloseWriter); ok {
-		return cw.CloseWrite()
+	return netproxy.ForwardCloseWrite(ho.Conn)
+}
+
+// readFirstResponseLocked accumulates bytes from ho.Conn until the HTTP header
+// terminator "\r\n\r\n" arrives, returning the accumulated slice, the offset
+// of the body prefix, any trailing read error observed on the final Read, and
+// any fatal header error. Caller must hold ho.rMu.
+func (ho *HTTPObfs) readFirstResponseLocked() (orig []byte, bodyStart int, readErr error, headerErr error) {
+	for {
+		// The "\r\n\r\n"-terminated header may straddle TCP segments, and a
+		// single read can carry the complete header plus kilobytes of body.
+		// Search the joined buffer BEFORE applying the size bound so a
+		// terminator hit with trailing body is not rejected as oversized.
+		buf := pool.GetBuffer(1 << 15)
+		n, err := ho.Conn.Read(buf)
+		if n > 0 {
+			ho.headerBuf = append(ho.headerBuf, buf[:n]...)
+		}
+		pool.PutBuffer(buf)
+		if n > 0 {
+			if idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n")); idx != -1 {
+				orig = ho.headerBuf
+				ho.headerBuf = nil
+				ho.firstResponse = false
+				return orig, idx + 4, err, nil
+			}
+			if len(ho.headerBuf) > maxResponseHeaderSize {
+				ho.headerBuf = nil
+				return nil, 0, nil, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				truncated := len(ho.headerBuf) > 0
+				ho.headerBuf = nil
+				if truncated {
+					return nil, 0, nil, io.ErrUnexpectedEOF
+				}
+				return nil, 0, nil, io.EOF
+			}
+			var ne net.Error
+			if !(errors.As(err, &ne) && ne.Timeout()) {
+				ho.headerBuf = nil
+			}
+			return nil, 0, nil, err
+		}
 	}
-	return nil
 }
 
 func (ho *HTTPObfs) Read(b []byte) (int, error) {
@@ -64,59 +107,20 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 	}
 
 	if ho.firstResponse {
-		for {
-			// readFirstResponse: the "\r\n\r\n"-terminated header may straddle
-			// TCP segments, and a single read can carry the complete header
-			// plus kilobytes of body (the normal fast-relay case). Accumulate
-			// into headerBuf, search the JOINED buffer for the terminator
-			// BEFORE applying the size bound (a terminator hit is success, not
-			// an oversized header), and deliver the body bytes with the read.
-			buf := pool.GetBuffer(1 << 15)
-			n, err := ho.Conn.Read(buf)
-			if n > 0 {
-				ho.headerBuf = append(ho.headerBuf, buf[:n]...)
+		orig, bodyStart, readErr, headerErr := ho.readFirstResponseLocked()
+		if headerErr != nil {
+			return 0, headerErr
+		}
+		if body := orig[bodyStart:]; len(body) > 0 {
+			copied := copy(b, body)
+			if len(body) > copied {
+				ho.buf = orig
+				ho.offset = bodyStart + copied
 			}
-			pool.PutBuffer(buf)
-			if n > 0 {
-				idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
-				if idx != -1 {
-					orig := ho.headerBuf
-					ho.headerBuf = nil
-					ho.firstResponse = false
-					body := orig[idx+4:]
-					if len(body) > 0 {
-						copied := copy(b, body)
-						if len(body) > copied {
-							ho.buf = orig
-							ho.offset = idx + 4 + copied
-						}
-						return copied, nil
-					}
-					if err != nil {
-						return 0, err
-					}
-					break
-				}
-				if len(ho.headerBuf) > maxResponseHeaderSize {
-					ho.headerBuf = nil
-					return 0, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
-				}
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					truncated := len(ho.headerBuf) > 0
-					ho.headerBuf = nil
-					if truncated {
-						return 0, io.ErrUnexpectedEOF
-					}
-					return 0, io.EOF
-				}
-				var ne net.Error
-				if !(errors.As(err, &ne) && ne.Timeout()) {
-					ho.headerBuf = nil
-				}
-				return 0, err
-			}
+			return copied, nil
+		}
+		if readErr != nil {
+			return 0, readErr
 		}
 	}
 	return ho.Conn.Read(b)
@@ -146,69 +150,37 @@ func (ho *HTTPObfs) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 	if ho.firstResponse {
-		for {
-			buf := pool.GetBuffer(1 << 15)
-			n, err := ho.Conn.Read(buf)
-			if n > 0 {
-				ho.headerBuf = append(ho.headerBuf, buf[:n]...)
+		orig, bodyStart, readErr, headerErr := ho.readFirstResponseLocked()
+		if headerErr != nil {
+			ho.rMu.Unlock()
+			if errors.Is(headerErr, io.EOF) {
+				return total, nil
 			}
-			pool.PutBuffer(buf)
-			if n > 0 {
-				idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n"))
-				if idx != -1 {
-					orig := ho.headerBuf
-					ho.headerBuf = nil
-					ho.firstResponse = false
-					body := orig[idx+4:]
-					if len(body) > 0 {
-						nw, werr := w.Write(body)
-						total += int64(nw)
-						if nw < len(body) {
-							ho.buf = orig
-							ho.offset = idx + 4 + nw
-							ho.rMu.Unlock()
-							if werr != nil {
-								return total, werr
-							}
-							return total, io.ErrShortWrite
-						}
-						if werr != nil {
-							ho.rMu.Unlock()
-							return total, werr
-						}
-					}
-					if err != nil {
-						ho.rMu.Unlock()
-						if errors.Is(err, io.EOF) {
-							return total, nil
-						}
-						return total, err
-					}
-					break
-				}
-				if len(ho.headerBuf) > maxResponseHeaderSize {
-					ho.headerBuf = nil
-					ho.rMu.Unlock()
-					return total, fmt.Errorf("simple-obfs http: response header exceeds %d bytes", maxResponseHeaderSize)
-				}
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					truncated := len(ho.headerBuf) > 0
-					ho.headerBuf = nil
-					ho.rMu.Unlock()
-					if truncated {
-						return total, io.ErrUnexpectedEOF
-					}
-					return total, nil
-				}
-				var ne net.Error
-				if !(errors.As(err, &ne) && ne.Timeout()) {
-					ho.headerBuf = nil
-				}
+			return total, headerErr
+		}
+		if body := orig[bodyStart:]; len(body) > 0 {
+			nw, werr := w.Write(body)
+			total += int64(nw)
+			if nw < len(body) {
+				ho.buf = orig
+				ho.offset = bodyStart + nw
 				ho.rMu.Unlock()
-				return total, err
+				if werr != nil {
+					return total, werr
+				}
+				return total, io.ErrShortWrite
 			}
+			if werr != nil {
+				ho.rMu.Unlock()
+				return total, werr
+			}
+		}
+		if readErr != nil {
+			ho.rMu.Unlock()
+			if errors.Is(readErr, io.EOF) {
+				return total, nil
+			}
+			return total, readErr
 		}
 	}
 	ho.rMu.Unlock()

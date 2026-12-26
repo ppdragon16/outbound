@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"net"
 	"time"
 
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -24,7 +23,6 @@ import (
 const (
 	minBps = 65536 // 64 kbps
 
-	invalidPacketNumber            = -1
 	initialCongestionWindowPackets = 32
 
 	// Constants based on TCP defaults.
@@ -266,7 +264,7 @@ func newBbrSender(
 		sampler:                      newBandwidthSampler(roundTripCount(bandwidthWindowSize)),
 		lastSentPacket:               invalidPacketNumber,
 		currentRoundTripEnd:          invalidPacketNumber,
-		maxBandwidth:                 NewWindowedFilter(roundTripCount(bandwidthWindowSize), MaxFilter[Bandwidth]),
+		maxBandwidth:                 common.NewWindowedFilter(roundTripCount(bandwidthWindowSize), common.MaxFilter[Bandwidth]),
 		congestionWindow:             initialCongestionWindow,
 		initialCongestionWindow:      initialCongestionWindow,
 		maxCongestionWindow:          initialMaxCongestionWindow,
@@ -945,18 +943,4 @@ func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.B
 		return math.MaxInt64
 	}
 	return congestion.ByteCount(q)
-}
-
-func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {
-	// If this is not a UDP address, we don't know anything about the MTU.
-	// Use the minimum size of an Initial packet as the max packet size.
-	if udpAddr, ok := addr.(*net.UDPAddr); ok {
-		if udpAddr.IP.To4() != nil {
-			return congestion.InitialPacketSizeIPv4
-		} else {
-			return congestion.InitialPacketSizeIPv6
-		}
-	} else {
-		return congestion.MinInitialPacketSize
-	}
 }

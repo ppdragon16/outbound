@@ -11,17 +11,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
-
 func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	n, ap, err := c.ReadFromAddrPort(p)
 	if err != nil {

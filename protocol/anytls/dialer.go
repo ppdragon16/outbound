@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,14 +184,11 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
 	// Validate address before checking out a session so invalid inputs cannot
 	// leak a pooled session or open an orphaned stream.
-	_, port, err := net.SplitHostPort(addr)
+	ap, err := netip.ParseAddrPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := netip.ParseAddrPort(addr); err != nil {
-		return nil, err
-	}
-	target := net.JoinHostPort("sp.v2.udp-over-tcp.arpa", port)
+	target := net.JoinHostPort("sp.v2.udp-over-tcp.arpa", strconv.Itoa(int(ap.Port())))
 
 	// UDP always runs on the classic stream path: packet streams rely on
 	// the run() dispatch loop for fan-in. In session-as-conn mode the

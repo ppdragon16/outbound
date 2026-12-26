@@ -351,40 +351,41 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 	if err != nil {
 		return nil, err
 	}
+	q := u.Query()
 	data = &V2Ray{
 		Ps:            u.Fragment,
 		Add:           u.Hostname(),
 		Port:          FlexibleString(u.Port()),
 		ID:            u.User.Username(),
-		Net:           u.Query().Get("type"),
-		Type:          u.Query().Get("headerType"),
-		Host:          u.Query().Get("host"),
-		SNI:           u.Query().Get("sni"),
-		Path:          u.Query().Get("path"),
-		TLS:           u.Query().Get("security"),
-		Flow:          u.Query().Get("flow"),
-		Encryption:    u.Query().Get("encryption"),
-		Stls:          u.Query().Get("stls"),
-		StlsPass:      u.Query().Get("stlspass"),
-		StlsSni:       u.Query().Get("stlsni"),
-		Alpn:          u.Query().Get("alpn"),
-		AllowInsecure: FlexibleBool(parseAllowInsecure(u.Query())),
-		Fingerprint:   u.Query().Get("fp"),
-		PublicKey:     u.Query().Get("pbk"),
-		ShortId:       u.Query().Get("sid"),
-		SpiderX:       u.Query().Get("spx"),
+		Net:           q.Get("type"),
+		Type:          q.Get("headerType"),
+		Host:          q.Get("host"),
+		SNI:           q.Get("sni"),
+		Path:          q.Get("path"),
+		TLS:           q.Get("security"),
+		Flow:          q.Get("flow"),
+		Encryption:    q.Get("encryption"),
+		Stls:          q.Get("stls"),
+		StlsPass:      q.Get("stlspass"),
+		StlsSni:       q.Get("stlsni"),
+		Alpn:          q.Get("alpn"),
+		AllowInsecure: FlexibleBool(dialer.ParseAllowInsecure(q)),
+		Fingerprint:   q.Get("fp"),
+		PublicKey:     q.Get("pbk"),
+		ShortId:       q.Get("sid"),
+		SpiderX:       q.Get("spx"),
 		V:             "2",
 		Protocol:      "vless",
 	}
-	data.Mux = parseFlexibleBool(u.Query().Get("mux"))
+	data.Mux = parseFlexibleBool(q.Get("mux"))
 	if !data.Mux {
-		data.Mux = parseFlexibleBool(u.Query().Get("multiplex"))
+		data.Mux = parseFlexibleBool(q.Get("multiplex"))
 	}
-	data.Smux = parseFlexibleBool(u.Query().Get("smux"))
-	data.MuxConcurrency = parseFlexibleInt(u.Query().Get("mux_concurrency"))
-	data.MuxIdleTimeout = parseFlexibleInt(u.Query().Get("mux_idle_timeout"))
-	data.MuxMinSpare = parseFlexibleInt(u.Query().Get("mux_min_spare"))
-	data.MuxMaxDialing = parseFlexibleInt(u.Query().Get("mux_max_dialing"))
+	data.Smux = parseFlexibleBool(q.Get("smux"))
+	data.MuxConcurrency = parseFlexibleInt(q.Get("mux_concurrency"))
+	data.MuxIdleTimeout = parseFlexibleInt(q.Get("mux_idle_timeout"))
+	data.MuxMinSpare = parseFlexibleInt(q.Get("mux_min_spare"))
+	data.MuxMaxDialing = parseFlexibleInt(q.Get("mux_max_dialing"))
 	if data.Net == "" {
 		data.Net = "tcp"
 	}
@@ -392,10 +393,10 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 	// cannot be trusted: "GRPC"/"MEEK" used to fall through and lose the
 	// service name / url they carry.
 	if strings.EqualFold(data.Net, "grpc") {
-		data.Path = u.Query().Get("serviceName")
+		data.Path = q.Get("serviceName")
 	}
 	if strings.EqualFold(data.Net, "meek") {
-		data.Path = u.Query().Get("url")
+		data.Path = q.Get("url")
 	}
 	if data.Type == "" {
 		data.Type = "none"
@@ -404,7 +405,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		data.TLS = "none"
 	}
 	if strings.EqualFold(data.Net, "mkcp") || strings.EqualFold(data.Net, "kcp") {
-		data.Path = u.Query().Get("seed")
+		data.Path = q.Get("seed")
 	}
 	return data, nil
 }
@@ -468,7 +469,7 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			Aid:           FlexibleString(aid),
 			TLS:           map[string]string{"1": "tls"}[q.Get("tls")],
 			SNI:           sni,
-			AllowInsecure: FlexibleBool(parseAllowInsecure(q)),
+			AllowInsecure: FlexibleBool(dialer.ParseAllowInsecure(q)),
 		}
 		info.Mux = parseFlexibleBool(q.Get("mux"))
 		if !info.Mux {
@@ -498,20 +499,6 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 	}
 	info.Protocol = "vmess"
 	return &info, nil
-}
-
-func parseAllowInsecure(q url.Values) bool {
-	insecure, _ := strconv.ParseBool(q.Get("allowInsecure"))
-	if !insecure {
-		insecure, _ = strconv.ParseBool(q.Get("allow_insecure"))
-	}
-	if !insecure {
-		insecure, _ = strconv.ParseBool(q.Get("insecure"))
-	}
-	if !insecure {
-		insecure, _ = strconv.ParseBool(q.Get("skipVerify"))
-	}
-	return insecure
 }
 
 func (s *V2Ray) ExportToURL() string {

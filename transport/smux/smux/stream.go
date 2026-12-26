@@ -25,12 +25,12 @@ package smux
 import (
 	"encoding/binary"
 	"io"
-	"math"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -806,7 +806,7 @@ func (s *stream) GetDieCh() <-chan struct{} {
 // net.Conn.SetReadDeadline.
 // A zero time value disables the deadline.
 func (s *stream) SetReadDeadline(t time.Time) error {
-	s.readDeadline.Store(deadlineUnixNano(t))
+	s.readDeadline.Store(common.DeadlineUnixNano(t))
 	s.wakeupReader()
 	return nil
 }
@@ -815,7 +815,7 @@ func (s *stream) SetReadDeadline(t time.Time) error {
 // net.Conn.SetWriteDeadline.
 // A zero time value disables the deadline.
 func (s *stream) SetWriteDeadline(t time.Time) error {
-	s.writeDeadline.Store(deadlineUnixNano(t))
+	s.writeDeadline.Store(common.DeadlineUnixNano(t))
 	s.wakeupWriter()
 	return nil
 }
@@ -831,27 +831,6 @@ func (s *stream) SetDeadline(t time.Time) error {
 		return err
 	}
 	return nil
-}
-
-// deadlineUnixNano converts a net.Conn deadline to unixnano for atomic.Int64
-// storage. A zero time (deadline disabled) maps to 0; timestamps at or before
-// the Unix epoch (including pre-1678 dates where UnixNano wraps) clamp to 1 so
-// they remain expired, and far-future timestamps beyond int64 unixnano range
-// (>2262) clamp to math.MaxInt64 so they never wrap negative and expire early.
-func deadlineUnixNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	const maxSec = math.MaxInt64 / int64(time.Second)
-	const maxNsec = math.MaxInt64 % int64(time.Second)
-	sec := t.Unix()
-	if sec <= 0 {
-		return 1
-	}
-	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
-		return math.MaxInt64
-	}
-	return t.UnixNano()
 }
 
 // session closes

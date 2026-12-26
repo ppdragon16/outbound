@@ -1,8 +1,6 @@
-package bbrv3
+package common
 
-import (
-	"golang.org/x/exp/constraints"
-)
+import "cmp"
 
 // Implements Kathleen Nichols' algorithm for tracking the minimum (or maximum)
 // estimate of a stream of samples over some fixed time interval. (E.g.,
@@ -35,13 +33,15 @@ type WindowedFilterValue interface {
 }
 
 type WindowedFilterTime interface {
-	constraints.Integer | constraints.Float
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
+		~float32 | ~float64
 }
 
 type WindowedFilter[V WindowedFilterValue, T WindowedFilterTime] struct {
 	// Time length of window.
 	windowLength T
-	estimates    []entry[V, T]
+	estimates    [3]entry[V, T]
 	comparator   func(V, V) int
 }
 
@@ -50,32 +50,19 @@ type entry[V WindowedFilterValue, T WindowedFilterTime] struct {
 	time   T
 }
 
-// Compares two values and returns true if the first is greater than or equal
-// to the second.
-func MaxFilter[O constraints.Ordered](a, b O) int {
-	if a > b {
-		return 1
-	} else if a < b {
-		return -1
-	}
-	return 0
+// MaxFilter compares two values and returns positive if a > b, negative if a < b, 0 if equal.
+func MaxFilter[O cmp.Ordered](a, b O) int {
+	return cmp.Compare(a, b)
 }
 
-// Compares two values and returns true if the first is less than or equal
-// to the second.
-func MinFilter[O constraints.Ordered](a, b O) int {
-	if a < b {
-		return 1
-	} else if a > b {
-		return -1
-	}
-	return 0
+// MinFilter compares two values and returns positive if a < b, negative if a > b, 0 if equal.
+func MinFilter[O cmp.Ordered](a, b O) int {
+	return cmp.Compare(b, a)
 }
 
 func NewWindowedFilter[V WindowedFilterValue, T WindowedFilterTime](windowLength T, comparator func(V, V) int) *WindowedFilter[V, T] {
 	return &WindowedFilter[V, T]{
 		windowLength: windowLength,
-		estimates:    make([]entry[V, T], 3),
 		comparator:   comparator,
 	}
 }
@@ -102,7 +89,8 @@ func (f *WindowedFilter[V, T]) GetThirdBest() V {
 func (f *WindowedFilter[V, T]) Update(newSample V, newTime T) {
 	// Reset all estimates if they have not yet been initialized, if new sample
 	// is a new best, or if the newest recorded estimate is too old.
-	if f.comparator(f.estimates[0].sample, *new(V)) == 0 ||
+	var zero V
+	if f.comparator(f.estimates[0].sample, zero) == 0 ||
 		f.comparator(newSample, f.estimates[0].sample) >= 0 ||
 		newTime-f.estimates[2].time > f.windowLength {
 		f.Reset(newSample, newTime)
@@ -158,5 +146,5 @@ func (f *WindowedFilter[V, T]) Reset(newSample V, newTime T) {
 }
 
 func (f *WindowedFilter[V, T]) Clear() {
-	f.estimates = make([]entry[V, T], 3)
+	f.estimates = [3]entry[V, T]{}
 }

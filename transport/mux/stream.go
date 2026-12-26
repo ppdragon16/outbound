@@ -3,12 +3,12 @@ package mux
 import (
 	"encoding/binary"
 	"io"
-	"math"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -52,27 +52,6 @@ type stream struct {
 	readTimer     *time.Timer
 	readTimerMu   sync.Mutex
 	writeDeadline atomic.Int64 // unix nano, 0 = none
-}
-
-// deadlineNano converts a time.Time to unix nano (0 means no deadline).
-// Timestamps at or before the Unix epoch (including pre-1678 dates where
-// UnixNano wraps) clamp to 1 so they stay expired, and far-future timestamps
-// beyond int64 unixnano range (>2262) clamp to math.MaxInt64 so they never
-// wrap negative and expire early.
-func deadlineNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	const maxSec = math.MaxInt64 / int64(time.Second)
-	const maxNsec = math.MaxInt64 % int64(time.Second)
-	sec := t.Unix()
-	if sec <= 0 {
-		return 1
-	}
-	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
-		return math.MaxInt64
-	}
-	return t.UnixNano()
 }
 
 // errTimeout implements net.Error with Timeout()=true.
@@ -323,20 +302,12 @@ func (st *stream) Write(b []byte) (n int, err error) {
 
 func (st *stream) Close() error {
 	if st.closed.CompareAndSwap(false, true) {
-		st.clearReadTimer()
 		st.session.removeStream(st.id)
-		st.closeRemote()
 
 		// Drain queue and set readErr BEFORE writeEnd so session.run() blocked
 		// in readData (backpressure) unblocks immediately instead of stalling
 		// all other streams while writeEnd waits on the underlying TCP conn.
-		st.readMu.Lock()
-		if st.readErr == nil {
-			st.readErr = net.ErrClosed
-		}
-		st.drainQueue()
-		st.readCond.Broadcast()
-		st.readMu.Unlock()
+		st.terminate()
 
 		if st.finSent.CompareAndSwap(false, true) {
 			_ = st.session.writeEnd(st.id)
@@ -426,6 +397,6 @@ func (st *stream) readTimerCallback() {
 }
 
 func (st *stream) SetWriteDeadline(t time.Time) error {
-	st.writeDeadline.Store(deadlineNano(t))
+	st.writeDeadline.Store(common.DeadlineUnixNano(t))
 	return nil
 }

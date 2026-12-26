@@ -168,7 +168,6 @@ func EncryptReqHeaderFromPool(instruction []byte, cmdKey []byte) ([]byte, error)
 		pool.PutBuffer(buf)
 		return nil, err
 	}
-	copy(buf[42:], instruction) // 16+2+16+8
 	gcm.Seal(buf[42:42], KDF(cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), eAuthID, connectionNonce)[:12], instruction, eAuthID)
 
 	return buf, nil

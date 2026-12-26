@@ -12,15 +12,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
 
 const (
-	chunkRingSize      = 16
-	maxChunkRingSize   = 512
-	maxCoalescedBytes  = 128 << 10
+	chunkRingSize     = 16
+	maxChunkRingSize  = 512
+	maxCoalescedBytes = 128 << 10
 )
 
 // chunkRing is a bounded growable ring buffer of pool-backed []byte chunks.
@@ -506,24 +508,8 @@ func (c *stream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func deadlineUnixNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	const maxSec = math.MaxInt64 / int64(time.Second)
-	const maxNsec = math.MaxInt64 % int64(time.Second)
-	sec := t.Unix()
-	if sec < 0 || (sec == 0 && t.Nanosecond() <= 0) {
-		return 1
-	}
-	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
-		return math.MaxInt64
-	}
-	return t.UnixNano()
-}
-
 func (c *stream) SetWriteDeadline(t time.Time) error {
-	c.writeDeadline.Store(deadlineUnixNano(t))
+	c.writeDeadline.Store(common.DeadlineUnixNano(t))
 	if c.session != nil {
 		return c.session.updateActiveStreamWriteDeadline(c.id, t)
 	}
@@ -621,19 +607,8 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	return n, ps.addr, nil
 }
 
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
-
 func (ps *packetStream) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	ap, err := ToAddrPort(addr)
+	ap, err := protocol.ToAddrPort(addr)
 	if err != nil {
 		return 0, err
 	}

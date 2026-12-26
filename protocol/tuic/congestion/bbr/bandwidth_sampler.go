@@ -5,6 +5,7 @@ import (
 	"math/bits"
 	"time"
 
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion/common"
 	"github.com/daeuniverse/quic-go/congestion"
 )
 
@@ -119,7 +120,7 @@ type maxAckHeightTracker struct {
 
 func newMaxAckHeightTracker(windowLength roundTripCount) *maxAckHeightTracker {
 	return &maxAckHeightTracker{
-		maxAckHeightFilter:               NewWindowedFilter(windowLength, maxExtraAckedEventFunc),
+		maxAckHeightFilter:               common.NewWindowedFilter(windowLength, maxExtraAckedEventFunc),
 		lastSentPacketNumberBeforeEpoch:  invalidPacketNumber,
 		ackAggregationBandwidthThreshold: 1.0,
 	}
@@ -499,7 +500,7 @@ func (b *bandwidthSampler) toRelNs(t time.Time) int64 {
 func newBandwidthSampler(maxAckHeightTrackerWindowLength roundTripCount) *bandwidthSampler {
 	b := &bandwidthSampler{
 		maxAckHeightTracker:       newMaxAckHeightTracker(maxAckHeightTrackerWindowLength),
-		connectionStateMap:        newPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize),
+		connectionStateMap:        common.NewPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize),
 		lastSentPacket:            invalidPacketNumber,
 		lastAckedPacket:           invalidPacketNumber,
 		endOfAppLimitedPhase:      invalidPacketNumber,

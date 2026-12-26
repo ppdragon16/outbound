@@ -1,4 +1,4 @@
-package bbrv3
+package common
 
 import "time"
 

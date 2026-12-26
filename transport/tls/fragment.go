@@ -12,7 +12,8 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
-func parseRange(str string) (min, max int64, err error) {
+// ParseFragmentRange parses a "min-max" non-negative integer range string.
+func ParseFragmentRange(str string) (min, max int64, err error) {
 	stringArr := strings.Split(str, "-")
 	if len(stringArr) != 2 {
 		return 0, 0, fmt.Errorf("invalid range: %s", str)

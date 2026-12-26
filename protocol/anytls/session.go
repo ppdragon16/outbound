@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"runtime/debug"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +46,6 @@ type session struct {
 	padding     *atomic.Pointer[paddingFactory]
 	sendPadding bool
 	pktCounter  atomic.Uint32
-	peerVersion byte
 
 	seq             uint64
 	sid             atomic.Uint32
@@ -316,16 +314,9 @@ func (s *session) run() error {
 			}
 		case cmdServerSettings:
 			if length > 0 {
-				buffer := pool.GetBuffer(length)
-				if _, err := io.ReadFull(r, buffer); err != nil {
-					pool.PutBuffer(buffer)
+				if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
 					return err
 				}
-				m := stringMapFromBytes(buffer)
-				if v, err := strconv.Atoi(m["v"]); err == nil {
-					s.peerVersion = byte(v)
-				}
-				pool.PutBuffer(buffer)
 			}
 		case cmdHeartRequest:
 			frame := newFrame(cmdHeartResponse, sid)

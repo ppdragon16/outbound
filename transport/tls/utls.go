@@ -2,6 +2,7 @@ package tls
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -104,4 +105,42 @@ func FingerprintUserAgent(name string) string {
 		id = nil
 	}
 	return ua.UserAgent(id)
+}
+
+// NewUClient wraps conn in a uTLS client impersonating id, rewriting any preset
+// ALPN extension to match cfg.NextProtos when cfg.NextProtos is non-empty. On
+// error, uConn is closed before returning so pooled ClientHello buffers cannot
+// leak. Caller owns cfg (clone before passing if shared).
+func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
+	if cfg == nil || len(cfg.NextProtos) == 0 {
+		return utls.UClient(conn, cfg, id), nil
+	}
+	if spec, specErr := utls.UTLSIdToSpec(id); specErr == nil {
+		for _, ext := range spec.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = cfg.NextProtos
+			}
+		}
+		uConn := utls.UClient(conn, cfg, utls.HelloCustom)
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			_ = uConn.Close()
+			return nil, err
+		}
+		return uConn, nil
+	}
+	uConn := utls.UClient(conn, cfg, id)
+	if err := uConn.BuildHandshakeState(); err != nil {
+		_ = uConn.Close()
+		return nil, err
+	}
+	for _, ext := range uConn.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = cfg.NextProtos
+		}
+	}
+	if err := uConn.MarshalClientHello(); err != nil {
+		_ = uConn.Close()
+		return nil, err
+	}
+	return uConn, nil
 }

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/common"
 )
 
 func TestSessionConcurrentNewStreamSettingsFirstAndUniqueSID(t *testing.T) {
@@ -99,13 +101,13 @@ func TestSessionConcurrentNewStreamSettingsFirstAndUniqueSID(t *testing.T) {
 }
 
 func TestStreamWriteDeadlineClamping(t *testing.T) {
-	if got := deadlineUnixNano(time.Time{}); got != 0 {
+	if got := common.DeadlineUnixNano(time.Time{}); got != 0 {
 		t.Fatalf("zero time = %d, want 0", got)
 	}
-	if got := deadlineUnixNano(time.Unix(-100, 0)); got != 1 {
+	if got := common.DeadlineUnixNano(time.Unix(-100, 0)); got != 1 {
 		t.Fatalf("pre-epoch time = %d, want 1", got)
 	}
-	if got := deadlineUnixNano(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)); got != math.MaxInt64 {
+	if got := common.DeadlineUnixNano(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)); got != math.MaxInt64 {
 		t.Fatalf("far-future time = %d, want MaxInt64", got)
 	}
 }

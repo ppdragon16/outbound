@@ -66,8 +66,9 @@ type TCPConn struct {
 	readClosed atomic.Bool
 
 	reader         *iout.AdaptiveReader
-	bufReader      ReusableReader
+	bufReader      shadowsocks.ReusableReader
 	lenReadBuf     [32]byte
+	respHdrBuf     [64]byte // max: Fixed(11) + Salt(32) + Tag(16) = 59 bytes
 	chunkLengthBuf [2]byte
 
 	bloom *disk_bloom.FilterGroup
@@ -95,7 +96,7 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 }
 
 func (c *TCPConn) releaseReadStateLocked() {
-	c.bufReader.reset()
+	c.bufReader.Reset()
 	if c.reader != nil {
 		c.reader.Release()
 		c.reader = nil
@@ -135,7 +136,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 
-	if n = c.bufReader.read(b); n > 0 {
+	if n = c.bufReader.Read(b); n > 0 {
 		return n, nil
 	}
 
@@ -148,11 +149,9 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	nonceRead := c.nonceRead[:]
 	for {
 		if !c.onceRead {
-			headerBuf := pool.GetBuffer(128) // Enough space for: Salt(32) + Header(11+32+16)
-			salt := headerBuf[:c.cipherConf.SaltLen]
+			salt := c.respHdrBuf[:c.cipherConf.SaltLen]
 			n, err = io.ReadFull(c.reader, salt)
 			if err != nil {
-				pool.PutBuffer(headerBuf)
 				return 0, err
 			}
 			var saltCopy [32]byte
@@ -160,20 +159,17 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			copy(saltSaved, salt)
 			c.cipherRead, err = CreateCipher(c.uPSK, salt, c.cipherConf)
 			if err != nil {
-				pool.PutBuffer(headerBuf)
 				return 0, oops.Wrapf(err, "fail to initiate cipher")
 			}
 
 			// Fixed Header + Server Salt
 			hLen := 11 + c.cipherConf.SaltLen + c.cipherConf.TagLen
-			headerRaw := headerBuf[:hLen]
+			headerRaw := c.respHdrBuf[:hLen]
 			if _, err := io.ReadFull(c.reader, headerRaw); err != nil {
-				pool.PutBuffer(headerBuf)
 				return 0, err
 			}
 			header, err := c.cipherRead.Open(headerRaw[:0], nonceRead, headerRaw, nil)
 			if err != nil {
-				pool.PutBuffer(headerBuf)
 				return 0, protocol.ErrFailAuth
 			}
 			common.BytesIncLittleEndian(nonceRead)
@@ -184,19 +180,16 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			offset += 8
 
 			if typ != HeaderTypeServerStream {
-				pool.PutBuffer(headerBuf)
 				return 0, fmt.Errorf("received unexpected header type: %d", typ)
 			}
 
 			if !timestampInWindow(timestamp, time.Now()) {
-				pool.PutBuffer(headerBuf)
 				return 0, protocol.ErrReplayAttack
 			}
 
 			// TODO: 不应该使用 bloom filter
 			if c.bloom != nil {
 				if c.bloom.ExistOrAdd(saltSaved) {
-					pool.PutBuffer(headerBuf)
 					return 0, protocol.ErrReplayAttack
 				}
 			}
@@ -211,7 +204,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 				bytes.Equal(sent, header[offset:offset+c.cipherConf.SaltLen])
 			c.saltMu.RUnlock()
 			if !matched {
-				pool.PutBuffer(headerBuf)
 				return 0, protocol.ErrFailAuth
 			}
 
@@ -219,7 +211,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			offset += c.cipherConf.SaltLen
 
 			payloadLength = int(binary.BigEndian.Uint16(header[offset : offset+2]))
-			pool.PutBuffer(headerBuf)
 
 			c.onceRead = true
 		} else {
@@ -277,7 +268,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 		n = copy(b, decrypted)
 		if len(decrypted) > n {
-			c.bufReader.fill(decrypted, n)
+			c.bufReader.Fill(decrypted, n)
 		} else {
 			pool.PutBuffer(payload)
 		}
@@ -456,35 +447,4 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		c.onceWrite = true
 	}
 	return n, nil
-}
-
-type ReusableReader struct {
-	data   []byte
-	offset int
-}
-
-func (r *ReusableReader) fill(data []byte, offset int) {
-	r.data = data
-	r.offset = offset
-}
-
-func (r *ReusableReader) read(p []byte) int {
-	dataLen := len(r.data)
-	if r.offset >= dataLen {
-		return 0
-	}
-	n := copy(p, r.data[r.offset:])
-	r.offset += n
-	if r.offset >= dataLen {
-		r.reset()
-	}
-	return n
-}
-
-func (r *ReusableReader) reset() {
-	if r.data != nil {
-		pool.PutBuffer(r.data)
-		r.data = nil
-	}
-	r.offset = 0
 }

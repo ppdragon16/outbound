@@ -1,4 +1,4 @@
-package bbr
+package common
 
 // A RingBuffer is a ring buffer.
 // It acts as a heap that doesn't cause any allocations.

@@ -13,30 +13,21 @@ import (
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 type PacketConn struct {
 	*Conn
-	readMu  sync.Mutex
-	network string
-	addr    string
+	readMu      sync.Mutex
+	readScratch [6]byte // embedded to avoid per-packet stack-array escape through io.ReadFull
+	network     string
+	addr        string
 }
 
 type stringAddr string
 
 func (s stringAddr) Network() string { return "udp" }
 func (s stringAddr) String() string  { return string(s) }
-
-func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch v := addr.(type) {
-	case *net.UDPAddr:
-		return v.AddrPort(), nil
-	case *net.TCPAddr:
-		return v.AddrPort(), nil
-	default:
-		return netip.ParseAddrPort(addr.String())
-	}
-}
 
 func (c *PacketConn) Read(b []byte) (n int, err error) {
 	switch c.network {
@@ -81,22 +72,22 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 	defer c.readMu.Unlock()
 	// Loop rather than recurse: a stream of KeepAlive or option-less frames
 	// would otherwise grow the stack unboundedly.
-	var frameLengthBytes [2]byte
-	var frameHeaderBytes [4]byte
+	frameLengthBytes := c.readScratch[:2]
+	frameHeaderBytes := c.readScratch[2:6]
 	for {
 		addr = netip.AddrPort{}
 
 		// Read frame length (2 bytes)
-		if _, err = io.ReadFull(c.Conn, frameLengthBytes[:]); err != nil {
+		if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
-		frameLength := binary.BigEndian.Uint16(frameLengthBytes[:])
+		frameLength := binary.BigEndian.Uint16(frameLengthBytes)
 		if frameLength < 4 {
 			return 0, netip.AddrPort{}, fmt.Errorf("invalid vision packet frame length: %d", frameLength)
 		}
 
 		// Read frame header (4 bytes)
-		if _, err = io.ReadFull(c.Conn, frameHeaderBytes[:]); err != nil {
+		if _, err = io.ReadFull(c.Conn, frameHeaderBytes); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
 
@@ -129,11 +120,10 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 				}
 			}
 			if frameHeaderBytes[3]&1 == 1 {
-				var padLenBytes [2]byte
-				if _, err = io.ReadFull(c.Conn, padLenBytes[:]); err != nil {
+				if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
 					return 0, netip.AddrPort{}, err
 				}
-				padLen := binary.BigEndian.Uint16(padLenBytes[:])
+				padLen := binary.BigEndian.Uint16(frameLengthBytes)
 				if padLen > 0 {
 					if _, err = io.CopyN(io.Discard, c.Conn, int64(padLen)); err != nil {
 						return 0, netip.AddrPort{}, err
@@ -151,11 +141,10 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 	}
 
 	// Read length and payload
-	var lengthBytes [2]byte
-	if _, err = io.ReadFull(c.Conn, lengthBytes[:]); err != nil {
+	if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	length := binary.BigEndian.Uint16(lengthBytes[:])
+	length := binary.BigEndian.Uint16(frameLengthBytes)
 
 	// Compare in int: casting len(p) to uint16 wraps any buffer of 65536
 	// bytes (dae's full-range DNS forward buffer, and the pool's largest
@@ -192,7 +181,7 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 // |   Data Length (2B)     |      Payload          |
 // +------------------------+------------------------+
 func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	ap, aErr := ToAddrPort(addr)
+	ap, aErr := protocol.ToAddrPort(addr)
 	if aErr != nil {
 		return 0, aErr
 	}

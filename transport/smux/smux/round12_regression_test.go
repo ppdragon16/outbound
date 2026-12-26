@@ -6,14 +6,16 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/common"
 )
 
 func TestDeadlineUnixEpochImmediatelyTimesOut(t *testing.T) {
-	if got := deadlineUnixNano(time.Unix(0, 0)); got == 0 {
-		t.Fatal("deadlineUnixNano(Unix(0,0)) = 0, want non-zero")
+	if got := common.DeadlineUnixNano(time.Unix(0, 0)); got == 0 {
+		t.Fatal("DeadlineUnixNano(Unix(0,0)) = 0, want non-zero")
 	}
-	if got := deadlineUnixNano(time.Unix(-5, 0)); got == 0 {
-		t.Fatal("deadlineUnixNano(pre-epoch) = 0, want non-zero")
+	if got := common.DeadlineUnixNano(time.Unix(-5, 0)); got == 0 {
+		t.Fatal("DeadlineUnixNano(pre-epoch) = 0, want non-zero")
 	}
 
 	c1, c2 := net.Pipe()
@@ -51,12 +53,12 @@ func TestDeadlineUnixEpochImmediatelyTimesOut(t *testing.T) {
 
 func TestDeadlineUnixNanoOutOfRangeClamping(t *testing.T) {
 	farFuture := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineUnixNano(farFuture); got != math.MaxInt64 {
-		t.Fatalf("deadlineUnixNano(9999) = %d, want math.MaxInt64", got)
+	if got := common.DeadlineUnixNano(farFuture); got != math.MaxInt64 {
+		t.Fatalf("DeadlineUnixNano(9999) = %d, want math.MaxInt64", got)
 	}
 	pre1678 := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := deadlineUnixNano(pre1678); got != 1 {
-		t.Fatalf("deadlineUnixNano(1600) = %d, want 1", got)
+	if got := common.DeadlineUnixNano(pre1678); got != 1 {
+		t.Fatalf("DeadlineUnixNano(1600) = %d, want 1", got)
 	}
 
 	c1, c2 := net.Pipe()

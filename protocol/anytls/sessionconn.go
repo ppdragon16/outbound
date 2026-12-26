@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -321,17 +320,9 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 			// padding, never corruption.
 		case cmdServerSettings:
 			if length > 0 {
-				buf := pool.GetBuffer(length)
-				_, err := io.ReadFull(c.conn, buf)
-				if err != nil {
-					pool.PutBuffer(buf)
+				if _, err := io.CopyN(io.Discard, c.conn, int64(length)); err != nil {
 					return 0, err
 				}
-				m := stringMapFromBytes(buf)
-				if v, err := strconv.Atoi(m["v"]); err == nil {
-					c.peerVersion = byte(v)
-				}
-				pool.PutBuffer(buf)
 			}
 		default:
 			return c.fatal(fmt.Errorf("anytls: invalid cmd: %d", cmd))

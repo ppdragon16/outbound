@@ -1,14 +1,15 @@
-package bbr
+package common
 
 import (
 	"math"
+	"net"
 	"time"
 
 	"github.com/daeuniverse/quic-go/congestion"
 )
 
 const (
-	infBandwidth = Bandwidth(math.MaxUint64)
+	InfBandwidth = Bandwidth(math.MaxUint64)
 )
 
 // Bandwidth of a connection
@@ -24,4 +25,15 @@ const (
 // BandwidthFromDelta calculates the bandwidth from a number of bytes and a time delta
 func BandwidthFromDelta(bytes congestion.ByteCount, delta time.Duration) Bandwidth {
 	return Bandwidth(bytes) * Bandwidth(time.Second) / Bandwidth(delta) * BytesPerSecond
+}
+
+// GetInitialPacketSize returns the initial QUIC packet size for addr.
+func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok {
+		if udpAddr.IP.To4() != nil {
+			return congestion.InitialPacketSizeIPv4
+		}
+		return congestion.InitialPacketSizeIPv6
+	}
+	return congestion.MinInitialPacketSize
 }

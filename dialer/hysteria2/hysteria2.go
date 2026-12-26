@@ -81,14 +81,11 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 		UDPHopInterval: option.UDPHopInterval,
 		ObfsPassword:   s.ObfsPassword,
 	}
-	maxRx, maxTx := s.MaxRx, s.MaxTx
-	if maxRx == 0 && option.BandwidthMaxRx != "" {
-		v, perr := bandwidth.Parse(option.BandwidthMaxRx)
-		if perr != nil {
-			return nil, fmt.Errorf("invalid bandwidth value for MaxRx: %w", perr)
-		}
-		maxRx = v
+	maxRx, rtt, err := dialer.ResolveQuicRx(s.MaxRx, s.RTT, option)
+	if err != nil {
+		return nil, err
 	}
+	maxTx := s.MaxTx
 	if maxTx == 0 && option.BandwidthMaxTx != "" {
 		v, perr := bandwidth.Parse(option.BandwidthMaxTx)
 		if perr != nil {
@@ -105,10 +102,7 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 	// The declared download rate also sizes the QUIC receive windows; it is
 	// independent of whether Brutal (which needs both directions) is enabled.
 	header.QuicRxBytesPerSec = maxRx
-	header.QuicRxRTT = s.RTT
-	if header.QuicRxRTT == 0 {
-		header.QuicRxRTT = option.BandwidthRTT
-	}
+	header.QuicRxRTT = rtt
 	header.Feature1 = feature1
 
 	if s.PinSHA256 != "" {
@@ -141,11 +135,7 @@ func normalizeCertHash(hash string) string {
 // QuicV2Requested reports whether a link asks for QUIC v2 (RFC 9369) in the
 // first packet via ?quic_version=2 (or the quicv2=1 alias).
 func QuicV2Requested(q url.Values) bool {
-	v := q.Get("quic_version")
-	if v == "" {
-		v = q.Get("quic-version")
-	}
-	return v == "2" || v == "v2" || q.Get("quicv2") == "1"
+	return dialer.QuicV2Requested(q)
 }
 
 // parsePortHoppingURL parses a hysteria2/hy2 URL using stdlib net/url while
@@ -204,7 +194,7 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 	q := u.Query()
 	var insecure bool
 	if insecureValue := q.Get("insecure"); insecureValue != "" {
-		insecure, err = strconv.ParseBool(q.Get("insecure"))
+		insecure, err = strconv.ParseBool(insecureValue)
 		if err != nil {
 			return nil, dialer.InvalidParameterErr
 		}
@@ -222,12 +212,9 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 			return nil, dialer.InvalidParameterErr
 		}
 	}
-	var rtt time.Duration
-	if v := q.Get("rtt"); v != "" {
-		rtt, err = time.ParseDuration(v)
-		if err != nil || rtt <= 0 {
-			return nil, dialer.InvalidParameterErr
-		}
+	rtt, err := dialer.ParseRTT(q)
+	if err != nil {
+		return nil, err
 	}
 	var obfsPassword string
 	if obfsType := q.Get("obfs"); obfsType != "" {

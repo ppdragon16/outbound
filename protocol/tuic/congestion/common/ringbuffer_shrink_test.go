@@ -1,4 +1,4 @@
-package bbr
+package common
 
 import "testing"
 

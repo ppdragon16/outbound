@@ -977,6 +977,33 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	}
 }
 
+func armDynamicDeadline(deadlineAtom *atomic.Int64, timer *time.Timer) (<-chan time.Time, *time.Timer, bool) {
+	if deadlineAtom == nil {
+		return nil, timer, false
+	}
+	d := deadlineAtom.Load()
+	if d == 0 {
+		if timer != nil {
+			stopTimer(timer)
+		}
+		return nil, timer, false
+	}
+	rem := time.Until(time.Unix(0, d))
+	if rem <= 0 {
+		if timer != nil {
+			stopTimer(timer)
+		}
+		return nil, timer, true
+	}
+	if timer == nil {
+		timer = getTimer(rem)
+	} else {
+		stopTimer(timer)
+		timer.Reset(rem)
+	}
+	return timer.C, timer, false
+}
+
 // writeFrameWithDynamicDeadline writes a frame while dynamically observing
 // updates to deadlineAtom via wakeup (e.g. SetWriteDeadline called concurrently
 // while Write is blocked in the shaper or waiting for sendLoop) as well as
@@ -1027,42 +1054,16 @@ func (s *Session) writeFrameWithDynamicDeadline(
 	}
 
 	var timer *time.Timer
-	defer func() {
-		putTimer(timer)
-	}()
-
-	armDeadline := func() (<-chan time.Time, bool) {
-		if deadlineAtom == nil {
-			return nil, false
-		}
-		d := deadlineAtom.Load()
-		if d == 0 {
-			stopTimer(timer)
-			return nil, false
-		}
-		rem := time.Until(time.Unix(0, d))
-		if rem <= 0 {
-			stopTimer(timer)
-			return nil, true
-		}
-		if timer == nil {
-			timer = getTimer(rem)
-		} else {
-			stopTimer(timer)
-			timer.Reset(rem)
-		}
-		return timer.C, false
-	}
+	var phase1Err error
 
 	// Phase 1: enqueue into shaper.
 	for {
-		deadlineCh, expired := armDeadline()
+		var deadlineCh <-chan time.Time
+		var expired bool
+		deadlineCh, timer, expired = armDynamicDeadline(deadlineAtom, timer)
 		if expired {
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, ErrTimeout
+			phase1Err = ErrTimeout
+			goto abortPhase1
 		}
 		select {
 		case s.shaper <- req:
@@ -1070,6 +1071,9 @@ func (s *Session) writeFrameWithDynamicDeadline(
 				select {
 				case <-s.sendDone:
 					s.drainShaper()
+					if timer != nil {
+						putTimer(timer)
+					}
 					return 0, false, io.ErrClosedPipe
 				default:
 				}
@@ -1078,37 +1082,32 @@ func (s *Session) writeFrameWithDynamicDeadline(
 		case <-wakeup:
 			continue
 		case <-s.die:
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, io.ErrClosedPipe
+			phase1Err = io.ErrClosedPipe
+			goto abortPhase1
 		case <-writeClosed:
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, io.ErrClosedPipe
+			phase1Err = io.ErrClosedPipe
+			goto abortPhase1
 		case <-streamDie:
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, io.ErrClosedPipe
+			phase1Err = io.ErrClosedPipe
+			goto abortPhase1
 		case <-s.chSocketWriteError:
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, s.socketWriteError.Load().(error)
+			phase1Err = s.socketWriteError.Load().(error)
+			goto abortPhase1
 		case <-deadlineCh:
-			if ownedBuf != nil {
-				pool.PutBuffer(ownedBuf)
-			}
-			resultChanPool.Put(resultCh)
-			return 0, false, ErrTimeout
+			phase1Err = ErrTimeout
+			goto abortPhase1
 		}
 	}
+
+abortPhase1:
+	if ownedBuf != nil {
+		pool.PutBuffer(ownedBuf)
+	}
+	resultChanPool.Put(resultCh)
+	if timer != nil {
+		putTimer(timer)
+	}
+	return 0, false, phase1Err
 
 waitResult:
 	// Phase 2: wait for sendLoop writeResult.
@@ -1116,29 +1115,55 @@ waitResult:
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
+			if timer != nil {
+				putTimer(timer)
+			}
 			return result.n, true, result.err
 		default:
 		}
-		deadlineCh, expired := armDeadline()
+		var deadlineCh <-chan time.Time
+		var expired bool
+		deadlineCh, timer, expired = armDynamicDeadline(deadlineAtom, timer)
 		if expired {
 			// Cannot recycle channel here - sendLoop may still write to it.
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, ErrTimeout
 		}
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
+			if timer != nil {
+				putTimer(timer)
+			}
 			return result.n, true, result.err
 		case <-wakeup:
 			continue
 		case <-s.die:
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, io.ErrClosedPipe
 		case <-writeClosed:
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, io.ErrClosedPipe
 		case <-streamDie:
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, io.ErrClosedPipe
 		case <-s.chSocketWriteError:
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, s.socketWriteError.Load().(error)
 		case <-deadlineCh:
+			if timer != nil {
+				putTimer(timer)
+			}
 			return 0, true, ErrTimeout
 		}
 	}

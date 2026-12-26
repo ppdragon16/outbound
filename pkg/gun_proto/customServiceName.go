@@ -29,7 +29,7 @@ func ServerDesc(name string) grpc.ServiceDesc {
 }
 
 func (c *gunServiceClient) TunCustomName(ctx context.Context, name string, opts ...grpc.CallOption) (GunService_TunClient, error) {
-	stream, err := c.cc.NewStream(ctx, &ServerDesc(name).Streams[0], "/"+name+"/Tun", opts...)
+	stream, err := c.cc.NewStream(ctx, &GunService_ServiceDesc.Streams[0], "/"+name+"/Tun", opts...)
 	if err != nil {
 		return nil, err
 	}

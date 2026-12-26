@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	quic "github.com/daeuniverse/quic-go"
@@ -554,24 +554,8 @@ func (pc *packetConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func deadlineUnixNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	const maxSec = math.MaxInt64 / int64(time.Second)
-	const maxNsec = math.MaxInt64 % int64(time.Second)
-	sec := t.Unix()
-	if sec < 0 || (sec == 0 && t.Nanosecond() <= 0) {
-		return 1
-	}
-	if sec > maxSec || (sec == maxSec && int64(t.Nanosecond()) >= maxNsec) {
-		return math.MaxInt64
-	}
-	return t.UnixNano()
-}
-
 func (pc *packetConn) SetWriteDeadline(t time.Time) error {
-	pc.writeDeadline.Store(deadlineUnixNano(t))
+	pc.writeDeadline.Store(common.DeadlineUnixNano(t))
 	return nil
 }
 

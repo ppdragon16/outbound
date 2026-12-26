@@ -1,10 +1,10 @@
-package bbr
+package common
 
-import (
-	"github.com/daeuniverse/quic-go/congestion"
-)
+import "github.com/daeuniverse/quic-go/congestion"
 
-// packetNumberIndexedQueue is a queue of mostly continuous numbered entries
+const InvalidPacketNumber congestion.PacketNumber = -1
+
+// PacketNumberIndexedQueue is a queue of mostly continuous numbered entries
 // which supports the following operations:
 // - adding elements to the end of the queue, or at some point past the end
 // - removing elements in any order
@@ -31,15 +31,15 @@ type entryWrapper[T any] struct {
 	entry   T
 }
 
-type packetNumberIndexedQueue[T any] struct {
+type PacketNumberIndexedQueue[T any] struct {
 	entries                RingBuffer[entryWrapper[T]]
 	numberOfPresentEntries int
 	firstPacket            congestion.PacketNumber
 }
 
-func newPacketNumberIndexedQueue[T any](size int) *packetNumberIndexedQueue[T] {
-	q := &packetNumberIndexedQueue[T]{
-		firstPacket: invalidPacketNumber,
+func NewPacketNumberIndexedQueue[T any](size int) *PacketNumberIndexedQueue[T] {
+	q := &PacketNumberIndexedQueue[T]{
+		firstPacket: InvalidPacketNumber,
 	}
 
 	q.entries.Init(size)
@@ -51,8 +51,8 @@ func newPacketNumberIndexedQueue[T any](size int) *packetNumberIndexedQueue[T] {
 // queue, filling up the missing intermediate entries as necessary.  Returns
 // true if the element has been inserted successfully, false if it was already
 // in the queue or inserted out of order.
-func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumber, entry T) bool {
-	if packetNumber == invalidPacketNumber {
+func (p *PacketNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumber, entry T) bool {
+	if packetNumber == InvalidPacketNumber {
 		return false
 	}
 
@@ -89,7 +89,7 @@ func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumb
 
 // GetEntry Retrieve the entry associated with the packet number.  Returns the pointer
 // to the entry in case of success, or nullptr if the entry does not exist.
-func (p *packetNumberIndexedQueue[T]) GetEntry(packetNumber congestion.PacketNumber) *T {
+func (p *PacketNumberIndexedQueue[T]) GetEntry(packetNumber congestion.PacketNumber) *T {
 	ew := p.getEntryWraper(packetNumber)
 	if ew == nil {
 		return nil
@@ -100,7 +100,7 @@ func (p *packetNumberIndexedQueue[T]) GetEntry(packetNumber congestion.PacketNum
 
 // Remove, Same as above, but if an entry is present in the queue, also call f(entry)
 // before removing it.
-func (p *packetNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumber, f func(T)) bool {
+func (p *PacketNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumber, f func(T)) bool {
 	ew := p.getEntryWraper(packetNumber)
 	if ew == nil {
 		return false
@@ -121,9 +121,9 @@ func (p *packetNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumbe
 // RemoveUpTo, but not including |packet_number|.
 // Unused slots in the front are also removed, which means when the function
 // returns, |first_packet()| can be larger than |packet_number|.
-func (p *packetNumberIndexedQueue[T]) RemoveUpTo(packetNumber congestion.PacketNumber) {
+func (p *PacketNumberIndexedQueue[T]) RemoveUpTo(packetNumber congestion.PacketNumber) {
 	for !p.entries.Empty() &&
-		p.firstPacket != invalidPacketNumber &&
+		p.firstPacket != InvalidPacketNumber &&
 		p.firstPacket < packetNumber {
 		if p.entries.Front().present {
 			p.numberOfPresentEntries--
@@ -135,44 +135,44 @@ func (p *packetNumberIndexedQueue[T]) RemoveUpTo(packetNumber congestion.PacketN
 }
 
 // IsEmpty return if queue is empty.
-func (p *packetNumberIndexedQueue[T]) IsEmpty() bool {
+func (p *PacketNumberIndexedQueue[T]) IsEmpty() bool {
 	return p.numberOfPresentEntries == 0
 }
 
 // NumberOfPresentEntries returns the number of entries in the queue.
-func (p *packetNumberIndexedQueue[T]) NumberOfPresentEntries() int {
+func (p *PacketNumberIndexedQueue[T]) NumberOfPresentEntries() int {
 	return p.numberOfPresentEntries
 }
 
 // EntrySlotsUsed returns the number of entries allocated in the underlying deque.  This is
 // proportional to the memory usage of the queue.
-func (p *packetNumberIndexedQueue[T]) EntrySlotsUsed() int {
+func (p *PacketNumberIndexedQueue[T]) EntrySlotsUsed() int {
 	return p.entries.Len()
 }
 
-// LastPacket returns packet number of the first entry in the queue.
-func (p *packetNumberIndexedQueue[T]) FirstPacket() (packetNumber congestion.PacketNumber) {
+// FirstPacket returns packet number of the first entry in the queue.
+func (p *PacketNumberIndexedQueue[T]) FirstPacket() (packetNumber congestion.PacketNumber) {
 	return p.firstPacket
 }
 
 // LastPacket returns packet number of the last entry ever inserted in the queue.  Note that the
 // entry in question may have already been removed.  Zero if the queue is
 // empty.
-func (p *packetNumberIndexedQueue[T]) LastPacket() (packetNumber congestion.PacketNumber) {
+func (p *PacketNumberIndexedQueue[T]) LastPacket() (packetNumber congestion.PacketNumber) {
 	if p.IsEmpty() {
-		return invalidPacketNumber
+		return InvalidPacketNumber
 	}
 
 	return p.firstPacket + congestion.PacketNumber(p.entries.Len()-1)
 }
 
-func (p *packetNumberIndexedQueue[T]) clearup() {
+func (p *PacketNumberIndexedQueue[T]) clearup() {
 	for !p.entries.Empty() && !p.entries.Front().present {
 		p.entries.PopFront()
 		p.firstPacket++
 	}
 	if p.entries.Empty() {
-		p.firstPacket = invalidPacketNumber
+		p.firstPacket = InvalidPacketNumber
 		// Reclaim peak capacity once the tracked-packet count drops to zero. The
 		// ring only ever grows; without this the sampler holds its burst-time
 		// memory forever. ShrinkIfEmpty only acts when the queue is fully drained,
@@ -181,8 +181,8 @@ func (p *packetNumberIndexedQueue[T]) clearup() {
 	}
 }
 
-func (p *packetNumberIndexedQueue[T]) getEntryWraper(packetNumber congestion.PacketNumber) *entryWrapper[T] {
-	if packetNumber == invalidPacketNumber ||
+func (p *PacketNumberIndexedQueue[T]) getEntryWraper(packetNumber congestion.PacketNumber) *entryWrapper[T] {
+	if packetNumber == InvalidPacketNumber ||
 		p.IsEmpty() ||
 		packetNumber < p.firstPacket {
 		return nil

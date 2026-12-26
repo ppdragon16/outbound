@@ -47,7 +47,7 @@ func (p *Pacer) Budget(now time.Time) congestion.ByteCount {
 	}
 	dt := now.Sub(p.lastSentTime)
 	if dt <= 0 || bw <= 0 {
-		return minByteCount(maxBurst, p.budgetAtLastSent)
+		return min(maxBurst, p.budgetAtLastSent)
 	}
 	hi, lo := bits.Mul64(uint64(bw), uint64(dt))
 	const nsPerSec = uint64(time.Second)
@@ -58,7 +58,7 @@ func (p *Pacer) Budget(now time.Time) congestion.ByteCount {
 	if added > math.MaxInt64 || p.budgetAtLastSent > math.MaxInt64-congestion.ByteCount(added) {
 		return maxBurst
 	}
-	return minByteCount(maxBurst, p.budgetAtLastSent+congestion.ByteCount(added))
+	return min(maxBurst, p.budgetAtLastSent+congestion.ByteCount(added))
 }
 
 func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
@@ -76,7 +76,7 @@ func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
 	if q > math.MaxInt64 {
 		return math.MaxInt64
 	}
-	return maxByteCount(congestion.ByteCount(q), minBurst)
+	return max(congestion.ByteCount(q), minBurst)
 }
 
 // TimeUntilSend returns when the next packet should be sent.
@@ -96,30 +96,9 @@ func (p *Pacer) TimeUntilSend() time.Time {
 	} else {
 		delay = time.Duration(delayNs) * time.Nanosecond
 	}
-	return p.lastSentTime.Add(maxDuration(congestion.MinPacingDelay, delay))
+	return p.lastSentTime.Add(max(congestion.MinPacingDelay, delay))
 }
 
 func (p *Pacer) SetMaxDatagramSize(s congestion.ByteCount) {
 	p.maxDatagramSize = s
-}
-
-func maxByteCount(a, b congestion.ByteCount) congestion.ByteCount {
-	if a < b {
-		return b
-	}
-	return a
-}
-
-func minByteCount(a, b congestion.ByteCount) congestion.ByteCount {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxDuration(a, b time.Duration) time.Duration {
-	if a > b {
-		return a
-	}
-	return b
 }
