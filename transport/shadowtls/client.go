@@ -73,11 +73,11 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	hello := uconn.HandshakeState.Hello
 	if len(hello.SessionId) != tlsSessionIDSize {
 		hello.SessionId = make([]byte, tlsSessionIDSize)
-	}
-	// Keep hello.Raw consistent with the (possibly resized) session id so
-	// the generator HMACs the layout that will actually be sent.
-	if err := uconn.MarshalClientHelloNoECH(); err != nil {
-		return nil, fmt.Errorf("shadow-tls: marshal ClientHello: %w", err)
+		// Keep hello.Raw consistent with the resized session id so
+		// the generator HMACs the layout that will actually be sent.
+		if err := uconn.MarshalClientHelloNoECH(); err != nil {
+			return nil, fmt.Errorf("shadow-tls: marshal ClientHello: %w", err)
+		}
 	}
 	if err := generateSessionID(cfg.Password)(hello.Raw, hello.SessionId); err != nil {
 		return nil, fmt.Errorf("shadow-tls: %w", err)

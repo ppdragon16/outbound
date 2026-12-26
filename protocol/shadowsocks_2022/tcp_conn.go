@@ -301,7 +301,7 @@ func EncodeRequestHeaderInPlace(typ uint8, ts uint64, addr *socks5.AddressInfo, 
 	vHeaderOff := curr + 2
 
 	// 3. 确定 Payload 填充限制 (协议 16KB vs 缓冲区剩余空间)
-	vMaxConsumeOff := common.Min(TCPChunkMaxLen, len(dstVar))
+	vMaxConsumeOff := min(TCPChunkMaxLen, len(dstVar))
 
 	// 4. 执行拷贝并获取实际消耗长度
 	consumed := 0
@@ -411,9 +411,9 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 
 	// --- D. Data Chunks ---
 	chunkLengthBuf := c.chunkLengthBuf[:]
-	maxChunk := common.Min(TCPChunkMaxLen, len(buf)-chunkOverhead)
+	maxChunk := min(TCPChunkMaxLen, len(buf)-chunkOverhead)
 	for len(remainingB) > 0 {
-		chunkLen := common.Min(maxChunk, len(remainingB))
+		chunkLen := min(maxChunk, len(remainingB))
 		if curr > 0 && curr+chunkLen+chunkOverhead > len(buf) {
 			if _, err = iout.WriteFull(c.Conn, buf[:curr]); err != nil {
 				c.writeBroken = true

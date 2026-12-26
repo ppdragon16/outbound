@@ -413,12 +413,6 @@ func init() {
 	}()
 }
 
-// bucketMax returns the max number of buffers a size class may retain for the
-// current global byte budget.
-func bucketMax(size int) int {
-	return bucketMaxForBudget(size, poolBudgetTotal.Load())
-}
-
 // bucketMaxForBudget returns the max number of buffers a size class may retain
 // under budget: budget/size, clamped to maxBucketCount and rounded down to a
 // power of two (the ring indexes with a mask).
@@ -510,22 +504,7 @@ func GetBuffer(size int) []byte {
 		if p.l2n.Load() > 0 {
 			if ret, nStash := p.getBatch(&stash); ret != nil {
 				if nStash > 0 {
-					sh.mu.Lock()
-					space := p.magCap - sh.n
-					push := min(nStash, space)
-					if push > 0 {
-						copy(sh.ptrs[sh.n:sh.n+push], stash[:push])
-						sh.n += push
-						sh.lastSec = coarseSec.Load()
-					}
-					hasCredit := sh.credit > 0
-					sh.mu.Unlock()
-					if hasCredit {
-						markCreditsDirty()
-					}
-					if push < nStash {
-						p.putBatchPaid(i, stash[push:nStash])
-					}
+					p.stashToL1(i, sh, stash[:nStash])
 				}
 				stat.l2Hit.Add(1)
 				return unsafe.Slice(ret, class)[:size]
@@ -538,22 +517,7 @@ func GetBuffer(size int) []byte {
 		// when nStash == 0.
 		if ret, nStash := p.stealL1(idx, &stash); ret != nil {
 			if nStash > 0 {
-				sh.mu.Lock()
-				space := p.magCap - sh.n
-				push := min(nStash, space)
-				if push > 0 {
-					copy(sh.ptrs[sh.n:sh.n+push], stash[:push])
-					sh.n += push
-					sh.lastSec = coarseSec.Load()
-				}
-				hasCredit := sh.credit > 0
-				sh.mu.Unlock()
-				if hasCredit {
-					markCreditsDirty()
-				}
-				if push < nStash {
-					p.putBatchPaid(i, stash[push:nStash])
-				}
+				p.stashToL1(i, sh, stash[:nStash])
 			}
 			return unsafe.Slice(ret, class)[:size]
 		}
@@ -623,6 +587,26 @@ func PutBuffer(buf []byte) {
 		return
 	}
 	p.pushL1Locked(i, sh, ptr, creditDirty)
+}
+
+// stashToL1 deposits already-paid buffers into sh and spills any excess back to L2.
+func (p *classPool) stashToL1(i int, sh *l1Shard, batch []*byte) {
+	sh.mu.Lock()
+	space := p.magCap - sh.n
+	push := min(len(batch), space)
+	if push > 0 {
+		copy(sh.ptrs[sh.n:sh.n+push], batch[:push])
+		sh.n += push
+		sh.lastSec = coarseSec.Load()
+	}
+	hasCredit := sh.credit > 0
+	sh.mu.Unlock()
+	if hasCredit {
+		markCreditsDirty()
+	}
+	if push < len(batch) {
+		p.putBatchPaid(i, batch[push:])
+	}
 }
 
 // pushL1Locked inserts an already-paid ptr into sh (with sh.mu held), unlocking
@@ -973,6 +957,9 @@ func (p *classPool) putBatchPaid(i int, batch []*byte) {
 // sync.Pool fallback and, when the ring has stayed at or below a quarter of
 // its capacity for shrinkAfterSweeps sweeps, halves it.
 func (p *classPool) sweepExpired(i int, now time.Time) {
+	if p.size <= smallClassSize {
+		return
+	}
 	size := int64(classSizes[i])
 	nowSec := timeToCoarseSec(now)
 
@@ -1145,103 +1132,6 @@ func (p *classPool) expiredPrefix(nowSec int64, warmCount int) int {
 		}
 	}
 	return lo
-}
-
-// get pops one newest buffer (LIFO) directly from the L2 ring, or nil if empty.
-func (p *classPool) get(class, req int) []byte {
-	p.mu.Lock()
-	if p.n == 0 {
-		p.mu.Unlock()
-		return nil
-	}
-	idx := (p.head + p.n - 1) & p.mask
-	ptr := p.ptrs[idx]
-	p.ptrs[idx] = nil
-	p.putSecs[idx] = 0
-	p.n--
-	p.l2n.Store(int32(p.n))
-	p.syncHeadPutSec()
-	releaseCredit(&p.credit, int64(class), p.l2Q)
-	p.mu.Unlock()
-	markCreditsDirty()
-	return unsafe.Slice(ptr, class)[:req]
-}
-
-// put appends a single ptr directly to the L2 ring.
-func (p *classPool) put(i int, ptr *byte) bool {
-	nowSec := coarseSec.Load()
-	size := int64(classSizes[i])
-	reclaimed := false
-
-	for {
-		p.mu.Lock()
-		if p.ptrs == nil {
-			p.ptrs = make([]*byte, p.cap)
-			p.putSecs = make([]int64, p.cap)
-		}
-		if p.n == p.cap {
-			if nowSec-p.putSecs[p.head] > bucketTTLSecs {
-				evicted := p.ptrs[p.head]
-				p.ptrs[p.head] = ptr
-				p.putSecs[p.head] = nowSec
-				p.head = (p.head + 1) & p.mask
-				p.syncHeadPutSec()
-				p.mu.Unlock()
-				p.shards[0].demoted.Add(1)
-				pools[i].Put(evicted)
-				return true
-			}
-			if p.cap >= p.max {
-				p.mu.Unlock()
-				return false
-			}
-			ok, creditDirty := acquireCreditNoReclaim(&p.credit, size, p.l2Q)
-			if !ok {
-				p.mu.Unlock()
-				if !reclaimed {
-					reclaimed = true
-					if reclaimIdleCredits() > 0 {
-						continue
-					}
-				}
-				return false
-			}
-			p.grow()
-			idx := (p.head + p.n) & p.mask
-			p.ptrs[idx] = ptr
-			p.putSecs[idx] = nowSec
-			p.n++
-			p.l2n.Store(int32(p.n))
-			p.syncHeadPutSec()
-			p.mu.Unlock()
-			if creditDirty {
-				markCreditsDirty()
-			}
-			return true
-		}
-		ok, creditDirty := acquireCreditNoReclaim(&p.credit, size, p.l2Q)
-		if !ok {
-			p.mu.Unlock()
-			if !reclaimed {
-				reclaimed = true
-				if reclaimIdleCredits() > 0 {
-					continue
-				}
-			}
-			return false
-		}
-		idx := (p.head + p.n) & p.mask
-		p.ptrs[idx] = ptr
-		p.putSecs[idx] = nowSec
-		p.n++
-		p.l2n.Store(int32(p.n))
-		p.syncHeadPutSec()
-		p.mu.Unlock()
-		if creditDirty {
-			markCreditsDirty()
-		}
-		return true
-	}
 }
 
 // grow doubles the ring capacity (up to max), re-lining the live entries so

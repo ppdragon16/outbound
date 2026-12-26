@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,6 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/bandwidth"
-	"github.com/daeuniverse/outbound/common/url"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -148,8 +148,56 @@ func QuicV2Requested(q url.Values) bool {
 	return v == "2" || v == "v2" || q.Get("quicv2") == "1"
 }
 
+// parsePortHoppingURL parses a hysteria2/hy2 URL using stdlib net/url while
+// allowing Hysteria2 port-hopping ranges in the host port (e.g.
+// "host:1000-2000,3000" or "[2001:db8::1]:1000-2000").
+func parsePortHoppingURL(link string) (*url.URL, error) {
+	if u, err := url.Parse(link); err == nil {
+		return u, nil
+	}
+	scheme, rest, ok := strings.Cut(link, "://")
+	if !ok || scheme == "" {
+		return nil, dialer.InvalidParameterErr
+	}
+	authority, tail := rest, ""
+	if authEnd := strings.IndexAny(rest, "/?#"); authEnd >= 0 {
+		authority, tail = rest[:authEnd], rest[authEnd:]
+	}
+	userPrefix, hostPort := "", authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userPrefix, hostPort = authority[:at+1], authority[at+1:]
+	}
+	colon := -1
+	if strings.HasPrefix(hostPort, "[") {
+		if rb := strings.IndexByte(hostPort, ']'); rb >= 0 && rb+1 < len(hostPort) && hostPort[rb+1] == ':' {
+			colon = rb + 1
+		}
+	} else {
+		colon = strings.LastIndexByte(hostPort, ':')
+	}
+	if colon < 0 {
+		return url.Parse(link)
+	}
+	host, portSpec := hostPort[:colon], hostPort[colon+1:]
+	if portSpec == "" {
+		return url.Parse(link)
+	}
+	for i := 0; i < len(portSpec); i++ {
+		c := portSpec[i]
+		if (c < '0' || c > '9') && c != '-' && c != ',' {
+			return url.Parse(link)
+		}
+	}
+	u, err := url.Parse(scheme + "://" + userPrefix + host + ":0" + tail)
+	if err != nil {
+		return nil, err
+	}
+	u.Host = host + ":" + portSpec
+	return u, nil
+}
+
 func ParseHysteria2URL(link string) (*Hysteria2, error) {
-	u, err := url.Parse(link)
+	u, err := parsePortHoppingURL(link)
 	if err != nil {
 		return nil, err
 	}

@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/outbound/common"
-	"github.com/daeuniverse/outbound/common/url"
 )
 
 type FromLinkCreator func(link string) (dialer Dialer, property *Property, err error)
@@ -27,13 +26,14 @@ func NewFromLink(link string) (dialers []Dialer, property *Property, err error) 
 	links := strings.SplitSeq(linklike, "->")
 	for link := range links {
 		link = strings.TrimSpace(link)
-		u, err := url.Parse(link)
-		if err != nil {
-			return nil, nil, err
+		scheme, _, hasScheme := strings.Cut(link, "://")
+		if !hasScheme || scheme == "" {
+			return nil, nil, fmt.Errorf("invalid link: missing scheme")
 		}
-		creator, ok := fromLinkCreators[u.Scheme]
+		scheme = strings.ToLower(scheme)
+		creator, ok := fromLinkCreators[scheme]
 		if !ok {
-			return nil, nil, fmt.Errorf("unexpected link type: %v", u.Scheme)
+			return nil, nil, fmt.Errorf("unexpected link type: %v", scheme)
 		}
 		s, currentProperty, err := creator(link)
 		if err != nil {

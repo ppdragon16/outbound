@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -80,7 +79,7 @@ func (f *FragmentConn) Write(b []byte) (n int, err error) {
 		if step < 1 {
 			step = 1
 		}
-		to := common.Min(len(data), from+step)
+		to := min(len(data), from+step)
 		copy(buf[:3], b)
 		copy(buf[5:], data[from:to])
 		l := to - from

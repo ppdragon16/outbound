@@ -272,7 +272,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 			isFirstChunk = false
 		}
 
-		bLen := common.Min(len(remainingB), TCPChunkMaxLen-len(pPrefix))
+		bLen := min(len(remainingB), TCPChunkMaxLen-len(pPrefix))
 		plainLen := len(pPrefix) + bLen
 		chunkWireLen := plainLen + overhead
 		if curr > 0 && curr+chunkWireLen > len(buf) {

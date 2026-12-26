@@ -9,8 +9,8 @@ import (
 // TestSweepExpiredConcurrentGrowNoCapRace verifies that sweepExpired reads
 // p.cap under p.mu rather than racing with concurrent ring growth in put().
 func TestSweepExpiredConcurrentGrowNoCapRace(t *testing.T) {
-	p := &classPool{cap: initialRingSize, mask: initialRingSize - 1}
 	const classIdx = 6 // 64 bytes
+	p := &classPool{size: classSizes[classIdx], cap: initialRingSize, max: maxBucketCount, mask: initialRingSize - 1}
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})

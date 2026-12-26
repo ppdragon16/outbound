@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math/bits"
 	"unicode"
-
-	"github.com/daeuniverse/outbound/common"
 )
 
 const MagicNetworkType = 0
@@ -53,7 +51,7 @@ func ParseMagicNetwork(network string) (mn *MagicNetwork, err error) {
 	}
 	network = network[2 : 2+int(networkLen)]
 	mark := binary.BigEndian.Uint32(b[2+int(networkLen):])
-	if bits.Len32(mark) >= common.IntSize {
+	if bits.Len32(mark) >= bits.UintSize {
 		return nil, fmt.Errorf("mark is too big")
 	}
 	return &MagicNetwork{

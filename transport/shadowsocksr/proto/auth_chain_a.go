@@ -41,6 +41,7 @@ type authChainA struct {
 	lastServerHashBuf [20]byte
 	userKey        []byte
 	userKeyLen     int
+	base64UserKey  string
 	uid            [4]byte
 	salt           string
 	data           *AuthData
@@ -84,6 +85,7 @@ func (a *authChainA) initUser() {
 		a.userKey = make([]byte, len(a.Key))
 		copy(a.userKey, a.Key)
 	}
+	a.base64UserKey = base64.StdEncoding.EncodeToString(a.userKey)
 }
 
 func (a *authChainA) InitWithServerInfo(s *ServerInfo) {
@@ -213,15 +215,13 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 		a.lastClientHash = a.hmac(a.lastClientHashBuf[:0], key, outData[:4])
 		copy(outData[4:], a.lastClientHash[:8])
 	}
-	var base64UserKey string
 	// uid & 16 bytes auth data
 	{
 		uid := make([]byte, 4)
 		for i := 0; i < 4; i++ {
 			uid[i] = a.uid[i] ^ a.lastClientHash[8+i]
 		}
-		base64UserKey = base64.StdEncoding.EncodeToString(a.userKey)
-		aesCipherKey := common.EVPBytesToKey(base64UserKey+a.salt, 16)
+		aesCipherKey := common.EVPBytesToKey(a.base64UserKey+a.salt, 16)
 		block, err := aes.NewCipher(aesCipherKey)
 		if err != nil {
 			return
@@ -242,9 +242,9 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 	}
 
 	// init cipher
-	password := make([]byte, len(base64UserKey)+base64.StdEncoding.EncodedLen(16))
-	copy(password, base64UserKey)
-	base64.StdEncoding.Encode(password[len(base64UserKey):], a.lastClientHash[:16])
+	password := make([]byte, len(a.base64UserKey)+base64.StdEncoding.EncodedLen(16))
+	copy(password, a.base64UserKey)
+	base64.StdEncoding.Encode(password[len(a.base64UserKey):], a.lastClientHash[:16])
 	a.cipher, _ = ciphers.NewStreamCipher("rc4", string(password))
 	_, _ = a.cipher.InitEncrypt()
 	_ = a.cipher.InitDecrypt(nil)
@@ -277,7 +277,7 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	var rng crypto.Shift128plusContext
 	randDataLength := a.rndPkt(&rng, md5Data)
 
-	key := common.EVPBytesToKey(base64.StdEncoding.EncodeToString(a.userKey)+base64.StdEncoding.EncodeToString(md5Data), 16)
+	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
 	if err != nil {
 		return err
@@ -315,7 +315,7 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 	var rng crypto.Shift128plusContext
 	randDataLength := a.rndPkt(&rng, md5Data)
 
-	key := common.EVPBytesToKey(base64.StdEncoding.EncodeToString(a.userKey)+base64.StdEncoding.EncodeToString(md5Data), 16)
+	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
 	if err != nil {
 		return nil, err

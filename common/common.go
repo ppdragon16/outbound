@@ -13,16 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-
-	"github.com/eknkc/basex"
 )
-
-const Alphabet = "qwertyuiopasdfghjklzxcvbnmQWERTYUIOPASDFGHJKLZXCVBNM0123456789"
-const Alphabet64Grpc = "qwertyuiopasdfghjklzxcvbnmQWERTYUIOPASDFGHJKLZXCVBNM0123456789_."
-
-var Base62Encoder, _ = basex.NewEncoding(Alphabet)
-var Base64GrpcEncoder, _ = basex.NewEncoding(Alphabet64Grpc)
-var IntSize = 32 << (^uint(0) >> 63)
 
 func Deduplicate(list []string) []string {
 	if list == nil {
@@ -107,15 +98,6 @@ func GenerateCertChainHash(rawCerts [][]byte) (chainHash []byte) {
 	return chainHash
 }
 
-func BytesIncBigEndian(b []byte) {
-	for i := len(b) - 1; i >= 0; i-- {
-		b[i]++
-		if b[i] != 0 {
-			break
-		}
-	}
-}
-
 func BytesIncLittleEndian(b []byte) {
 	for i := range b {
 		b[i]++
@@ -123,27 +105,6 @@ func BytesIncLittleEndian(b []byte) {
 			break
 		}
 	}
-}
-
-func Abs64(a int64) int64 {
-	if a < 0 {
-		return -a
-	}
-	return a
-}
-
-func Min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func Max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // StringToUUID5 is from https://github.com/XTLS/Xray-core/issues/158
@@ -171,16 +132,3 @@ func StringToUUID5(str string) string {
 func StringsHas(strs []string, str string) bool {
 	return slices.Contains(strs, str)
 }
-
-func HeadOverlap(p, b []byte) bool {
-	return len(p) > 0 && len(b) > 0 && &p[0] == &b[0]
-}
-
-// // MultiWrite uses io.Copy to try to avoid seperated packets.
-// func MultiWrite(dst io.Writer, bs ...[]byte) (int64, error) {
-// 	readers := make([]io.Reader, 0, len(bs))
-// 	for _, b := range bs {
-// 		readers = append(readers, bytes.NewReader(b))
-// 	}
-// 	return io.Copy(dst, io.MultiReader(readers...))
-// }

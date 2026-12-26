@@ -210,7 +210,7 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 
 	payloadSize, numChunks := c.chunks(len(b))
 	maxChunkOverhead := int(c.writeChunkSizeParser.SizeBytes()) + c.writeBodyCipher.Overhead() + int(c.writePaddingGenerator.MaxPaddingLen())
-	firstChunkLen := common.Min(payloadSize, len(b))
+	firstChunkLen := min(payloadSize, len(b))
 	minBufSize := len(preWrite) + firstChunkLen + maxChunkOverhead
 	totalMaxNeed := len(preWrite) + len(b) + numChunks*maxChunkOverhead
 	bufSize := totalMaxNeed
@@ -230,7 +230,7 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	}
 	written := 0
 	for written < len(b) {
-		chunkLen := common.Min(payloadSize, len(b)-written)
+		chunkLen := min(payloadSize, len(b)-written)
 		if off > 0 && off+chunkLen+maxChunkOverhead > len(buf) {
 			if _, err = iout.WriteFull(c.Conn, buf[:off]); err != nil {
 				c.writeBroken = true
