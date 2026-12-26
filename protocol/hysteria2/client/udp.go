@@ -330,7 +330,7 @@ func (u *udpConn) retireStalledConnection() {
 }
 
 func (u *udpConn) Close() error {
-	u.readDeadline.Set(time.Time{})
+	u.readDeadline.Close()
 	u.cancel()
 	u.sm.connMap.Delete(u.ID)
 	u.receiveMu.Lock()

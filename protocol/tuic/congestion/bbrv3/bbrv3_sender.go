@@ -25,7 +25,6 @@
 package bbrv3
 
 import (
-	"fmt"
 	"math"
 	"math/bits"
 	"time"
@@ -322,16 +321,27 @@ func (b *bbr3Sender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 }
 
 func (b *bbr3Sender) SetMaxDatagramSize(s congestion.ByteCount) {
-	if s < b.mss {
-		panic(fmt.Sprintf("congestion BUG: decreased max datagram size from %d to %d", b.mss, s))
+	if s == 0 {
+		return
 	}
 	cwndIsMin := b.cwnd == b.minCwnd
 	b.mss = s
 	b.minCwnd = minPipeCwnd(s)
-	if cwndIsMin {
+	if cwndIsMin || b.cwnd < b.minCwnd {
 		b.cwnd = b.minCwnd
 	}
 	b.pacer.SetMaxDatagramSize(s)
+}
+
+// Reset restores the sender to its freshly constructed state while keeping
+// the configured clock, RTT provider, and initial datagram size. Used by
+// quic-go when a connection is recreated after Version Negotiation.
+func (b *bbr3Sender) Reset() {
+	rttStats := b.rttStats
+	fresh := NewBbr3Sender(b.clock, b.mss)
+	*b = *fresh
+	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.rttStats = rttStats
 }
 
 func (b *bbr3Sender) InSlowStart() bool { return b.state == stateStartup }

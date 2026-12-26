@@ -71,8 +71,12 @@ func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
 		s   *V2Ray
 		err error
 	)
-	switch {
-	case strings.HasPrefix(link, "vmess://"):
+	scheme, _, ok := strings.Cut(link, "://")
+	if !ok {
+		return nil, nil, dialer.InvalidParameterErr
+	}
+	switch strings.ToLower(scheme) {
+	case "vmess":
 		s, err = ParseVmessURL(link)
 		if err != nil {
 			return nil, nil, err
@@ -80,7 +84,7 @@ func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
 		if s.Aid != "0" && s.Aid != "" {
 			return nil, nil, fmt.Errorf("%w: aid: %v, we only support AEAD encryption", dialer.UnexpectedFieldErr, s.Aid)
 		}
-	case strings.HasPrefix(link, "vless://"):
+	case "vless":
 		s, err = ParseVlessURL(link)
 		if err != nil {
 			return nil, nil, err
@@ -574,8 +578,9 @@ func (s *V2Ray) ExportToURL() string {
 		}
 		return U.String()
 	case "vmess":
-		s.V = "2"
-		b, _ := json.Marshal(s)
+		cp := *s
+		cp.V = "2"
+		b, _ := json.Marshal(&cp)
 		// Raw, not TrimSuffix: padding may be one OR two '=', so trimming a
 		// single one left an invalid base64 body that no client could parse.
 		return "vmess://" + base64.RawStdEncoding.EncodeToString(b)

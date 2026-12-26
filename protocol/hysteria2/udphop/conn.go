@@ -304,7 +304,7 @@ func (u *udpHopPacketConn) WriteToAddrPort(b []byte, _ netip.AddrPort) (n int, e
 
 func (u *udpHopPacketConn) Close() error {
 	u.cancel()
-	u.readDeadline.Set(time.Time{})
+	u.readDeadline.Close()
 	u.connMutex.Lock()
 	var err error
 	if !u.closed {

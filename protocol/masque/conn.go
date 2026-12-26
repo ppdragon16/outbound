@@ -575,7 +575,7 @@ func (pc *packetConn) Close() error {
 	// Stop any armed read deadline timer and cancel ctx first so any
 	// flowReadLoop blocked on readCh or ReceiveDatagram exits without ever
 	// hitting a closed channel.
-	pc.readDeadline.Set(time.Time{})
+	pc.readDeadline.Close()
 	pc.cancel()
 	for _, f := range flows {
 		f.destroy()

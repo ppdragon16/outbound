@@ -266,8 +266,8 @@ func (s *assemblerClientSession) Write(p []byte) (n int, err error) {
 }
 
 func (s *assemblerClientSession) Close() error {
-	s.readDeadline.Set(time.Time{})
-	s.writeDeadline.Set(time.Time{})
+	s.readDeadline.Close()
+	s.writeDeadline.Close()
 	s.finish()
 	return nil
 }

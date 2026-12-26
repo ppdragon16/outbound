@@ -172,8 +172,8 @@ func (q *quicStreamPacketConn) Close() error {
 }
 
 func (q *quicStreamPacketConn) close() (err error) {
-	q.readDeadline.Set(time.Time{})
-	q.writeDeadline.Set(time.Time{})
+	q.readDeadline.Close()
+	q.writeDeadline.Close()
 
 	q.mu.Lock()
 	defer q.mu.Unlock()

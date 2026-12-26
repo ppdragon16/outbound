@@ -14,9 +14,21 @@ func ToAddrPort(addr net.Addr) (netip.AddrPort, error) {
 	}
 	switch v := addr.(type) {
 	case *net.UDPAddr:
-		return v.AddrPort(), nil
+		if v == nil {
+			return netip.AddrPort{}, errors.New("nil UDP address")
+		}
+		if ap := v.AddrPort(); ap.IsValid() {
+			return ap, nil
+		}
+		return netip.AddrPort{}, errors.New("invalid UDP address")
 	case *net.TCPAddr:
-		return v.AddrPort(), nil
+		if v == nil {
+			return netip.AddrPort{}, errors.New("nil TCP address")
+		}
+		if ap := v.AddrPort(); ap.IsValid() {
+			return ap, nil
+		}
+		return netip.AddrPort{}, errors.New("invalid TCP address")
 	case interface{ AddrPort() netip.AddrPort }:
 		if ap := v.AddrPort(); ap.IsValid() {
 			return ap, nil

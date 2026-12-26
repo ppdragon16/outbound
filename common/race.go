@@ -7,6 +7,7 @@ package common
 
 import (
 	"context"
+	"errors"
 )
 
 // Race runs dial for every candidate concurrently (happy-eyeballs) and returns
@@ -30,7 +31,10 @@ import (
 func Race[C any, T any](ctx context.Context, candidates []C, dial func(context.Context, C) (T, error), teardown func(T)) (T, error) {
 	var zero T
 	if len(candidates) == 0 {
-		return zero, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return zero, errors.New("race: no candidates")
 	}
 	if len(candidates) == 1 {
 		return dial(ctx, candidates[0])

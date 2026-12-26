@@ -44,7 +44,8 @@ type Masque struct {
 
 // NewMasque builds a Masque from a link.
 func NewMasque(link string) (dialer.Dialer, *dialer.Property, error) {
-	if !strings.HasPrefix(link, "masque://") {
+	scheme, _, ok := strings.Cut(link, "://")
+	if !ok || strings.ToLower(scheme) != "masque" {
 		return nil, nil, dialer.InvalidParameterErr
 	}
 	s, err := parseMasqueURL(link)
@@ -81,7 +82,7 @@ func parseMasqueURL(link string) (*Masque, error) {
 		Name:              name,
 		Host:              u.Host,
 		Sni:               sni,
-		Insecure:          q.Get("insecure") == "1",
+		Insecure:          dialer.ParseAllowInsecure(q),
 		QuicV2:            dialer.QuicV2Requested(q),
 		ZeroRTT:           protocol.ZeroRTTRequested(q),
 		MTU:               mtuRequested(q),

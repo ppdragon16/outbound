@@ -2,6 +2,7 @@ package juicity
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -70,15 +71,9 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 		InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
 	}
 	if s.PinnedCertchainSha256 != "" {
-		pinnedHash, err := base64.URLEncoding.DecodeString(s.PinnedCertchainSha256)
+		pinnedHash, err := decodePinnedCertChainSHA256(s.PinnedCertchainSha256)
 		if err != nil {
-			pinnedHash, err = base64.StdEncoding.DecodeString(s.PinnedCertchainSha256)
-			if err != nil {
-				pinnedHash, err = hex.DecodeString(s.PinnedCertchainSha256)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode PinnedCertchainSha256")
-				}
-			}
+			return nil, err
 		}
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -110,6 +105,28 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 		return nil, err
 	}
 	return d, nil
+}
+
+func decodePinnedCertChainSHA256(encoded string) ([]byte, error) {
+	// A 64-char hex SHA-256 digest is also valid base64 (48 decoded bytes),
+	// so check hex first when length matches SHA-256 hex encoding and require
+	// exact 32-byte digest length across all encodings.
+	if len(encoded) == hex.EncodedLen(sha256.Size) {
+		if b, err := hex.DecodeString(encoded); err == nil && len(b) == sha256.Size {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if b, err := enc.DecodeString(encoded); err == nil && len(b) == sha256.Size {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("failed to decode PinnedCertchainSha256")
 }
 
 func ParseJuicityURL(u string) (data *Juicity, err error) {

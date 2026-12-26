@@ -159,6 +159,7 @@ func (b *PooledBuffer) Grow(n int) {
 // Detach extracts the backing array and transfers ownership to the caller.
 // The buffer is left empty and ready for reuse. Unlike Reset, the backing
 // array is NOT returned to the pool — the caller is responsible for it.
+// Required to satisfy utls.BytesBuffer (injected by dae via NewBytesBufferFunc).
 func (b *PooledBuffer) Detach() []byte {
 	data := b.buf[b.off:]
 	b.buf = nil

@@ -51,16 +51,23 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		}
 		ic = iconn.IntrinsicConn()
 	}
-	// visionBuffers is implemented by the utls fork: it hands out the actual
-	// *bytes.Reader and pooled BytesBuffer, so Vision never has to reproduce
-	// the struct layout with unsafe offsets. Those offsets silently broke once
-	// rawInput became an interface: casting an interface's address to
-	// *bytes.Buffer reads its header as buffer fields and desynchronizes the
-	// direct-copy handoff (large transfers corrupted after the first record).
+	// visionBufferDrainer is preferred when the utls fork exposes a locked
+	// drain helper: Vision never retains raw pointers to Conn.input/rawInput
+	// across Conn.Close(), eliminating any close-vs-read use-after-free and
+	// recycling rawInput's pooled buffer immediately once drained.
+	type visionBufferDrainer interface {
+		DrainVisionReadBuffers(b []byte) (n int, done bool, err error)
+	}
+	// visionBuffers is the fallback for utls builds that expose VisionReadBuffers
+	// but not DrainVisionReadBuffers yet.
 	type visionBuffers interface {
 		VisionReadBuffers() (*bytes.Reader, utls.BytesBuffer)
 	}
 	useBuffers := func(conn any) bool {
+		if d, ok := conn.(visionBufferDrainer); ok {
+			c.bufferDrainer = d
+			return true
+		}
 		vb, ok := conn.(visionBuffers)
 		if !ok {
 			return false

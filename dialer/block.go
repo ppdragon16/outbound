@@ -20,7 +20,9 @@ type blockDialer struct {
 func (d *blockDialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp", "udp":
-		d.DialCallback()
+		if d.DialCallback != nil {
+			d.DialCallback()
+		}
 		return nil, net.ErrClosed
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
@@ -28,7 +30,9 @@ func (d *blockDialer) DialContext(ctx context.Context, network, addr string) (c 
 }
 
 func (d *blockDialer) ListenPacket(ctx context.Context, addr string) (c net.PacketConn, err error) {
-	d.DialCallback()
+	if d.DialCallback != nil {
+		d.DialCallback()
+	}
 	return nil, net.ErrClosed
 }
 

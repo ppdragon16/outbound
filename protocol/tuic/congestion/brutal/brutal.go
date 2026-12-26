@@ -103,6 +103,26 @@ func newBrutalSender(bps uint64, debug bool, jitterPct float64, jitterWindow tim
 	return bs
 }
 
+// Reset restores per-connection loss/pacing state while keeping the configured
+// bandwidth, jitter, and RTT provider. Used by quic-go when a connection is
+// recreated after Version Negotiation.
+func (b *BrutalSender) Reset() {
+	b.pktInfoSlots = [pktInfoSlotCount]pktInfo{}
+	b.ackRate = 1
+	b.jitterFactor = 1
+	b.jitterUntil = time.Time{}
+	b.hasPacerNow = false
+	b.lastAckPrintTimestamp = 0
+	b.recomputeRate()
+	b.pacer = common.NewPacer(func() congestion.ByteCount {
+		if b.hasPacerNow {
+			return b.cachedRate
+		}
+		return b.targetRate()
+	})
+	b.pacer.SetMaxDatagramSize(b.maxDatagramSize)
+}
+
 func envJitterPct() float64 {
 	v := os.Getenv(jitterPctEnv)
 	if v == "" {

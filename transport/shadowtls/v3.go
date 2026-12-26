@@ -238,7 +238,9 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			c.releaseReadBufferLocked()
 			c.readOffset = 0
 			c.readTarget = 0
-			c.sendAlert()
+			if !errors.Is(err, io.EOF) && !c.readClosed.Load() {
+				c.sendAlert()
+			}
 			return 0, err
 		}
 		switch frame[0] {

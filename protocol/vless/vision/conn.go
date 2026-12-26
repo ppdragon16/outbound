@@ -31,9 +31,8 @@ type lenReader interface {
 }
 
 var (
-	_ io.Writer = (*writeWrapper)(nil)
-	_ io.Reader = (*readWrapper)(nil)
-	// _ io.ReaderFrom = (*Conn)(nil)
+	_ io.Writer   = (*writeWrapper)(nil)
+	_ io.Reader   = (*readWrapper)(nil)
 	_ io.WriterTo = (*Conn)(nil)
 )
 
@@ -75,7 +74,12 @@ type Conn struct {
 	// Close that recycles the pooled ClientHello and raw-input buffers — one
 	// 512B-class and one 1KiB-class buffer leaked per Vision connection.
 	closeConn net.Conn
-	input     *bytes.Reader
+	// bufferDrainer, when non-nil, safely drains the TLS conn's buffered
+	// input/rawInput under its read lock instead of retaining raw pointers.
+	bufferDrainer interface {
+		DrainVisionReadBuffers(b []byte) (n int, done bool, err error)
+	}
+	input *bytes.Reader
 	// rawInput is the underlay's buffered raw input. The utls fork exposes it
 	// as a pooled BytesBuffer interface rather than *bytes.Buffer, so it is
 	// kept as a small read-only interface: the unsafe *bytes.Buffer cast this
@@ -275,6 +279,21 @@ func (vc *Conn) read(b []byte) (int, error) {
 					"implementation does not expose its buffered input (upgrade the utls fork); " +
 					"refusing to corrupt the stream")
 			}
+			if vc.bufferDrainer != nil {
+				n, done, err := vc.bufferDrainer.DrainVisionReadBuffers(b)
+				if done {
+					vc.bufferDrainer = nil
+					vc.toReadDirect = true
+					vc.reader.directRead = true
+				}
+				if err != nil {
+					return n, err
+				}
+				if n > 0 || !done {
+					return n, nil
+				}
+				return vc.reader.Read(b)
+			}
 			n := 0
 			if vc.input != nil {
 				if vc.input.Len() > 0 {
@@ -333,37 +352,6 @@ func (vc *Conn) Write(p []byte) (int, error) {
 	}
 	return vc.writer.Write(p)
 }
-
-// // ReadFrom implements io.ReaderFrom.
-// func (vc *Conn) ReadFrom(r io.Reader) (n int64, err error) {
-// 	if !vc.writer.writeDirect {
-// 		b := pool.GetBuffer(4096)
-// 		for {
-// 			_n, err := r.Read(b)
-// 			if err != nil {
-// 				pool.PutBuffer(b)
-// 				return n, err
-// 			}
-// 			if _, err = vc.Write(b[:_n]); err != nil {
-// 				pool.PutBuffer(b)
-// 				return n, err
-// 			}
-// 			n += int64(_n)
-// 			if vc.writer.writeDirect {
-// 				pool.PutBuffer(b)
-// 				break
-// 			}
-// 		}
-// 	}
-// 	// It is safe to get the TCPConn here, because writeDirect == true.
-// 	conn, _ := getUnderlayTCPConnUnixConn(vc.Conn)
-//  // Unsafe
-// 	r_, _ := getUnderlayTCPConnUnixConn(r)
-// 	_n, err := conn.(io.ReaderFrom).ReadFrom(r_.(io.Reader))
-// 	// log.Println("Write", n, _n)
-// 	n += _n
-// 	return n, err
-// }
 
 func (vc *Conn) write(p []byte) (err error) {
 	if vc.writeBroken {

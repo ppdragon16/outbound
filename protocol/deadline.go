@@ -12,9 +12,10 @@ import (
 
 // Deadline is an abstraction for handling timeouts.
 type Deadline struct {
-	mu         sync.Mutex // Guards timer, timerArmed, and channel replacement
+	mu         sync.Mutex // Guards timer, timerArmed, closed, and channel replacement
 	timer      *time.Timer
 	timerArmed bool // true iff timer is running and will close currentLocked()
+	closed     bool
 	cancel     atomic.Pointer[chan struct{}]
 	initCh     chan struct{} // Immutable initial channel created by MakeDeadline
 }
@@ -32,6 +33,9 @@ func MakeDeadline() Deadline {
 func (d *Deadline) Set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
 
 	cur := d.currentLocked()
 	if d.timerArmed {
@@ -78,6 +82,22 @@ func (d *Deadline) Set(t time.Time) {
 	if !closed {
 		close(cur)
 	}
+}
+
+// Close stops any active timer and prevents future Set calls from arming a new
+// timer after the owning connection has closed.
+func (d *Deadline) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	if d.timerArmed {
+		cur := d.currentLocked()
+		if !d.timer.Stop() {
+			<-cur
+		}
+		d.timerArmed = false
+	}
+	d.timer = nil
 }
 
 func (d *Deadline) currentLocked() chan struct{} {

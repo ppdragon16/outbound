@@ -1,7 +1,6 @@
 package bbr
 
 import (
-	"fmt"
 	"time"
 
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -326,11 +325,22 @@ func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 
 // SetMaxDatagramSize implements the SendAlgorithm interface.
 func (b *bbrSender) SetMaxDatagramSize(s congestion.ByteCount) {
-	if s < b.maxDatagramSize {
-		panic(fmt.Sprintf("congestion BUG: decreased max datagram size from %d to %d", b.maxDatagramSize, s))
+	if s == 0 {
+		return
 	}
 	b.maxDatagramSize = s
 	b.pacer.SetMaxDatagramSize(s)
+}
+
+// Reset restores the sender to its freshly constructed state while keeping
+// the configured clock, RTT provider, and initial datagram size. Used by
+// quic-go when a connection is recreated after Version Negotiation.
+func (b *bbrSender) Reset() {
+	rttStats := b.rttStats
+	fresh := newBbrSender(b.clock, b.maxDatagramSize, b.initialCongestionWindow, b.maxCongestionWindow)
+	*b = *fresh
+	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.rttStats = rttStats
 }
 
 // InSlowStart implements the SendAlgorithmWithDebugInfos interface.

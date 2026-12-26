@@ -39,21 +39,20 @@ type Anytls struct {
 }
 
 func NewAnytls(link string) (dialer.Dialer, *dialer.Property, error) {
-	switch {
-	case strings.HasPrefix(link, "anytls://"):
-		s, err := parseAnytlsURL(link)
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, &dialer.Property{
-			Name:     s.Name,
-			Protocol: "anytls",
-			Address:  s.Host,
-			Link:     s.link,
-		}, nil
-	default:
+	scheme, _, ok := strings.Cut(link, "://")
+	if !ok || strings.ToLower(scheme) != "anytls" {
 		return nil, nil, dialer.InvalidParameterErr
 	}
+	s, err := parseAnytlsURL(link)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, &dialer.Property{
+		Name:     s.Name,
+		Protocol: "anytls",
+		Address:  s.Host,
+		Link:     s.link,
+	}, nil
 }
 
 func parseAnytlsURL(link string) (*Anytls, error) {
@@ -104,7 +103,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		Auth:                     u.User.Username(),
 		Host:                     u.Host,
 		Sni:                      sni,
-		Insecure:                 q.Get("insecure") == "1",
+		Insecure:                 dialer.ParseAllowInsecure(q),
 		IdleSessionCheckInterval: idleCheckInterval,
 		IdleSessionTimeout:       idleTimeout,
 		MinIdleSession:           minIdleSession,

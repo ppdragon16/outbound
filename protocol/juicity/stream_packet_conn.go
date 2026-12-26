@@ -64,7 +64,7 @@ func (c *PacketConn) Write(b []byte) (int, error) {
 }
 
 func (c *PacketConn) Read(b []byte) (n int, err error) {
-	n, _, err = c.ReadFrom(b)
+	n, _, err = c.ReadFromAddrPort(b)
 	return n, err
 }
 
