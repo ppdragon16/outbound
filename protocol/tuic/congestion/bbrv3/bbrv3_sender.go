@@ -233,6 +233,7 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 		nextRoundDelivered: 0,
 	}
 	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.pacer.SetMaxDatagramSize(initialMaxDatagramSize)
 
 	// OnInit (draft §5.2.1, L2077-2108): min_rtt = C.srtt ? srtt : Infinity,
 	// min_rtt_stamp = Now(). The RTT provider is wired in later by
@@ -341,6 +342,7 @@ func (b *bbr3Sender) Reset() {
 	fresh := NewBbr3Sender(b.clock, b.mss)
 	*b = *fresh
 	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.pacer.SetMaxDatagramSize(b.mss)
 	b.rttStats = rttStats
 }
 

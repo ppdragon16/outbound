@@ -614,9 +614,8 @@ func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *proto
 		}
 	}
 	if t.closed.Load() {
-		if _, loaded := t.udpIncomingPacketsMap.LoadAndDelete(connId); loaded {
-			_ = incomingPackets.Close()
-		}
+		t.udpIncomingPacketsMap.LoadAndDelete(connId)
+		_ = incomingPackets.Close()
 		return nil, common.ErrClientClosed
 	}
 	// targetAddrPort is parsed once here (H4) so net.Conn-form Write() does

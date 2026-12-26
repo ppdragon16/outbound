@@ -409,8 +409,8 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 
 func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 	var info V2Ray
-	body, hasPrefix := strings.CutPrefix(vmess, "vmess://")
-	if !hasPrefix {
+	scheme, body, ok := strings.Cut(vmess, "://")
+	if !ok || !strings.EqualFold(scheme, "vmess") {
 		return nil, fmt.Errorf("%w: unrecognized vmess address", dialer.InvalidParameterErr)
 	}
 	// perform base64 decoding and unmarshal to VmessInfo

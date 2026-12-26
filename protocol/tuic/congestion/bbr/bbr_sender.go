@@ -243,6 +243,7 @@ func newBbrSender(
 		maxDatagramSize:              initialMaxDatagramSize,
 	}
 	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.pacer.SetMaxDatagramSize(initialMaxDatagramSize)
 
 	/*
 		if b.tracer != nil {
@@ -340,6 +341,7 @@ func (b *bbrSender) Reset() {
 	fresh := newBbrSender(b.clock, b.maxDatagramSize, b.initialCongestionWindow, b.maxCongestionWindow)
 	*b = *fresh
 	b.pacer = common.NewPacer(b.bandwidthForPacer)
+	b.pacer.SetMaxDatagramSize(b.maxDatagramSize)
 	b.rttStats = rttStats
 }
 
