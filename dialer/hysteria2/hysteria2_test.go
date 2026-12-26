@@ -90,6 +90,13 @@ func TestHysteria2URLPortHopping(t *testing.T) {
 			wantSNI:    "v6.example.com",
 			wantName:   "hop6",
 		},
+		{
+			link:       "hysteria2://pass@[fe80::1%25eth0]:1000-2000?sni=zone.example.com#hopzone",
+			wantServer: "[fe80::1%eth0]:1000-2000",
+			wantUser:   "pass",
+			wantSNI:    "zone.example.com",
+			wantName:   "hopzone",
+		},
 	}
 	for _, tc := range cases {
 		parsed, err := ParseHysteria2URL(tc.link)

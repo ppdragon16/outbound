@@ -182,7 +182,7 @@ func parsePortHoppingURL(link string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	u.Host = host + ":" + portSpec
+	u.Host = strings.TrimSuffix(u.Host, ":0") + ":" + portSpec
 	return u, nil
 }
 

@@ -72,7 +72,6 @@ type assemblerClientSession struct {
 	assembler  *assemblerClient
 	tripper    Tripper
 	readBuffer *bytes.Buffer
-	sendBuffer bytes.Buffer
 	writerChan chan []byte
 	readerChan chan []byte
 	ctx        context.Context
@@ -124,12 +123,7 @@ func (s *assemblerClientSession) keepRunning() {
 }
 
 func (s *assemblerClientSession) runOnce() {
-	if s.sendBuffer.Cap() > 2*int(s.assembler.config.MaxWriteSize) {
-		s.sendBuffer = bytes.Buffer{}
-	} else {
-		s.sendBuffer.Reset()
-	}
-	sendBuffer := &s.sendBuffer
+	sendBuffer := bytes.NewBuffer(nil)
 	if s.currentWriteWait != 0 {
 		waitTimer := time.NewTimer(time.Millisecond * time.Duration(s.currentWriteWait))
 		defer waitTimer.Stop()
