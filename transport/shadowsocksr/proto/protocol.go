@@ -15,10 +15,7 @@ var (
 	creatorMap   = make(map[string]creator)
 )
 
-type hmacMethod func(dst, key, data []byte) []byte
-type hashDigestMethod func(data []byte) []byte
 type rndMethod func(dataLength int, random *crypto.Shift128plusContext, lastHash []byte, dataSizeList, dataSizeList2 []int, overhead int) int
-type pktRndMethod func(random *crypto.Shift128plusContext, lastHash []byte) int
 
 type IProtocol interface {
 	InitWithServerInfo(s *ServerInfo)

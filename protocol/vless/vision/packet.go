@@ -19,7 +19,7 @@ import (
 type PacketConn struct {
 	*Conn
 	readMu      sync.Mutex
-	readScratch [6]byte // embedded to avoid per-packet stack-array escape through io.ReadFull
+	readScratch [32]byte // embedded to avoid per-packet stack-array escape through io.ReadFull (6B header + up to 26B inline addr)
 	network     string
 	addr        string
 }
@@ -34,7 +34,7 @@ func (c *PacketConn) Read(b []byte) (n int, err error) {
 	case "tcp":
 		return c.Conn.Read(b)
 	case "udp":
-		n, _, err = c.ReadFrom(b)
+		n, _, err = c.ReadFromAddrPort(b)
 		return n, err
 	default:
 		return 0, fmt.Errorf("unsupported network: %s", c.network)
@@ -97,13 +97,25 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 		case 0x02:
 			// Keep
 			if frameLength > 4 {
-				addrData := pool.GetBuffer(int(frameLength - 4))
+				addrLen := int(frameLength - 4)
+				var addrData []byte
+				var pooled bool
+				if addrLen <= len(c.readScratch)-6 {
+					addrData = c.readScratch[6 : 6+addrLen]
+				} else {
+					addrData = pool.GetBuffer(addrLen)
+					pooled = true
+				}
 				if _, err = io.ReadFull(c.Conn, addrData); err != nil {
-					pool.PutBuffer(addrData)
+					if pooled {
+						pool.PutBuffer(addrData)
+					}
 					return 0, netip.AddrPort{}, err
 				}
 				addr, err = ReadPacketAddr(addrData)
-				pool.PutBuffer(addrData)
+				if pooled {
+					pool.PutBuffer(addrData)
+				}
 				if err != nil {
 					return 0, netip.AddrPort{}, err
 				}

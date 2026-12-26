@@ -1,11 +1,9 @@
 package proto
 
 import (
+	"bytes"
 	"sort"
 
-	"bytes"
-
-	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/transport/shadowsocksr/internal/crypto"
 )
 
@@ -15,11 +13,8 @@ func init() {
 
 func NewAuthChainB() IProtocol {
 	a := &authChainA{
-		salt:       "auth_chain_b",
-		hmac:       common.HmacMD5Into,
-		hashDigest: common.SHA1Sum,
-		rnd:        authChainBGetRandLen,
-		rndPkt:     authChainAPktGetRandLen,
+		salt: "auth_chain_b",
+		rnd:  authChainBGetRandLen,
 		recvInfo: recvInfo{
 			recvID: 1,
 			buffer: &bytes.Buffer{},

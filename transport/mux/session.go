@@ -25,7 +25,8 @@ const (
 type session struct {
 	conn                  net.Conn
 	writeMu               sync.Mutex
-	lastWriteDeadlineNano int64 // guarded by writeMu
+	lastWriteDeadlineNano int64   // guarded by writeMu
+	endFrame              [6]byte // guarded by writeMu
 
 	streams   map[uint16]*stream
 	streamsMu sync.RWMutex
@@ -394,15 +395,13 @@ func (s *session) writeDataWithDeadline(id uint16, data []byte, deadline *atomic
 }
 
 func (s *session) writeEnd(id uint16) error {
-	var frame [6]byte
-	binary.BigEndian.PutUint16(frame[0:2], 4)
-	binary.BigEndian.PutUint16(frame[2:4], id)
-	frame[4] = SessionStatusEnd
-	frame[5] = OptionNone
-
 	s.writeMu.Lock()
+	binary.BigEndian.PutUint16(s.endFrame[0:2], 4)
+	binary.BigEndian.PutUint16(s.endFrame[2:4], id)
+	s.endFrame[4] = SessionStatusEnd
+	s.endFrame[5] = OptionNone
 	s.refreshWriteDeadlineLocked()
-	_, err := iout.WriteFull(s.conn, frame[:])
+	_, err := iout.WriteFull(s.conn, s.endFrame[:])
 	s.writeMu.Unlock()
 	if err != nil {
 		s.writeFailed.Store(true)

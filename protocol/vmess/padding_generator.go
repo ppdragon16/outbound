@@ -5,9 +5,7 @@ type PaddingLengthGenerator interface {
 	NextPaddingLen() uint16
 }
 
-type PlainPaddingGenerator struct {
-	PaddingLengthGenerator
-}
+type PlainPaddingGenerator struct{}
 
 func (PlainPaddingGenerator) MaxPaddingLen() uint16 {
 	return 0

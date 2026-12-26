@@ -478,7 +478,7 @@ func (c *Conn) write(b []byte) (n int, err error) {
 
 func (c *Conn) Read(b []byte) (n int, err error) {
 	if c.metadata.IsPacketAddr() {
-		n, _, err = c.ReadFrom(b)
+		n, _, err = c.ReadFromAddrPort(b)
 		return n, err
 	} else {
 		return c.read(b)

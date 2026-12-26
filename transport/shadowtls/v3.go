@@ -166,6 +166,7 @@ type verifiedConn struct {
 	writeHdr    [tlsHMACHeaderSize]byte
 	writeSum    [sha1.Size]byte
 	writeVec    [2][]byte
+	writeBufs   net.Buffers
 }
 
 func newVerifiedConn(conn net.Conn, hmacAdd, hmacVerify, hmacIgnore hash.Hash) *verifiedConn {
@@ -357,9 +358,10 @@ func (c *verifiedConn) writeRecord(p []byte) error {
 	copy(header[tlsHeaderSize:], hmacHash)
 	c.writeVec[0] = header[:]
 	c.writeVec[1] = p
-	bufs := net.Buffers(c.writeVec[:])
-	_, err := bufs.WriteTo(c.Conn)
+	c.writeBufs = c.writeVec[:]
+	_, err := c.writeBufs.WriteTo(c.Conn)
 	c.writeVec = [2][]byte{}
+	c.writeBufs = nil
 	return err
 }
 

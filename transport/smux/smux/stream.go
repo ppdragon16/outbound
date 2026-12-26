@@ -731,8 +731,8 @@ func (s *stream) CloseWrite() error {
 	// send FIN to notify the peer that we are done writing
 	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
 
-	timer := time.NewTimer(openCloseTimeout)
-	defer timer.Stop()
+	timer := getTimer(openCloseTimeout)
+	defer putTimer(timer)
 
 	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA)
 	s.tryHalfCloseCleanup()
@@ -779,8 +779,8 @@ func (s *stream) Close() error {
 	// send FIN in order
 	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
 
-	timer := time.NewTimer(openCloseTimeout)
-	defer timer.Stop()
+	timer := getTimer(openCloseTimeout)
+	defer putTimer(timer)
 
 	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA) // NOTE(x): use data channel, EOF as data.
 	s.sess.streamClosed(s.id)

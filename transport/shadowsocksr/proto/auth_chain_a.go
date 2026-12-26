@@ -29,38 +29,34 @@ type authChainA struct {
 	randomClient crypto.Shift128plusContext
 	randomServer crypto.Shift128plusContext
 	recvInfo
-	encodeBuf      bytes.Buffer
-	packScratch    []byte
-	decScratch     []byte
-	tcpMss         atomic.Int32
-	cipher         *ciphers.StreamCipher
+	encodeBuf         bytes.Buffer
+	packScratch       []byte
+	decScratch        []byte
+	encKeyBuf         [64]byte
+	decKeyBuf         [64]byte
+	tcpMss            atomic.Int32
+	cipher            *ciphers.StreamCipher
 	hasSentHeader     bool
 	lastClientHash    []byte
 	lastServerHash    []byte
 	lastClientHashBuf [20]byte
 	lastServerHashBuf [20]byte
-	userKey        []byte
-	userKeyLen     int
-	base64UserKey  string
-	uid            [4]byte
-	salt           string
-	data           *AuthData
-	hmac           hmacMethod
-	hashDigest     hashDigestMethod
-	rnd            rndMethod
-	rndPkt         pktRndMethod
-	dataSizeList   []int
-	dataSizeList2  []int
-	chunkID        uint32
+	userKey           []byte
+	userKeyLen        int
+	base64UserKey     string
+	uid               [4]byte
+	salt              string
+	data              *AuthData
+	rnd               rndMethod
+	dataSizeList      []int
+	dataSizeList2     []int
+	chunkID           uint32
 }
 
 func NewAuthChainA() IProtocol {
 	a := &authChainA{
-		salt:       "auth_chain_a",
-		hmac:       common.HmacMD5Into,
-		hashDigest: common.SHA1Sum,
-		rnd:        authChainAGetRandLen,
-		rndPkt:     authChainAPktGetRandLen,
+		salt: "auth_chain_a",
+		rnd:  authChainAGetRandLen,
 		recvInfo: recvInfo{
 			recvID: 1,
 			buffer: &bytes.Buffer{},
@@ -171,17 +167,16 @@ func (a *authChainA) packData(outData []byte, data []byte, randLength int) {
 	}
 
 	keyLen := a.userKeyLen + 4
-	var keyStack [64]byte
 	var key []byte
-	if keyLen <= len(keyStack) {
-		key = keyStack[:keyLen]
+	if keyLen <= len(a.encKeyBuf) {
+		key = a.encKeyBuf[:keyLen]
 	} else {
 		key = make([]byte, keyLen)
 	}
 	copy(key, a.userKey)
 	a.chunkID++
 	binary.LittleEndian.PutUint32(key[a.userKeyLen:], a.chunkID)
-	a.lastClientHash = a.hmac(a.lastClientHashBuf[:0], key, outData[:outLength])
+	a.lastClientHash = common.HmacMD5Into(a.lastClientHashBuf[:0], key, outData[:outLength])
 	copy(outData[outLength:], a.lastClientHash[:2])
 }
 
@@ -212,7 +207,7 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 	// first 12 bytes
 	{
 		rand.Read(outData[:4])
-		a.lastClientHash = a.hmac(a.lastClientHashBuf[:0], key, outData[:4])
+		a.lastClientHash = common.HmacMD5Into(a.lastClientHashBuf[:0], key, outData[:4])
 		copy(outData[4:], a.lastClientHash[:8])
 	}
 	// uid & 16 bytes auth data
@@ -235,7 +230,7 @@ func (a *authChainA) packAuthData(data []byte) (outData []byte) {
 	}
 	// final HMAC
 	{
-		a.lastServerHash = a.hmac(a.lastServerHashBuf[:0], a.userKey, encrypt[0:20])
+		a.lastServerHash = common.HmacMD5Into(a.lastServerHashBuf[:0], a.userKey, encrypt[0:20])
 
 		copy(outData[12:], encrypt)
 		copy(outData[12+20:], a.lastServerHash[:4])
@@ -272,10 +267,10 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	rand.Read(authData[:])
 
 	var md5Buf [20]byte
-	md5Data := a.hmac(md5Buf[:0], a.Key, authData[:])
+	md5Data := common.HmacMD5Into(md5Buf[:0], a.Key, authData[:])
 
 	var rng crypto.Shift128plusContext
-	randDataLength := a.rndPkt(&rng, md5Data)
+	randDataLength := authChainAPktGetRandLen(&rng, md5Data)
 
 	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
@@ -298,7 +293,7 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	binary.LittleEndian.PutUint32(uidBuf[:], binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
 	buf.Write(uidBuf[:])
 	var tagBuf [20]byte
-	buf.Write(a.hmac(tagBuf[:0], a.userKey, buf.Bytes())[:1])
+	buf.Write(common.HmacMD5Into(tagBuf[:0], a.userKey, buf.Bytes())[:1])
 	return nil
 }
 
@@ -307,13 +302,13 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 		return nil, ErrAuthChainDataLengthError
 	}
 	var hmacBuf [20]byte
-	if !bytes.Equal(a.hmac(hmacBuf[:0], a.userKey, in[:len(in)-1])[:1], in[len(in)-1:]) {
+	if !bytes.Equal(common.HmacMD5Into(hmacBuf[:0], a.userKey, in[:len(in)-1])[:1], in[len(in)-1:]) {
 		return nil, ErrAuthChainIncorrectHMAC
 	}
-	md5Data := a.hmac(hmacBuf[:0], a.Key, in[len(in)-8:len(in)-1])
+	md5Data := common.HmacMD5Into(hmacBuf[:0], a.Key, in[len(in)-8:len(in)-1])
 
 	var rng crypto.Shift128plusContext
-	randDataLength := a.rndPkt(&rng, md5Data)
+	randDataLength := authChainAPktGetRandLen(&rng, md5Data)
 
 	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
@@ -379,10 +374,9 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 		return nil, 0, ErrAuthChainDataLengthError
 	}
 	keyLen := len(a.userKey) + 4
-	var keyStack [64]byte
 	var key []byte
-	if keyLen <= len(keyStack) {
-		key = keyStack[:keyLen]
+	if keyLen <= len(a.decKeyBuf) {
+		key = a.decKeyBuf[:keyLen]
 	} else {
 		key = make([]byte, keyLen)
 	}
@@ -402,7 +396,7 @@ func (a *authChainA) Decode(plainData []byte) (outData []byte, n int, err error)
 			break
 		}
 
-		hash := a.hmac(hashBuf[:0], key, plainData[:length-2])
+		hash := common.HmacMD5Into(hashBuf[:0], key, plainData[:length-2])
 		if !bytes.Equal(hash[:2], plainData[length-2:length]) {
 			return nil, 0, ErrAuthChainIncorrectHMAC
 		}

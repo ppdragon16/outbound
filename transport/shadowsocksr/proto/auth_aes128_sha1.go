@@ -1,10 +1,6 @@
 package proto
 
-import (
-	"bytes"
-
-	"github.com/daeuniverse/outbound/common"
-)
+import "bytes"
 
 func init() {
 	register("auth_aes128_sha1", NewAuthAES128SHA1)
@@ -12,10 +8,9 @@ func init() {
 
 func NewAuthAES128SHA1() IProtocol {
 	a := &authAES128{
-		salt:       "auth_aes128_sha1",
-		hmac:       common.HmacSHA1Into,
-		hashDigest: common.SHA1Sum,
-		packID:     1,
+		salt:    "auth_aes128_sha1",
+		useSHA1: true,
+		packID:  1,
 		recvInfo: recvInfo{
 			recvID: 1,
 			buffer: &bytes.Buffer{},

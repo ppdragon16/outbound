@@ -20,10 +20,8 @@ func init() {
 
 func NewAuthAES128MD5() IProtocol {
 	a := &authAES128{
-		salt:       "auth_aes128_md5",
-		hmac:       common.HmacMD5Into,
-		hashDigest: common.MD5Sum,
-		packID:     1,
+		salt:   "auth_aes128_md5",
+		packID: 1,
 		recvInfo: recvInfo{
 			recvID: 1,
 			buffer: &bytes.Buffer{},
@@ -42,14 +40,29 @@ type authAES128 struct {
 	recvInfo
 	encodeBuf     bytes.Buffer
 	packScratch   []byte
+	encKeyBuf     [64]byte
+	decKeyBuf     [64]byte
 	data          *AuthData
 	hasSentHeader bool
 	packID        uint32
 	userKey       []byte
 	uid           [4]byte
 	salt          string
-	hmac          hmacMethod
-	hashDigest    hashDigestMethod
+	useSHA1       bool
+}
+
+func (a *authAES128) hmac(dst, key, data []byte) []byte {
+	if a.useSHA1 {
+		return common.HmacSHA1Into(dst, key, data)
+	}
+	return common.HmacMD5Into(dst, key, data)
+}
+
+func (a *authAES128) hashDigest(data []byte) []byte {
+	if a.useSHA1 {
+		return common.SHA1Sum(data)
+	}
+	return common.MD5Sum(data)
 }
 
 func (a *authAES128) InitWithServerInfo(s *ServerInfo) {
@@ -95,10 +108,9 @@ func (a *authAES128) packData(data []byte) (outData []byte) {
 	binary.LittleEndian.PutUint16(outData[0:], uint16(outLength&0xFFFF))
 	// 2~3, hmac
 	keyLen := len(a.userKey) + 4
-	var keyStack [64]byte
 	var key []byte
-	if keyLen <= len(keyStack) {
-		key = keyStack[:keyLen]
+	if keyLen <= len(a.encKeyBuf) {
+		key = a.encKeyBuf[:keyLen]
 	} else {
 		key = make([]byte, keyLen)
 	}
@@ -260,10 +272,9 @@ func (a *authAES128) Decode(plainData []byte) ([]byte, int, error) {
 	plainLength := len(plainData)
 	readlenth := 0
 	keyLen := len(a.userKey) + 4
-	var keyStack [64]byte
 	var key []byte
-	if keyLen <= len(keyStack) {
-		key = keyStack[:keyLen]
+	if keyLen <= len(a.decKeyBuf) {
+		key = a.decKeyBuf[:keyLen]
 	} else {
 		key = make([]byte, keyLen)
 	}

@@ -85,13 +85,14 @@ func (r *chunkRing) tryAppendTail(chunk []byte) bool {
 // compactAndPush merges all queued unread bytes and extra into a single pooled
 // buffer when the ring hits maxChunkRingSize with many tiny chunks (< maxCoalescedBytes),
 // preventing packetStream.ReadFromAddrPort from deadlocking on >512 tiny chunks.
-func (r *chunkRing) compactAndPush(extra []byte, recycled *[][]byte) bool {
+func (r *chunkRing) compactAndPush(extra []byte, recycled [][]byte) (bool, [][]byte) {
 	total := r.avail + len(extra)
 	if total > maxCoalescedBytes {
-		return false
+		return false, recycled
 	}
 	merged := pool.GetBuffer(total)
-	n := r.readCollect(merged[:r.avail], recycled)
+	var n int
+	n, recycled = r.readCollect(merged[:r.avail], recycled)
 	copy(merged[n:], extra)
 	r.buf[0] = merged
 	r.head = 0
@@ -99,7 +100,7 @@ func (r *chunkRing) compactAndPush(extra []byte, recycled *[][]byte) bool {
 	r.cnt = 1
 	r.off = 0
 	r.avail = total
-	return true
+	return true, recycled
 }
 
 func (r *chunkRing) pop() []byte {
@@ -140,9 +141,9 @@ func (r *chunkRing) available() int {
 
 // readCollect copies up to len(p) bytes from the ring into p, consuming them.
 // Partially-consumed chunks stay in the ring; fully-consumed chunks are
-// appended to *recycled so the caller can return them to the pool AFTER
-// releasing readMu. Returns the number of bytes copied.
-func (r *chunkRing) readCollect(p []byte, recycled *[][]byte) int {
+// appended to recycled and returned so the caller can return them to the pool
+// AFTER releasing readMu without taking the address of a stack slice.
+func (r *chunkRing) readCollect(p []byte, recycled [][]byte) (int, [][]byte) {
 	total := 0
 	for total < len(p) && !r.isEmpty() {
 		chunk := r.buf[r.head][r.off:]
@@ -151,18 +152,17 @@ func (r *chunkRing) readCollect(p []byte, recycled *[][]byte) int {
 		r.off += n
 		r.avail -= n
 		if r.off >= len(r.buf[r.head]) {
-			*recycled = append(*recycled, r.pop())
+			recycled = append(recycled, r.pop())
 		}
 	}
-	return total
+	return total, recycled
 }
 
 // read copies up to len(p) bytes from the ring into p, returning consumed
 // chunks directly to the pool (kept for direct ring callers/tests).
 func (r *chunkRing) read(p []byte) int {
 	var buf [8][]byte
-	recycled := buf[:0]
-	n := r.readCollect(p, &recycled)
+	n, recycled := r.readCollect(p, buf[:0])
 	for _, c := range recycled {
 		pool.PutBuffer(c)
 	}
@@ -265,7 +265,7 @@ func (c *stream) Read(b []byte) (n int, err error) {
 		return 0, io.EOF
 	}
 
-	n = c.readRing.readCollect(b, &recycled)
+	n, recycled = c.readRing.readCollect(b, recycled)
 	c.readCond.Signal() // wake a blocked pushData
 	c.readMu.Unlock()
 
@@ -339,8 +339,7 @@ func (c *stream) pushData(chunk []byte) {
 			c.readMu.Unlock()
 			return
 		}
-		var recycled [][]byte
-		if c.readRing.compactAndPush(chunk, &recycled) {
+		if ok, recycled := c.readRing.compactAndPush(chunk, nil); ok {
 			c.readCond.Signal()
 			c.readMu.Unlock()
 			pool.PutBuffer(chunk)
@@ -596,8 +595,9 @@ func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) 
 	}
 
 	var lenBuf [2]byte
-	ps.readRing.readCollect(lenBuf[:], &recycled)
-	n := ps.readRing.readCollect(p[:length], &recycled)
+	_, recycled = ps.readRing.readCollect(lenBuf[:], recycled)
+	var n int
+	n, recycled = ps.readRing.readCollect(p[:length], recycled)
 	ps.readCond.Broadcast() // wake a blocked pushData (ring may have been full)
 	ps.readMu.Unlock()
 

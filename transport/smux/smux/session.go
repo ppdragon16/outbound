@@ -890,8 +890,8 @@ EVENT_LOOP:
 // writeControlFrame writes the control frame to the underlying connection
 // and returns the number of bytes written if successful
 func (s *Session) writeControlFrame(f Frame) (n int, err error) {
-	timer := time.NewTimer(openCloseTimeout)
-	defer timer.Stop()
+	timer := getTimer(openCloseTimeout)
+	defer putTimer(timer)
 
 	return s.writeFrameInternal(f, timer.C, CLSCTRL)
 }
