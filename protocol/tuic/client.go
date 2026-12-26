@@ -540,15 +540,6 @@ func writeConnectBuf(metadata *protocol.Metadata) []byte {
 	var addrBytes []byte
 
 	switch metadata.Type {
-	case protocol.MetadataTypeIPv4:
-		addrType = AtypIPv4
-		addrLen = net.IPv4len
-		if metadata.CachedAddr.IsValid() {
-			ip4 := metadata.CachedAddr.As4()
-			addrBytes = ip4[:]
-		} else {
-			addrBytes = net.ParseIP(metadata.Hostname).To4()
-		}
 	case protocol.MetadataTypeIPv6:
 		addrType = AtypIPv6
 		addrLen = net.IPv6len
@@ -561,8 +552,7 @@ func writeConnectBuf(metadata *protocol.Metadata) []byte {
 	case protocol.MetadataTypeDomain:
 		addrType = AtypDomainName
 		addrLen = 1 + len(metadata.Hostname)
-		// addrBytes will be assembled directly into buf below
-	default:
+	default: // protocol.MetadataTypeIPv4 and fallback
 		addrType = AtypIPv4
 		addrLen = net.IPv4len
 		if metadata.CachedAddr.IsValid() {
@@ -579,11 +569,10 @@ func writeConnectBuf(metadata *protocol.Metadata) []byte {
 	buf[0] = Ver5
 	buf[1] = byte(ConnectType)
 	buf[2] = addrType
-	switch metadata.Type {
-	case protocol.MetadataTypeDomain:
+	if addrType == AtypDomainName {
 		buf[3] = byte(len(metadata.Hostname))
 		copy(buf[4:], metadata.Hostname)
-	case protocol.MetadataTypeIPv4, protocol.MetadataTypeIPv6:
+	} else {
 		copy(buf[3:], addrBytes)
 	}
 	binary.BigEndian.PutUint16(buf[3+addrLen:], metadata.Port)

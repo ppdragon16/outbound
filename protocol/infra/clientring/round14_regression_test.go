@@ -20,7 +20,6 @@ func TestRingReopenAfterClose(t *testing.T) {
 			closed++
 			return nil
 		},
-		1,
 		func(error) bool { return false },
 	)
 
@@ -86,7 +85,6 @@ func TestRingCloseConcurrentWithReopenDoesNotLeakOrCloseNewClients(t *testing.T)
 			mu.Unlock()
 			return nil
 		},
-		2,
 		func(err error) bool { return errors.Is(err, errFailover) },
 	)
 

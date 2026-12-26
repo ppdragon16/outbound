@@ -23,37 +23,41 @@ func NewSocks5Dialer(s string, d netproxy.Dialer) (netproxy.Dialer, error) {
 	return NewSocks5(s, d)
 }
 
+func (s *Socks5) dialAndConnect(ctx context.Context, cmd byte, target string) (net.Conn, socks.Addr, error) {
+	c, err := s.ParentDialer.DialContext(ctx, "tcp", s.addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(deadline)
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.SetDeadline(time.Now())
+	})
+	buf := pool.GetBuffer(socks.MaxAddrLen)
+	defer pool.PutBuffer(buf)
+	bAddr, err := s.connect(c, target, cmd, buf)
+	canceled := !stopCancel()
+	if err != nil {
+		_ = c.Close()
+		if canceled && ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = c.Close()
+		return nil, nil, ctxErr
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c, bAddr, nil
+}
+
 func (s *Socks5) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp":
-		c, err := s.ParentDialer.DialContext(ctx, s.network, s.addr)
-		if err != nil {
-			return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
-		}
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = c.SetDeadline(deadline)
-		}
-		stopCancel := context.AfterFunc(ctx, func() {
-			_ = c.SetDeadline(time.Now())
-		})
-		// the size here is just an estimate
-		buf := pool.GetBuffer(socks.MaxAddrLen)
-		defer pool.PutBuffer(buf)
-		_, err = s.connect(c, address, socks.CmdConnect, buf)
-		canceled := !stopCancel()
-		if err != nil {
-			_ = c.Close()
-			if canceled && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			_ = c.Close()
-			return nil, ctxErr
-		}
-		_ = c.SetDeadline(time.Time{})
-		return c, nil
+		c, _, err := s.dialAndConnect(ctx, socks.CmdConnect, address)
+		return c, err
 	case "udp":
 		c, err := s.ListenPacket(ctx, address)
 		if err != nil {
@@ -69,19 +73,6 @@ func (s *Socks5) DialContext(ctx context.Context, network, address string) (net.
 }
 
 func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	ctrlConn, err := s.ParentDialer.DialContext(ctx, s.network, s.addr)
-	if err != nil {
-		return nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = ctrlConn.SetDeadline(deadline)
-	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = ctrlConn.SetDeadline(time.Now())
-	})
-	// the size here is just an estimate
-	buf := pool.GetBuffer(socks.MaxAddrLen)
-	defer pool.PutBuffer(buf)
 	// RFC 1928 section 7: the DST.ADDR/DST.PORT of a UDP ASSOCIATE request
 	// carries the address the client expects to send UDP datagrams *from*,
 	// and the server MAY use it to restrict the association. It is not the
@@ -90,20 +81,10 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	// (daeuniverse/dae#1144). dae cannot know its post-NAT source address, so
 	// the RFC's all-zeros form ("address unspecified") is the only correct
 	// value.
-	uAddr, err := s.connect(ctrlConn, "0.0.0.0:0", socks.CmdUDPAssociate, buf)
-	canceled := !stopCancel()
+	ctrlConn, uAddr, err := s.dialAndConnect(ctx, socks.CmdUDPAssociate, "0.0.0.0:0")
 	if err != nil {
-		_ = ctrlConn.Close()
-		if canceled && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, err
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		_ = ctrlConn.Close()
-		return nil, ctxErr
-	}
-	_ = ctrlConn.SetDeadline(time.Time{})
 
 	uAddress := uAddr.String()
 	h, p, err := net.SplitHostPort(uAddress)

@@ -75,9 +75,6 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			Host:     host,
 			Path:     s.Plugin.Opts.Path,
 		}
-		if err != nil {
-			return nil, err
-		}
 	case "v2ray-plugin":
 		// https://github.com/teddysun/v2ray-plugin
 		switch s.Plugin.Opts.Obfs {
@@ -142,8 +139,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 	}
 	if s.Multiplex {
 		return &smux.Smux{
-			Dialer:         dialer,
-			PassthroughUdp: true,
+			Dialer: dialer,
 		}, nil
 	} else {
 		return dialer, nil

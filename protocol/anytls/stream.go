@@ -113,7 +113,6 @@ func (r *chunkRing) pop() []byte {
 	return chunk
 }
 
-func (r *chunkRing) isFull() bool  { return r.cnt >= maxChunkRingSize }
 func (r *chunkRing) isEmpty() bool { return r.cnt == 0 }
 
 // peekUint16 reads the next 2 big-endian bytes without consuming or releasing
@@ -646,14 +645,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 			tgtAddrLen = 19 // ATYP(1) + IPv6(16) + Port(2)
 		}
 		udpLen := 1 + tgtAddrLen + 2 + len(p)
-		if udpLen <= maxFramePayloadSize {
-			// Single-buffer encode: anytls PSH header + UDP addr header + payload.
-			buf := pool.GetBuffer(headerOverHeadSize + udpLen)
-			defer pool.PutBuffer(buf)
-			buf[0] = cmdPSH
-			binary.BigEndian.PutUint32(buf[1:], ps.id)
-			binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
-			data := buf[headerOverHeadSize:]
+		putUDPFirstHeader := func(data []byte) {
 			data[0] = 1
 			if addr.Is4() {
 				data[1] = socks.ATypIP4
@@ -668,6 +660,15 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 			}
 			binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
 			copy(data[1+tgtAddrLen+2:], p)
+		}
+		if udpLen <= maxFramePayloadSize {
+			// Single-buffer encode: anytls PSH header + UDP addr header + payload.
+			buf := pool.GetBuffer(headerOverHeadSize + udpLen)
+			defer pool.PutBuffer(buf)
+			buf[0] = cmdPSH
+			binary.BigEndian.PutUint32(buf[1:], ps.id)
+			binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
+			putUDPFirstHeader(buf[headerOverHeadSize:])
 			if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.id, ps.getWriteDeadline); err != nil {
 				return 0, err
 			}
@@ -676,20 +677,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		}
 		data := pool.GetBuffer(udpLen)
 		defer pool.PutBuffer(data)
-		data[0] = 1
-		if addr.Is4() {
-			data[1] = socks.ATypIP4
-			ip4 := addr.As4()
-			copy(data[2:6], ip4[:])
-			binary.BigEndian.PutUint16(data[6:8], ap.Port())
-		} else {
-			data[1] = socks.ATypIP6
-			ip16 := addr.As16()
-			copy(data[2:18], ip16[:])
-			binary.BigEndian.PutUint16(data[18:20], ap.Port())
-		}
-		binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
-		copy(data[1+tgtAddrLen+2:], p)
+		putUDPFirstHeader(data)
 
 		nw, err := writeDataFramesForStream(ps.session, ps.stream, data)
 		if err != nil {

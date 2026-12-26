@@ -30,7 +30,6 @@ func newClientRing(newClient func(capabilityCallback func(n int64)) *clientImpl,
 			newClient,
 			func(cli *clientImpl, fn func()) { cli.setOnClose(fn) },
 			func(cli *clientImpl) error { cli.Close(); return nil },
-			reserved,
 			isFailoverErr,
 		),
 	}

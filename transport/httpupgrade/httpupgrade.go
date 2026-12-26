@@ -14,6 +14,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/ua"
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	transportTls "github.com/daeuniverse/outbound/transport/tls"
@@ -21,12 +22,9 @@ import (
 
 type Dialer struct {
 	protocol.StatelessDialer
-	tlsConfig  *utls.Config
-	addr       string
-	host       string
-	path       string
-	serverName string
-	skipVerify bool
+	tlsConfig *utls.Config
+	host      string
+	path      string
 	// headers keeps the upgrade handshake's cleartext headers in sync with the
 	// impersonated TLS fingerprint. nil means "no fingerprint context" and
 	// falls back to the default browser headers at request time.
@@ -53,32 +51,27 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		path = "/" + path
 	}
 
+	host := query.Get("host")
+	if host == "" {
+		host = u.Hostname()
+	}
+
 	t := &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: d,
 		},
-		addr: u.Host,
+		host: host,
 		path: path,
 	}
 
-	if query.Get("allowInsecure") == "true" || query.Get("allowInsecure") == "1" ||
-		query.Get("skipVerify") == "true" || query.Get("skipVerify") == "1" {
-		t.skipVerify = true
-	}
-
-	t.host = query.Get("host")
-	if t.host == "" {
-		t.host = u.Hostname()
-	}
-
 	if u.Scheme == "https" {
-		t.serverName = query.Get("serverName")
-		if t.serverName == "" {
-			t.serverName = u.Hostname()
+		serverName := query.Get("serverName")
+		if serverName == "" {
+			serverName = u.Hostname()
 		}
 		t.tlsConfig = &utls.Config{
-			ServerName:         t.serverName,
-			InsecureSkipVerify: t.skipVerify,
+			ServerName:         serverName,
+			InsecureSkipVerify: dialer.ParseAllowInsecure(query),
 			NextProtos:         []string{"http/1.1"},
 		}
 	}

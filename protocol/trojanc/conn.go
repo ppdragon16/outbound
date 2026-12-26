@@ -13,8 +13,7 @@ import (
 )
 
 var (
-	CRLF        = []byte{13, 10}
-	FailAuthErr = fmt.Errorf("incorrect password")
+	CRLF = []byte{13, 10}
 )
 
 const (
@@ -34,17 +33,6 @@ type Conn struct {
 	// a short write may have left a partial frame on the wire, and the peer
 	// would mis-parse anything appended after it.
 	writeBroken bool
-}
-
-func ParseNetwork(n byte) string {
-	switch n {
-	case CommandConnect:
-		return "tcp"
-	case CommandUDP:
-		return "udp"
-	default:
-		return "invalid"
-	}
 }
 
 func NetworkToByte(network string) byte {

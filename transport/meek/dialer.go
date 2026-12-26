@@ -17,12 +17,7 @@ import (
 
 type Dialer struct {
 	protocol.StatelessDialer
-	addr       string
-	url        string
-	serverName string
-	skipVerify bool
-	alpn       []string
-	tripper    *httpTripperClient
+	tripper *httpTripperClient
 }
 
 func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
@@ -31,20 +26,13 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		return nil, fmt.Errorf("NewMeek: %w", err)
 	}
 
-	m := &Dialer{
-		StatelessDialer: protocol.StatelessDialer{
-			ParentDialer: d,
-		},
-		addr: u.Host,
-	}
-
 	query := u.Query()
-	m.url = query.Get("url")
-	if m.url == "" {
+	rawURL := query.Get("url")
+	if rawURL == "" {
 		return nil, fmt.Errorf("NewMeek: url is empty")
 	}
 
-	meekUrl, err := url.Parse(m.url)
+	meekUrl, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("NewMeek: %w", err)
 	}
@@ -52,50 +40,46 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		return nil, fmt.Errorf("NewMeek: unimplemented backdrop")
 	}
 
-	// skipVerify
-	m.skipVerify = dialer.ParseAllowInsecure(query)
-	// alpn
-	if query.Get("alpn") != "" {
-		// Set it not nil.
-		m.alpn = strings.Split(query.Get("alpn"), ",")
-	} else {
-		m.alpn = []string{"h2", "http/1.1"}
+	alpn := []string{"h2", "http/1.1"}
+	if qAlpn := query.Get("alpn"); qAlpn != "" {
+		alpn = strings.Split(qAlpn, ",")
 	}
-	// serverName
-	m.serverName = query.Get("serverName")
-	if m.serverName == "" {
-		m.serverName = u.Hostname()
+	serverName := query.Get("serverName")
+	if serverName == "" {
+		serverName = u.Hostname()
 	}
 
 	// The HTTP transport is built once per dialer: the meek URL, the TLS
 	// settings and the parent dialer never vary per connection, so no
 	// cross-proxy cache is needed.
-	tripper := &httpTripperClient{
-		url: m.url,
-		roundTripper: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				rc, err := d.DialContext(ctx, network, addr)
-				if err != nil {
-					return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
-				}
-				return rc, nil
-			},
-			TLSClientConfig: &tls.Config{
-				ServerName:         m.serverName,
-				InsecureSkipVerify: m.skipVerify,
-				NextProtos:         m.alpn,
-			},
-			ForceAttemptHTTP2: true,
-			// Without an idle timeout the transport pins its TLS
-			// connections (and their read/write goroutines) for the
-			// process lifetime; nothing reaps transports explicitly.
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+	return &Dialer{
+		StatelessDialer: protocol.StatelessDialer{
+			ParentDialer: d,
 		},
-	}
-	m.tripper = tripper
-
-	return m, nil
+		tripper: &httpTripperClient{
+			url: rawURL,
+			roundTripper: &http.Transport{
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					rc, err := d.DialContext(ctx, network, addr)
+					if err != nil {
+						return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
+					}
+					return rc, nil
+				},
+				TLSClientConfig: &tls.Config{
+					ServerName:         serverName,
+					InsecureSkipVerify: dialer.ParseAllowInsecure(query),
+					NextProtos:         alpn,
+				},
+				ForceAttemptHTTP2: true,
+				// Without an idle timeout the transport pins its TLS
+				// connections (and their read/write goroutines) for the
+				// process lifetime; nothing reaps transports explicitly.
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+			},
+		},
+	}, nil
 }
 
 var defaultClientConfig = &config{

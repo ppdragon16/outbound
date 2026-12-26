@@ -626,22 +626,23 @@ func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadClose
 	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody}
 }
 
+type h2Deadline struct {
+	timer    *time.Timer
+	deadline time.Time
+	expired  bool
+	inFlight int
+}
+
 type http2Conn struct {
 	net.Conn
 	in     *io.PipeWriter
 	out    io.ReadCloser
 	cancel context.CancelFunc
 
-	dlMu         sync.Mutex
-	closed       bool
-	readTimer    *time.Timer
-	writeTimer   *time.Timer
-	readDeadline time.Time
-	writeDeadl   time.Time
-	readExpired  bool
-	writeExpired bool
-	inRead       int
-	inWrite      int
+	dlMu    sync.Mutex
+	closed  bool
+	readDL  h2Deadline
+	writeDL h2Deadline
 }
 
 func (h *http2Conn) SetDeadline(t time.Time) error {
@@ -651,25 +652,25 @@ func (h *http2Conn) SetDeadline(t time.Time) error {
 	return h.SetWriteDeadline(t)
 }
 
-func (h *http2Conn) SetReadDeadline(t time.Time) error {
+func (h *http2Conn) setDirDeadline(d *h2Deadline, t time.Time) error {
 	h.dlMu.Lock()
 	if h.closed {
 		h.dlMu.Unlock()
 		return net.ErrClosed
 	}
-	if h.readTimer != nil {
-		h.readTimer.Stop()
+	if d.timer != nil {
+		d.timer.Stop()
 	}
-	h.readDeadline = t
+	d.deadline = t
 	if t.IsZero() {
-		h.readExpired = false
+		d.expired = false
 		h.dlMu.Unlock()
 		return nil
 	}
 	dur := time.Until(t)
 	if dur <= 0 {
-		h.readExpired = true
-		abort := h.inRead > 0
+		d.expired = true
+		abort := d.inFlight > 0
 		cancel := h.cancel
 		h.dlMu.Unlock()
 		if abort && cancel != nil {
@@ -677,94 +678,44 @@ func (h *http2Conn) SetReadDeadline(t time.Time) error {
 		}
 		return nil
 	}
-	h.readExpired = false
-	if h.readTimer == nil {
-		h.readTimer = time.AfterFunc(dur, h.onReadTimeout)
+	d.expired = false
+	if d.timer == nil {
+		d.timer = time.AfterFunc(dur, func() { h.onDirTimeout(d) })
 	} else {
-		h.readTimer.Reset(dur)
+		d.timer.Reset(dur)
 	}
 	h.dlMu.Unlock()
 	return nil
 }
 
-func (h *http2Conn) onReadTimeout() {
+func (h *http2Conn) onDirTimeout(d *h2Deadline) {
 	h.dlMu.Lock()
-	if h.closed || h.readDeadline.IsZero() {
+	if h.closed || d.deadline.IsZero() {
 		h.dlMu.Unlock()
 		return
 	}
-	if rem := time.Until(h.readDeadline); rem > 0 {
-		if h.readTimer != nil {
-			h.readTimer.Reset(rem)
+	if rem := time.Until(d.deadline); rem > 0 {
+		if d.timer != nil {
+			d.timer.Reset(rem)
 		}
 		h.dlMu.Unlock()
 		return
 	}
-	h.readExpired = true
-	abort := h.inRead > 0
+	d.expired = true
+	abort := d.inFlight > 0
 	cancel := h.cancel
 	h.dlMu.Unlock()
 	if abort && cancel != nil {
 		cancel()
 	}
+}
+
+func (h *http2Conn) SetReadDeadline(t time.Time) error {
+	return h.setDirDeadline(&h.readDL, t)
 }
 
 func (h *http2Conn) SetWriteDeadline(t time.Time) error {
-	h.dlMu.Lock()
-	if h.closed {
-		h.dlMu.Unlock()
-		return net.ErrClosed
-	}
-	if h.writeTimer != nil {
-		h.writeTimer.Stop()
-	}
-	h.writeDeadl = t
-	if t.IsZero() {
-		h.writeExpired = false
-		h.dlMu.Unlock()
-		return nil
-	}
-	dur := time.Until(t)
-	if dur <= 0 {
-		h.writeExpired = true
-		abort := h.inWrite > 0
-		cancel := h.cancel
-		h.dlMu.Unlock()
-		if abort && cancel != nil {
-			cancel()
-		}
-		return nil
-	}
-	h.writeExpired = false
-	if h.writeTimer == nil {
-		h.writeTimer = time.AfterFunc(dur, h.onWriteTimeout)
-	} else {
-		h.writeTimer.Reset(dur)
-	}
-	h.dlMu.Unlock()
-	return nil
-}
-
-func (h *http2Conn) onWriteTimeout() {
-	h.dlMu.Lock()
-	if h.closed || h.writeDeadl.IsZero() {
-		h.dlMu.Unlock()
-		return
-	}
-	if rem := time.Until(h.writeDeadl); rem > 0 {
-		if h.writeTimer != nil {
-			h.writeTimer.Reset(rem)
-		}
-		h.dlMu.Unlock()
-		return
-	}
-	h.writeExpired = true
-	abort := h.inWrite > 0
-	cancel := h.cancel
-	h.dlMu.Unlock()
-	if abort && cancel != nil {
-		cancel()
-	}
+	return h.setDirDeadline(&h.writeDL, t)
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -773,18 +724,18 @@ func (h *http2Conn) Read(p []byte) (n int, err error) {
 		h.dlMu.Unlock()
 		return 0, net.ErrClosed
 	}
-	if h.readExpired {
+	if h.readDL.expired {
 		h.dlMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	h.inRead++
+	h.readDL.inFlight++
 	h.dlMu.Unlock()
 
 	n, err = h.out.Read(p)
 
 	h.dlMu.Lock()
-	h.inRead--
-	timedOut := h.readExpired && err != nil && !h.closed
+	h.readDL.inFlight--
+	timedOut := h.readDL.expired && err != nil && !h.closed
 	h.dlMu.Unlock()
 	if timedOut {
 		return n, os.ErrDeadlineExceeded
@@ -798,18 +749,18 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 		h.dlMu.Unlock()
 		return 0, net.ErrClosed
 	}
-	if h.writeExpired {
+	if h.writeDL.expired {
 		h.dlMu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
-	h.inWrite++
+	h.writeDL.inFlight++
 	h.dlMu.Unlock()
 
 	n, err = h.in.Write(p)
 
 	h.dlMu.Lock()
-	h.inWrite--
-	timedOut := h.writeExpired && err != nil && !h.closed
+	h.writeDL.inFlight--
+	timedOut := h.writeDL.expired && err != nil && !h.closed
 	h.dlMu.Unlock()
 	if timedOut {
 		return n, os.ErrDeadlineExceeded
@@ -820,11 +771,11 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 func (h *http2Conn) Close() error {
 	h.dlMu.Lock()
 	h.closed = true
-	if h.readTimer != nil {
-		h.readTimer.Stop()
+	if h.readDL.timer != nil {
+		h.readDL.timer.Stop()
 	}
-	if h.writeTimer != nil {
-		h.writeTimer.Stop()
+	if h.writeDL.timer != nil {
+		h.writeDL.timer.Stop()
 	}
 	cancel := h.cancel
 	h.dlMu.Unlock()
@@ -925,41 +876,28 @@ func (p *h2ConnsPool) registerAddrToMagicNetworkMapping(addr string, magicNetwor
 	p.addr2Somark.Store(addr, magicNetwork)
 }
 
-func (p *h2ConnsPool) GetUnderlayConn(c *http2.ClientConn) (net.Conn, error) {
-	p.mu.Lock()
-	ident, ok := p.h2Conn2Ident[c]
-	p.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("GetUnderlayConn: not found")
-	}
-	return ident.ele.Value.(*h2Conn).rawConn, nil
-}
-
 func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetwork string) (net.Conn, *http2.ClientConn, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, nil, net.ErrClosed
 	}
-	if p.h2ConnsPool[addr] == nil {
-		p.h2ConnsPool[addr] = newLockedList()
+	conns := p.h2ConnsPool[addr]
+	if conns == nil {
+		conns = newLockedList()
+		p.h2ConnsPool[addr] = conns
 	}
-	conns, cachedConnsFound := p.h2ConnsPool[addr]
 	p.mu.Unlock()
 
-	if cachedConnsFound {
-		conns.mu.Lock()
-		if conns.l.Len() > 0 {
-			for p := conns.l.Front(); p != nil; p = p.Next() {
-				h2Conn := p.Value.(*h2Conn)
-				if h2Conn.h2Conn.CanTakeNewRequest() {
-					conns.mu.Unlock()
-					return h2Conn.rawConn, h2Conn.h2Conn, nil
-				}
-			}
+	conns.mu.Lock()
+	for e := conns.l.Front(); e != nil; e = e.Next() {
+		hc := e.Value.(*h2Conn)
+		if hc.h2Conn.CanTakeNewRequest() {
+			conns.mu.Unlock()
+			return hc.rawConn, hc.h2Conn, nil
 		}
-		conns.mu.Unlock()
 	}
+	conns.mu.Unlock()
 
 	// New.
 	ctx, cancel := netproxy.NewDialTimeoutContext()

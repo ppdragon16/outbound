@@ -252,7 +252,6 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 	b.resetShortTermModel()
 	b.initRoundCounting()
 	b.resetFullBW()
-	b.initPacingRate()
 	b.enterStartup()
 	return b
 }
@@ -1146,16 +1145,6 @@ func (b *bbr3Sender) advanceMaxBwFilter() {
 func (b *bbr3Sender) maxBw() Bandwidth { return b.maxBwFilter.GetBest() }
 
 // ------------------------------------------------------------ control params
-
-// initPacingRate implements InitPacingRate (draft L4276-4278). The RTT
-// provider may not be wired yet at construction; in that case the initial
-// rate is derived lazily on first use (see ensureInitialPacingRate).
-func (b *bbr3Sender) initPacingRate() {
-	if b.rttStats == nil {
-		return
-	}
-	b.ensureInitialPacingRate()
-}
 
 func (b *bbr3Sender) ensureInitialPacingRate() {
 	if b.pacingRate != 0 || b.rttStats == nil {

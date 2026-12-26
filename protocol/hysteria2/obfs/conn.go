@@ -505,13 +505,3 @@ func (c *obfsPacketConnOOB) obfuscateSegments(b []byte, segSize int) ([]byte, er
 	}
 	return wire[:dst], nil
 }
-
-// withUDPSegmentSize returns a copy of oob whose UDP_SEGMENT control message
-// carries size. The copy is owned by the conn and valid until the next write.
-func (c *obfsPacketConnOOB) withUDPSegmentSize(oob []byte, size uint16) ([]byte, error) {
-	c.writeOOB = append(c.writeOOB[:0], oob...)
-	if err := setUDPSegmentSize(c.writeOOB, size); err != nil {
-		return nil, err
-	}
-	return c.writeOOB, nil
-}

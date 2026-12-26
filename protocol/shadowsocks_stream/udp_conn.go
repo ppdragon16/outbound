@@ -47,20 +47,10 @@ func (c *UdpConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
 	wireBuf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(wireBuf)
 
-	n, _, err = c.PacketConn.ReadFrom(wireBuf)
+	data, err := c.ReadTransportInPlace(wireBuf)
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-
-	if n < ivLen {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
-	}
-	dec, err := c.cipher.NewDecryptor(wireBuf[:ivLen])
-	if err != nil {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
-	}
-	data := wireBuf[ivLen:n]
-	dec.XORKeyStream(data, data)
 
 	addrLen, from, err := socks.SplitAddrPort(data)
 	if err != nil {
@@ -79,14 +69,9 @@ func (c *UdpConn) writeTo(p []byte, addr socks.Addr) (n int, err error) {
 	infoIvLen := c.cipher.InfoIVLen()
 	buf := pool.GetBuffer(infoIvLen + len(addr) + len(p))
 	defer pool.PutBuffer(buf)
-	enc, err := c.cipher.NewEncryptor(buf)
-	if err != nil {
-		return 0, err
-	}
 	copy(buf[infoIvLen:], addr)
 	copy(buf[infoIvLen+len(addr):], p)
-	enc.XORKeyStream(buf[infoIvLen:], buf[infoIvLen:])
-	if _, err = c.PacketConn.WriteTo(buf, c.proxyAddr); err != nil {
+	if err = c.WriteTransportInPlace(buf, infoIvLen); err != nil {
 		return 0, err
 	}
 	return len(p), nil

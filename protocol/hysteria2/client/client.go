@@ -25,18 +25,12 @@ import (
 )
 
 const (
-	closeErrCodeOK            = 0x100 // HTTP3 ErrCodeNoError
 	closeErrCodeProtocolError = 0x101 // HTTP3 ErrCodeGeneralProtocolError
 )
 
-type HandshakeInfo struct {
-	UDPEnabled bool
-	Tx         uint64 // 0 if using BBR
-}
-
 type Client struct {
 	config *Config
-	addrs  *addrsCache // nil when config.ServerAddr is empty: frozen candidates
+	addrs  *common.AddrCache // nil when config.ServerAddr is empty: frozen candidates
 
 	mu            sync.Mutex
 	pktConn       net.PacketConn
@@ -57,7 +51,7 @@ func NewClient(config *Config) (*Client, error) {
 		config: config,
 	}
 	if config.ServerAddr != "" {
-		c.addrs = newAddrsCache(config.Addrs, config.addrResolver())
+		c.addrs = common.NewAddrCache(config.Addrs, config.addrResolver())
 	}
 	return c, nil
 }
@@ -82,12 +76,6 @@ func (c *Client) openStreamWithAddrs(ctx context.Context) (*utils.QStream, net.A
 		return nil, nil, nil, err
 	}
 	return &utils.QStream{Stream: stream}, conn.LocalAddr(), conn.RemoteAddr(), nil
-}
-
-// OpenStream wraps the stream with QStream, which handles Close() properly.
-func (c *Client) OpenStream(ctx context.Context) (*utils.QStream, error) {
-	stream, _, _, err := c.openStreamWithAddrs(ctx)
-	return stream, err
 }
 
 func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.Time) (net.Conn, error) {

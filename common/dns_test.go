@@ -50,21 +50,3 @@ func TestPreferredIPAddr(t *testing.T) {
 		}
 	})
 }
-
-func TestSortIPAddrsIPv4First(t *testing.T) {
-	ipv4a := net.IPAddr{IP: net.ParseIP("54.179.166.68")}
-	ipv4b := net.IPAddr{IP: net.ParseIP("13.212.112.87")}
-	ipv6a := net.IPAddr{IP: net.ParseIP("2406:da18:d40:a100:80f1:dc88:36a6:4ecd")}
-	ipv6b := net.IPAddr{IP: net.ParseIP("2406:da14:40b:ab00:5cc3:7530:b88a:3156")}
-
-	got := sortIPAddrsIPv4First([]net.IPAddr{ipv6a, ipv4a, ipv6b, ipv4b})
-	want := []net.IPAddr{ipv4a, ipv4b, ipv6a, ipv6b}
-	if len(got) != len(want) {
-		t.Fatalf("len = %d, want %d", len(got), len(want))
-	}
-	for i := range want {
-		if !got[i].IP.Equal(want[i].IP) {
-			t.Fatalf("got[%d] = %v, want %v", i, got[i].IP, want[i].IP)
-		}
-	}
-}

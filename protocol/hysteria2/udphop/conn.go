@@ -237,29 +237,32 @@ func (u *udpHopPacketConn) hop() {
 	go u.recvLoop(newConn)
 }
 
-func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+func (u *udpHopPacketConn) recvPacket(b []byte) (int, net.Addr, netip.AddrPort, error) {
 	select {
 	case <-u.ctx.Done():
-		return 0, nil, net.ErrClosed
+		return 0, nil, netip.AddrPort{}, net.ErrClosed
 	case <-u.readDeadline.Wait():
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	default:
 	}
 	select {
 	case <-u.ctx.Done():
-		return 0, nil, net.ErrClosed
+		return 0, nil, netip.AddrPort{}, net.ErrClosed
 	case <-u.readDeadline.Wait():
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	case p := <-u.recvQueue:
 		if p.Err != nil {
-			return 0, nil, p.Err
+			return 0, nil, netip.AddrPort{}, p.Err
 		}
-		// Currently we do not check whether the packet is from
-		// the server or not due to performance reasons.
 		n := copy(b, p.Buf[:p.N])
 		pool.PutBuffer(p.Buf)
-		return n, p.Addr, nil
+		return n, p.Addr, p.AddrPort, nil
 	}
+}
+
+func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+	n, addr, _, err = u.recvPacket(b)
+	return n, addr, err
 }
 
 // ReadFromAddrPort is the allocation-free read path consumed by the quic-go
@@ -271,26 +274,8 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 // *net.UDPAddr RemoteAddr. (Chained dialers that return custom Addr types
 // never reach this code as valid UDP anyway.)
 func (u *udpHopPacketConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
-	select {
-	case <-u.ctx.Done():
-		return 0, netip.AddrPort{}, net.ErrClosed
-	case <-u.readDeadline.Wait():
-		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
-	default:
-	}
-	select {
-	case <-u.ctx.Done():
-		return 0, netip.AddrPort{}, net.ErrClosed
-	case <-u.readDeadline.Wait():
-		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
-	case p := <-u.recvQueue:
-		if p.Err != nil {
-			return 0, netip.AddrPort{}, p.Err
-		}
-		n := copy(b, p.Buf[:p.N])
-		pool.PutBuffer(p.Buf)
-		return n, p.AddrPort, nil
-	}
+	n, _, addr, err = u.recvPacket(b)
+	return n, addr, err
 }
 
 func (u *udpHopPacketConn) WriteTo(b []byte, _ net.Addr) (n int, err error) {

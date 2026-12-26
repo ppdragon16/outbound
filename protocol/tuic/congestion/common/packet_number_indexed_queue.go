@@ -98,26 +98,6 @@ func (p *PacketNumberIndexedQueue[T]) GetEntry(packetNumber congestion.PacketNum
 	return &ew.entry
 }
 
-// Remove, Same as above, but if an entry is present in the queue, also call f(entry)
-// before removing it.
-func (p *PacketNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumber, f func(T)) bool {
-	ew := p.getEntryWraper(packetNumber)
-	if ew == nil {
-		return false
-	}
-	if f != nil {
-		f(ew.entry)
-	}
-	ew.present = false
-	p.numberOfPresentEntries--
-
-	if packetNumber == p.FirstPacket() {
-		p.clearup()
-	}
-
-	return true
-}
-
 // RemoveUpTo, but not including |packet_number|.
 // Unused slots in the front are also removed, which means when the function
 // returns, |first_packet()| can be larger than |packet_number|.
@@ -142,12 +122,6 @@ func (p *PacketNumberIndexedQueue[T]) IsEmpty() bool {
 // NumberOfPresentEntries returns the number of entries in the queue.
 func (p *PacketNumberIndexedQueue[T]) NumberOfPresentEntries() int {
 	return p.numberOfPresentEntries
-}
-
-// EntrySlotsUsed returns the number of entries allocated in the underlying deque.  This is
-// proportional to the memory usage of the queue.
-func (p *PacketNumberIndexedQueue[T]) EntrySlotsUsed() int {
-	return p.entries.Len()
 }
 
 // FirstPacket returns packet number of the first entry in the queue.

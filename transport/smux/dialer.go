@@ -9,27 +9,22 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
-	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	smuxcore "github.com/daeuniverse/outbound/transport/smux/smux"
 )
 
 const (
 	ProtocolSmux = iota
-	ProtocolYAMux
-	ProtocolH2Mux
 )
 
 const (
 	Version0 = iota
-	Version1
 )
 
 const (
-	flagUDP       = 0b01
-	flagAddr      = 0b10
-	statusSuccess = 0
-	statusError   = 1
+	flagUDP     = 0b01
+	flagAddr    = 0b10
+	statusError = 1
 )
 
 const (
@@ -52,8 +47,7 @@ type pooledSession struct {
 }
 
 type Smux struct {
-	Dialer         netproxy.Dialer
-	PassthroughUdp bool
+	Dialer netproxy.Dialer
 
 	// Concurrency is the max number of streams per session. 0 means unlimited.
 	Concurrency int
@@ -109,17 +103,6 @@ func (s *Smux) dialerContextLocked() context.Context {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
 	return s.ctx
-}
-
-type SmuxConfig struct {
-	PassThroughUDP bool
-}
-
-func (s *SmuxConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (netproxy.Dialer, error) {
-	return &Smux{
-		Dialer:         nextDialer,
-		PassthroughUdp: s.PassThroughUDP,
-	}, nil
 }
 
 func (s *Smux) Connect() (err error) {
@@ -214,6 +197,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		alive := s.sessions[:0]
 		for _, ps := range s.sessions {
 			if ps.IsClosed() || ps.IsStreamIDFull() {
+				s.cancelIdleTimer(ps)
 				if !ps.IsClosed() && ps.NumStreams() == 0 && ps.reserved == 0 {
 					toClose = append(toClose, ps)
 				}
@@ -541,14 +525,6 @@ func (s *Smux) releaseReservation(ps *pooledSession) {
 	s.mu.Unlock()
 }
 
-// removeSession removes a session from the active pool.
-// The session is expected to close itself via notifyReadError/notifyWriteError.
-func (s *Smux) removeSession(ps *pooledSession) {
-	s.mu.Lock()
-	s.removeSessionLocked(ps)
-	s.mu.Unlock()
-}
-
 // removeSessionLocked removes a session from the pool. Caller must hold s.mu.
 func (s *Smux) removeSessionLocked(ps *pooledSession) {
 	if i := s.findSession(ps); i >= 0 {
@@ -589,20 +565,28 @@ func (s *Smux) cancelIdleTimer(ps *pooledSession) {
 	s.idleTimerMu.Unlock()
 }
 
+func (s *Smux) openStream(ctx context.Context) (*smuxcore.Stream, error) {
+	ps, err := s.getSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cancelIdleTimer(ps)
+	stream, err := ps.OpenStream()
+	if err != nil {
+		s.failOpenStream(ps)
+		return nil, err
+	}
+	s.releaseReservation(ps)
+	return stream, nil
+}
+
 func (s *Smux) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		ps, err := s.getSession(ctx)
+		stream, err := s.openStream(ctx)
 		if err != nil {
 			return nil, err
 		}
-		s.cancelIdleTimer(ps)
-		stream, err := ps.OpenStream()
-		if err != nil {
-			s.failOpenStream(ps)
-			return nil, err
-		}
-		s.releaseReservation(ps)
 		return &Conn{Conn: stream, addr: addr}, nil
 	case "udp":
 		conn, err := s.ListenPacket(ctx, addr)
@@ -619,16 +603,9 @@ func (s *Smux) DialContext(ctx context.Context, network, addr string) (c net.Con
 }
 
 func (s *Smux) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	ps, err := s.getSession(ctx)
+	stream, err := s.openStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.cancelIdleTimer(ps)
-	stream, err := ps.OpenStream()
-	if err != nil {
-		s.failOpenStream(ps)
-		return nil, err
-	}
-	s.releaseReservation(ps)
 	return &UDPConn{Conn: Conn{Conn: stream, addr: addr, udp: true, packetAddr: true}}, nil
 }

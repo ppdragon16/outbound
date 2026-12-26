@@ -3,7 +3,6 @@ package anytls
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/daeuniverse/outbound/pool"
@@ -53,7 +52,6 @@ const (
 	// The receiver reads by the wire Length field, so the sender's chunking
 	// choice does not affect protocol compatibility.
 	maxFramePayloadSize = 32768
-	maxUDPPayloadSize   = math.MaxUint16
 )
 
 // frame defines a packet from or to be multiplexed into a single connection
@@ -81,10 +79,6 @@ func (h rawHeader) Length() uint16 {
 	return binary.BigEndian.Uint16(h[5:])
 }
 
-func writeFrame(session *session, frame frame) (int, error) {
-	return writeFrameWithDeadline(session, frame, time.Time{})
-}
-
 // frameWriteTimeout bounds every protocol-frame write that does not run
 // under a caller-supplied deadline (heartbeat probes, FINs, heartbeat
 // responses). Naked zero-deadline writes inherit whatever the conn carries
@@ -105,33 +99,6 @@ func writeFrameWithDeadline(session *session, frame frame, deadline time.Time) (
 		return 0, err
 	}
 	return len(frame.data), nil
-}
-
-// writeFrames encodes multiple frames into one contiguous pool buffer and
-// writes them in a single conn.Write call. This batches settings+SYN+PSH
-// into one TLS record on the first stream, saving an RTT.
-func writeFrames(session *session, frames ...frame) (int, error) {
-	totalSize := 0
-	totalData := 0
-	for _, frame := range frames {
-		size, err := encodedFrameSize(frame)
-		if err != nil {
-			return 0, err
-		}
-		totalSize += size
-		totalData += len(frame.data)
-	}
-
-	buffer := pool.GetBuffer(totalSize)
-	defer pool.PutBuffer(buffer)
-	offset := 0
-	for _, frame := range frames {
-		offset += encodeFrame(buffer[offset:], frame)
-	}
-	if _, err := session.writeConn(buffer); err != nil {
-		return 0, err
-	}
-	return totalData, nil
 }
 
 func encodedFrameSize(frame frame) (int, error) {

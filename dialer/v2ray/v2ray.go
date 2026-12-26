@@ -302,9 +302,13 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	}); err != nil {
 		return nil, err
 	}
-	if s.Smux {
+	if s.Smux || s.Mux {
+		mode := "mux"
+		if s.Smux {
+			mode = "smux"
+		}
 		if s.Flow != "" {
-			return nil, fmt.Errorf("smux is incompatible with flow: %s", s.Flow)
+			return nil, fmt.Errorf("%s is incompatible with flow: %s", mode, s.Flow)
 		}
 		concurrency := int(s.MuxConcurrency)
 		if concurrency <= 0 {
@@ -314,26 +318,14 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if idleTimeout <= 0 {
 			idleTimeout = 300
 		}
-		return &smux.Smux{
-			Dialer:         d,
-			PassthroughUdp: true,
-			Concurrency:    concurrency,
-			IdleTimeout:    time.Duration(idleTimeout) * time.Second,
-			MinSpare:       int(s.MuxMinSpare),
-			MaxDialing:     int(s.MuxMaxDialing),
-		}, nil
-	}
-	if s.Mux {
-		if s.Flow != "" {
-			return nil, fmt.Errorf("mux is incompatible with flow: %s", s.Flow)
-		}
-		concurrency := int(s.MuxConcurrency)
-		if concurrency <= 0 {
-			concurrency = 8
-		}
-		idleTimeout := int(s.MuxIdleTimeout)
-		if idleTimeout <= 0 {
-			idleTimeout = 300
+		if s.Smux {
+			return &smux.Smux{
+				Dialer:      d,
+				Concurrency: concurrency,
+				IdleTimeout: time.Duration(idleTimeout) * time.Second,
+				MinSpare:    int(s.MuxMinSpare),
+				MaxDialing:  int(s.MuxMaxDialing),
+			}, nil
 		}
 		return &mux.Mux{
 			StatelessDialer: protocol.StatelessDialer{ParentDialer: d},
@@ -344,6 +336,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}, nil
 	}
 	return d, nil
+}
+
+func (s *V2Ray) parseMuxQuery(q url.Values) {
+	s.Mux = parseFlexibleBool(q.Get("mux")) || parseFlexibleBool(q.Get("multiplex"))
+	s.Smux = parseFlexibleBool(q.Get("smux"))
+	s.MuxConcurrency = parseFlexibleInt(q.Get("mux_concurrency"))
+	s.MuxIdleTimeout = parseFlexibleInt(q.Get("mux_idle_timeout"))
+	s.MuxMinSpare = parseFlexibleInt(q.Get("mux_min_spare"))
+	s.MuxMaxDialing = parseFlexibleInt(q.Get("mux_max_dialing"))
 }
 
 func ParseVlessURL(vless string) (data *V2Ray, err error) {
@@ -377,15 +378,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		V:             "2",
 		Protocol:      "vless",
 	}
-	data.Mux = parseFlexibleBool(q.Get("mux"))
-	if !data.Mux {
-		data.Mux = parseFlexibleBool(q.Get("multiplex"))
-	}
-	data.Smux = parseFlexibleBool(q.Get("smux"))
-	data.MuxConcurrency = parseFlexibleInt(q.Get("mux_concurrency"))
-	data.MuxIdleTimeout = parseFlexibleInt(q.Get("mux_idle_timeout"))
-	data.MuxMinSpare = parseFlexibleInt(q.Get("mux_min_spare"))
-	data.MuxMaxDialing = parseFlexibleInt(q.Get("mux_max_dialing"))
+	data.parseMuxQuery(q)
 	if data.Net == "" {
 		data.Net = "tcp"
 	}
@@ -471,15 +464,7 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			SNI:           sni,
 			AllowInsecure: FlexibleBool(dialer.ParseAllowInsecure(q)),
 		}
-		info.Mux = parseFlexibleBool(q.Get("mux"))
-		if !info.Mux {
-			info.Mux = parseFlexibleBool(q.Get("multiplex"))
-		}
-		info.Smux = parseFlexibleBool(q.Get("smux"))
-		info.MuxConcurrency = parseFlexibleInt(q.Get("mux_concurrency"))
-		info.MuxIdleTimeout = parseFlexibleInt(q.Get("mux_idle_timeout"))
-		info.MuxMinSpare = parseFlexibleInt(q.Get("mux_min_spare"))
-		info.MuxMaxDialing = parseFlexibleInt(q.Get("mux_max_dialing"))
+		info.parseMuxQuery(q)
 		if info.Net == "websocket" {
 			info.Net = "ws"
 		}

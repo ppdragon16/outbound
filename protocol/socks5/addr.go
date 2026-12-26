@@ -7,8 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-
-	"github.com/daeuniverse/outbound/pool"
 )
 
 type AddressType uint8
@@ -113,71 +111,6 @@ func WriteAddrInfoInplace(addr *AddressInfo, buf []byte) (int, error) {
 	return curr + 2, nil
 }
 
-func ReadAddr(data io.Reader) (net.Addr, error) {
-	addressInfo, err := ReadAddrInfo(data)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create address object (only support IP addresses for UDP)
-	switch addressInfo.Type {
-	case AddressTypeIPv4, AddressTypeIPv6:
-		return net.UDPAddrFromAddrPort(netip.AddrPortFrom(addressInfo.IP, addressInfo.Port)), nil
-	default:
-		return nil, fmt.Errorf("unsupported address type for UDP: %v", addressInfo.Type)
-	}
-}
-
-// ReadAddr reads address from buffer
-func ReadAddrInfo(data io.Reader) (*AddressInfo, error) {
-	var typ uint8
-	if err := binary.Read(data, binary.BigEndian, &typ); err != nil {
-		return nil, fmt.Errorf("%w: too short", ErrInvalidAddress)
-	}
-
-	info := &AddressInfo{Type: AddressType(typ)}
-
-	switch info.Type {
-	case AddressTypeIPv4:
-		ip := pool.GetBuffer(4)
-		defer pool.PutBuffer(ip)
-		if _, err := io.ReadFull(data, ip); err != nil {
-			return nil, fmt.Errorf("failed to read IP: %w", err)
-		}
-		info.IP = netip.AddrFrom4([4]byte(ip))
-		if err := binary.Read(data, binary.BigEndian, &info.Port); err != nil {
-			return nil, fmt.Errorf("failed to read port: %w", err)
-		}
-	case AddressTypeIPv6:
-		ip := pool.GetBuffer(16)
-		defer pool.PutBuffer(ip)
-		if _, err := io.ReadFull(data, ip); err != nil {
-			return nil, fmt.Errorf("failed to read IP: %w", err)
-		}
-		info.IP = netip.AddrFrom16([16]byte(ip))
-		if err := binary.Read(data, binary.BigEndian, &info.Port); err != nil {
-			return nil, fmt.Errorf("failed to read port: %w", err)
-		}
-	case AddressTypeDomain:
-		var domainLen uint8
-		if err := binary.Read(data, binary.BigEndian, &domainLen); err != nil {
-			return nil, fmt.Errorf("failed to read domain length: %w", err)
-		}
-		domain := pool.GetBuffer(int(domainLen))
-		defer pool.PutBuffer(domain)
-		if _, err := io.ReadFull(data, domain); err != nil {
-			return nil, fmt.Errorf("failed to read domain: %w", err)
-		}
-		info.Hostname = string(domain)
-		if err := binary.Read(data, binary.BigEndian, &info.Port); err != nil {
-			return nil, fmt.Errorf("failed to read port: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("%w: invalid type: %v", ErrInvalidAddress, info.Type)
-	}
-	return info, nil
-}
-
 func AddressFromString(addr string) (*AddressInfo, error) {
 	hostname, port_, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -225,40 +158,6 @@ func PutAddrPortLen(buf []byte, ap netip.AddrPort, payloadLen uint16) int {
 	binary.BigEndian.PutUint16(buf[17:19], port)
 	binary.BigEndian.PutUint16(buf[19:21], payloadLen)
 	return 21
-}
-
-func WriteAddrPort(ap netip.AddrPort, w io.Writer) error {
-	addr := ap.Addr().Unmap()
-	if !addr.IsValid() {
-		return ErrInvalidAddress
-	}
-	port := ap.Port()
-
-	if addr.Is4() {
-		// ATYP(1) + IP(4) + PORT(2)
-		ip4 := addr.As4()
-		var buf [7]byte
-		buf[0] = byte(AddressTypeIPv4)
-		copy(buf[1:5], ip4[:])
-		binary.BigEndian.PutUint16(buf[5:7], port)
-		_, err := w.Write(buf[:])
-		return err
-	} else {
-		// ATYP(1) + IP(16) + PORT(2)
-		ip16 := addr.As16()
-		var buf [19]byte
-		buf[0] = byte(AddressTypeIPv6)
-		copy(buf[1:17], ip16[:])
-		binary.BigEndian.PutUint16(buf[17:19], port)
-		_, err := w.Write(buf[:])
-		return err
-	}
-}
-
-func ReadAddrPort(r io.Reader) (netip.AddrPort, error) {
-	var buf [19]byte
-	ap, _, err := ReadAddrPortBuf(r, buf[:])
-	return ap, err
 }
 
 // ReadAddrPortBuf reads a SOCKS5 address (ATYP + IP + PORT) from r, using buf

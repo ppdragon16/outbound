@@ -132,7 +132,7 @@ func TestHTTP2ConnConcurrentWritesRefcount(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		h.dlMu.Lock()
-		n := h.inWrite
+		n := h.writeDL.inFlight
 		h.dlMu.Unlock()
 		if n == 2 {
 			break

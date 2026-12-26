@@ -237,9 +237,7 @@ func (c *RealityUConn) verifyConnection(state utls.ConnectionState) error {
 
 type Reality struct {
 	protocol.StatelessDialer
-	infoWriter io.Writer
 
-	nextDialer  netproxy.Dialer
 	serverName  string
 	fingerprint *utls.ClientHelloID
 	shortId     [8]byte
@@ -272,7 +270,6 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: d,
 		},
-		nextDialer: d,
 	}
 
 	query := u.Query()
@@ -352,7 +349,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		hybridHello := x.pqHybrid.Load()
 	retryHandshake:
 		retry := 0
-		c, err = x.nextDialer.DialContext(ctx, network, addr)
+		c, err = x.ParentDialer.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
@@ -364,7 +361,6 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			ServerName:             x.serverName,
 			InsecureSkipVerify:     true,
 			SessionTicketsDisabled: true,
-			KeyLogWriter:           x.infoWriter,
 		}
 		uConn.ServerName = utlsConfig.ServerName
 		// The uTLS conn wraps the underlay directly, so each record leaves as

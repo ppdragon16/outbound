@@ -76,14 +76,12 @@ func newBandwidthSample() bandwidthSample {
 
 // MaxAckHeightTracker tracks the degree of ACK aggregation ("ack height").
 type MaxAckHeightTracker struct {
-	maxAckHeightFilter                     *WindowedFilter[extraAckedEvent, RoundTripCount]
-	aggregationEpochStartTime              time.Time
-	aggregationEpochBytes                  congestion.ByteCount
-	lastSentPacketNumberBeforeEpoch        congestion.PacketNumber
-	numAckAggregationEpochs                uint64
-	ackAggregationBandwidthThreshold       float64
-	startNewAggregationEpochAfterFullRound bool
-	reduceExtraAckedOnBandwidthIncrease    bool
+	maxAckHeightFilter               *WindowedFilter[extraAckedEvent, RoundTripCount]
+	aggregationEpochStartTime        time.Time
+	aggregationEpochBytes            congestion.ByteCount
+	lastSentPacketNumberBeforeEpoch  congestion.PacketNumber
+	numAckAggregationEpochs          uint64
+	ackAggregationBandwidthThreshold float64
 }
 
 func NewMaxAckHeightTracker(windowLength RoundTripCount) *MaxAckHeightTracker {
@@ -107,30 +105,7 @@ func (m *MaxAckHeightTracker) Update(
 	ackTime time.Time,
 	bytesAcked congestion.ByteCount,
 ) congestion.ByteCount {
-	forceNewEpoch := false
-
-	if m.reduceExtraAckedOnBandwidthIncrease && isNewMaxBandwidth {
-		best := m.maxAckHeightFilter.GetBest()
-		secondBest := m.maxAckHeightFilter.GetSecondBest()
-		thirdBest := m.maxAckHeightFilter.GetThirdBest()
-		m.maxAckHeightFilter.Clear()
-
-		for _, ev := range [3]extraAckedEvent{best, secondBest, thirdBest} {
-			expectedBytesAcked := BytesFromBandwidthAndTimeDelta(bandwidthEstimate, ev.timeDelta)
-			if expectedBytesAcked < ev.bytesAcked {
-				ev.extraAcked = ev.bytesAcked - expectedBytesAcked
-				m.maxAckHeightFilter.Update(ev, ev.round)
-			}
-		}
-	}
-
-	if m.startNewAggregationEpochAfterFullRound &&
-		m.lastSentPacketNumberBeforeEpoch != InvalidPacketNumber &&
-		lastAckedPacketNumber != InvalidPacketNumber &&
-		lastAckedPacketNumber > m.lastSentPacketNumberBeforeEpoch {
-		forceNewEpoch = true
-	}
-	if m.aggregationEpochStartTime.IsZero() || forceNewEpoch {
+	if m.aggregationEpochStartTime.IsZero() {
 		m.aggregationEpochBytes = bytesAcked
 		m.aggregationEpochStartTime = ackTime
 		m.lastSentPacketNumberBeforeEpoch = lastSentPacketNumber
@@ -268,7 +243,6 @@ type BandwidthSampler struct {
 	totalBytesSent                  congestion.ByteCount
 	totalBytesAcked                 congestion.ByteCount
 	totalBytesLost                  congestion.ByteCount
-	totalBytesNeutered              congestion.ByteCount
 	totalBytesSentAtLastAckedPacket congestion.ByteCount
 
 	baseTime    time.Time
@@ -288,10 +262,9 @@ type BandwidthSampler struct {
 	recentAckPoints recentAckPoints
 	a0Candidates    RingBuffer[ackPoint]
 
-	maxAckHeightTracker                *MaxAckHeightTracker
-	totalBytesAckedAfterLastAckEvent   congestion.ByteCount
-	overestimateAvoidance              bool
-	limitMaxAckHeightTrackerBySendRate bool
+	maxAckHeightTracker              *MaxAckHeightTracker
+	totalBytesAckedAfterLastAckEvent congestion.ByteCount
+	overestimateAvoidance            bool
 
 	// Reusable scratch buffer for LostSendStates across OnCongestionEvent calls.
 	lostSendStatesBuf []SendTimeState
@@ -425,7 +398,6 @@ func (b *BandwidthSampler) OnCongestionEvent(
 	}
 
 	var lastAckedPacketSendState SendTimeState
-	var maxSendRate Bandwidth
 
 	for _, p := range ackedPackets {
 		sample := b.onPacketAcknowledged(ackTime, p.PacketNumber)
@@ -441,9 +413,6 @@ func (b *BandwidthSampler) OnCongestionEvent(
 		if sample.bandwidth > eventSample.SampleMaxBandwidth {
 			eventSample.SampleMaxBandwidth = sample.bandwidth
 			eventSample.SampleIsAppLimited = sample.stateAtSend.IsAppLimited
-		}
-		if sample.sendRate != InfBandwidth {
-			maxSendRate = max(maxSendRate, sample.sendRate)
 		}
 		inflightSample := b.totalBytesAcked - lastAckedPacketSendState.TotalBytesAcked
 		if inflightSample > eventSample.SampleMaxInflight {
@@ -465,9 +434,6 @@ func (b *BandwidthSampler) OnCongestionEvent(
 
 	isNewMaxBandwidth := eventSample.SampleMaxBandwidth > maxBandwidth
 	maxBandwidth = max(maxBandwidth, eventSample.SampleMaxBandwidth)
-	if b.limitMaxAckHeightTrackerBySendRate {
-		maxBandwidth = max(maxBandwidth, maxSendRate)
-	}
 
 	eventSample.ExtraAcked = b.onAckEventEnd(min(estBandwidthUpperBound, maxBandwidth), isNewMaxBandwidth, roundTripCount)
 	eventSample.LostSendStates = b.lostSendStatesBuf
@@ -481,12 +447,6 @@ func (b *BandwidthSampler) OnPacketLost(packetNumber congestion.PacketNumber, by
 		sentPacketToSendTimeState(sentPacketPointer, &s)
 	}
 	return s
-}
-
-func (b *BandwidthSampler) OnPacketNeutered(packetNumber congestion.PacketNumber) {
-	b.connectionStateMap.Remove(packetNumber, func(sentPacket ConnectionStateOnSentPacket) {
-		b.totalBytesNeutered += sentPacket.Size
-	})
 }
 
 func (b *BandwidthSampler) OnAppLimited() {

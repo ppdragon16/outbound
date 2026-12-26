@@ -124,24 +124,11 @@ func (c *PacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	buf := pool.GetBuffer(totalLen)
 	defer pool.PutBuffer(buf)
 
-	// 2. Build Header
-	if isV4 {
-		buf[0] = byte(socks5.AddressTypeIPv4)
-		ip4 := addr.As4()
-		copy(buf[1:5], ip4[:])
-		binary.BigEndian.PutUint16(buf[5:7], ap.Port())
-	} else {
-		buf[0] = byte(socks5.AddressTypeIPv6)
-		ip16 := addr.As16()
-		copy(buf[1:17], ip16[:])
-		binary.BigEndian.PutUint16(buf[17:19], ap.Port())
-	}
-
-	// Payload Length, CRLF, and Payload
-	binary.BigEndian.PutUint16(buf[headerLen-4:headerLen-2], uint16(len(b)))
-	buf[headerLen-2] = 0x0D
-	buf[headerLen-1] = 0x0A
-	copy(buf[headerLen:], b)
+	// 2. Build Header: ATYP + IP + Port + Payload Length + CRLF
+	n := socks5.PutAddrPortLen(buf, ap, uint16(len(b)))
+	buf[n] = 0x0D
+	buf[n+1] = 0x0A
+	copy(buf[n+2:], b)
 
 	// 3. Atomic Write
 	_, err := c.Conn.Write(buf[:totalLen])

@@ -46,7 +46,7 @@ func TestSessionWriteBrokenRejectsSubsequentWritesAndClosesMultiplexed(t *testin
 	s.activeStreams.Store(1)
 	s.streamLock.Unlock()
 
-	_, err := s.writeConn([]byte("first-frame"))
+	_, err := s.writeConnWithDeadline([]byte("first-frame"), time.Time{})
 	if !errors.Is(err, injectErr) {
 		t.Fatalf("first writeConn err = %v, want %v", err, injectErr)
 	}
@@ -55,7 +55,7 @@ func TestSessionWriteBrokenRejectsSubsequentWritesAndClosesMultiplexed(t *testin
 	}
 
 	// Second write must fail fast without writing to the underlying conn.
-	_, err = s.writeConn([]byte("second-frame"))
+	_, err = s.writeConnWithDeadline([]byte("second-frame"), time.Time{})
 	if err == nil {
 		t.Fatal("second writeConn unexpectedly succeeded after writeBroken")
 	}

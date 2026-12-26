@@ -107,34 +107,6 @@ func ReadAddr(r io.Reader, buf []byte) (Addr, error) {
 	return nil, Errors[8]
 }
 
-// SplitAddr slices a SOCKS address from beginning of b. Returns nil if failed.
-func SplitAddr(b []byte) Addr {
-	addrLen := 1
-	if len(b) < addrLen {
-		return nil
-	}
-
-	switch b[0] {
-	case ATypDomain:
-		if len(b) < 2 {
-			return nil
-		}
-		addrLen = 1 + 1 + int(b[1]) + 2
-	case ATypIP4:
-		addrLen = 1 + net.IPv4len + 2
-	case ATypIP6:
-		addrLen = 1 + net.IPv6len + 2
-	default:
-		return nil
-	}
-
-	if len(b) < addrLen {
-		return nil
-	}
-
-	return b[:addrLen]
-}
-
 // SplitAddrPort parses a leading SOCKS5 IPv4/IPv6 address directly into a
 // netip.AddrPort with zero heap allocations. Non-IP (domain) or malformed
 // addresses return an error.
@@ -181,42 +153,13 @@ func AppendAddrPort(dst []byte, ap netip.AddrPort) []byte {
 	return append(dst, byte(port>>8), byte(port))
 }
 
-// ParseAddr parses the address in string s. Returns nil if failed.
+// ParseAddr parses the address in string s.
 func ParseAddr(s string) (Addr, error) {
-	var addr Addr
-	host, port, err := net.SplitHostPort(s)
+	buf, err := AppendParseAddr(s, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			addr = make([]byte, 1+net.IPv4len+2)
-			addr[0] = ATypIP4
-			copy(addr[1:], ip4)
-		} else {
-			addr = make([]byte, 1+net.IPv6len+2)
-			addr[0] = ATypIP6
-			copy(addr[1:], ip.To16())
-		}
-	} else {
-		if len(host) > 255 {
-			return nil, fmt.Errorf("address %v is too long", s)
-		}
-		addr = make([]byte, 1+1+len(host)+2)
-		addr[0] = ATypDomain
-		addr[1] = byte(len(host))
-		copy(addr[2:], host)
-	}
-
-	portnum, err := strconv.ParseUint(port, 10, 16)
-	if err != nil {
-		return nil, err
-	}
-
-	addr[len(addr)-2], addr[len(addr)-1] = byte(portnum>>8), byte(portnum)
-
-	return addr, nil
+	return Addr(buf), nil
 }
 
 // AppendParseAddr parses the address in string s, and append bytes to the given buffer.

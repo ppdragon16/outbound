@@ -66,7 +66,6 @@ type Ring[T any] struct {
 	newClient  func(cb capabilityCallback) T
 	setOnClose func(T, func())
 	close      func(T) error
-	reserved   int64
 	// isFailoverErr reports whether err is one of the conditions the ring
 	// treats as "try the next client" once every existing client has failed
 	// (stream exhaustion, closed client, capability hold gate).
@@ -81,7 +80,6 @@ func New[T any](
 	newClient func(cb capabilityCallback) T,
 	setOnClose func(T, func()),
 	close func(T) error,
-	reserved int64,
 	isFailoverErr func(err error) bool,
 ) *Ring[T] {
 	return &Ring[T]{
@@ -90,7 +88,6 @@ func New[T any](
 		newClient:     newClient,
 		setOnClose:    setOnClose,
 		close:         close,
-		reserved:      reserved,
 		isFailoverErr: isFailoverErr,
 	}
 }

@@ -8,19 +8,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
-// readPacketFromMessage parses a TUIC Packet command from its wire-format
-// message (CommandHead + Packet fields + Address + DATA) using direct slice
-// indexing, avoiding the per-call bytes.Reader allocation and binary.Read
-// reflection overhead that dominate ReadPacket/ReadPacketWithHead.
-//
-// Hot path: processDatagram calls this for every inbound UDP datagram.
-//
-// Allocations: 1 (ADDR slice). Packet, Address, and DATA are obtained
-// from sync.Pool.
-func readPacketFromMessage(msg []byte) (*Packet, error) {
-	return readPacketFromMessageZeroCopy(msg, nil)
-}
-
 // readPacketFromMessageZeroCopy parses a TUIC Packet command directly from msg.
 // When releaseFn is non-nil, DATA aliases msg without copying or pool checkout,
 // and Packet.Release invokes releaseFn(msg) (matching hysteria2's zero-copy

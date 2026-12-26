@@ -54,8 +54,7 @@ func TestSocks5ConnectRejectsUnnegotiatedAuthAndRespectsContextCancel(t *testing
 		c1, c2 := net.Pipe()
 		defer c2.Close()
 		s := &Socks5{
-			addr:    "127.0.0.1:1080",
-			network: "tcp",
+			addr: "127.0.0.1:1080",
 		}
 		s.ParentDialer = dialFunc(func(context.Context, string, string) (net.Conn, error) {
 			return c1, nil
@@ -81,6 +80,6 @@ func (f dialFunc) DialContext(ctx context.Context, network, addr string) (net.Co
 	return f(ctx, network, addr)
 }
 func (f dialFunc) ListenPacket(context.Context, string) (net.PacketConn, error) { return nil, nil }
-func (f dialFunc) Connect() error                                             { return nil }
-func (f dialFunc) Disconnect() error                                          { return nil }
-func (f dialFunc) Alive() bool                                                { return true }
+func (f dialFunc) Connect() error                                               { return nil }
+func (f dialFunc) Disconnect() error                                            { return nil }
+func (f dialFunc) Alive() bool                                                  { return true }

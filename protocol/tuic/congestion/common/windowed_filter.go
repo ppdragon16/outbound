@@ -76,14 +76,6 @@ func (f *WindowedFilter[V, T]) GetBest() V {
 	return f.estimates[0].sample
 }
 
-func (f *WindowedFilter[V, T]) GetSecondBest() V {
-	return f.estimates[1].sample
-}
-
-func (f *WindowedFilter[V, T]) GetThirdBest() V {
-	return f.estimates[2].sample
-}
-
 // Updates best estimates with |sample|, and expires and updates best
 // estimates as necessary.
 func (f *WindowedFilter[V, T]) Update(newSample V, newTime T) {

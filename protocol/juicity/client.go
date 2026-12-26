@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -50,26 +49,6 @@ func (a *UnderlayAuth) PackFromPool() []byte {
 	copy(buf[len(a.IV):], a.Psk)
 	a.Metadata.PackTo(buf[len(a.IV)+len(a.Psk):])
 	return buf
-}
-
-func (a *UnderlayAuth) Unpack(r io.Reader) (n int, err error) {
-	var _n int
-	a.IV = make([]byte, CipherConf.SaltLen)
-	if _n, err = io.ReadFull(r, a.IV); err != nil {
-		return 0, err
-	}
-	n += _n
-	a.Psk = make([]byte, CipherConf.KeyLen)
-	if _n, err = io.ReadFull(r, a.Psk); err != nil {
-		return 0, err
-	}
-	n += _n
-	a.Metadata = &Metadata{}
-	if _n, err = a.Metadata.Unpack(r); err != nil {
-		return 0, err
-	}
-	n += _n
-	return n, nil
 }
 
 type ClientOption struct {

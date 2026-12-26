@@ -68,10 +68,6 @@ type Metadata struct {
 	Network string
 }
 
-var (
-	ErrInvalidMetadata = fmt.Errorf("invalid metadata")
-)
-
 func (m *Metadata) Len() int {
 	switch m.Type {
 	case protocol.MetadataTypeIPv4:

@@ -451,10 +451,6 @@ func (s *session) clearDeadlines() {
 	_ = s.setUserWriteDeadline(time.Time{})
 }
 
-func (s *session) writeConn(b []byte) (n int, err error) {
-	return s.writeConnWithDeadline(b, time.Time{})
-}
-
 func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, err error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed

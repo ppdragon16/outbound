@@ -200,14 +200,3 @@ func (u PortUnion) Normalize() PortUnion {
 	}
 	return normalized
 }
-
-// Ports returns all ports in the PortUnion as a slice.
-func (u PortUnion) Ports() []uint16 {
-	var ports []uint16
-	for _, r := range u {
-		for i := uint32(r.Start); i <= uint32(r.End); i++ {
-			ports = append(ports, uint16(i))
-		}
-	}
-	return ports
-}

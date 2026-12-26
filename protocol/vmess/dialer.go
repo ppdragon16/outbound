@@ -19,7 +19,6 @@ func init() {
 type Dialer struct {
 	protocol.StatelessDialer
 	proxyAddress      string
-	nextDialer        netproxy.Dialer
 	metadata          protocol.Metadata
 	key               []byte
 	featurePacketAddr bool
@@ -49,54 +48,20 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 			ParentDialer: nextDialer,
 		},
 		proxyAddress:      header.ProxyAddress,
-		nextDialer:        nextDialer,
 		metadata:          metadata,
 		key:               NewID(id).CmdKey(),
 		featurePacketAddr: header.Flags&protocol.Flags_VMess_UsePacketAddr > 0,
 	}, nil
 }
 
-func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
-	switch network {
-	case "tcp", "udp":
-		mdata, err := protocol.ParseMetadata(addr)
-		if err != nil {
-			return nil, err
-		}
-		mdata.Cipher = d.metadata.Cipher
-		mdata.IsClient = d.metadata.IsClient
-		if d.featurePacketAddr && network == "udp" {
-			mdata.Hostname = SeqPacketMagicAddress
-			mdata.Type = protocol.MetadataTypeDomain
-		}
-
-		conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
-		if err != nil {
-			return nil, err
-		}
-
-		vConn, err := NewConn(conn, Metadata{
-			Metadata: mdata,
-			Network:  network,
-		}, addr, d.key)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		return vConn, nil
-	default:
-		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
-	}
-}
-
-func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+func (d *Dialer) dialVMess(ctx context.Context, network, addr string) (*Conn, error) {
 	mdata, err := protocol.ParseMetadata(addr)
 	if err != nil {
 		return nil, err
 	}
 	mdata.Cipher = d.metadata.Cipher
 	mdata.IsClient = d.metadata.IsClient
-	if d.featurePacketAddr {
+	if d.featurePacketAddr && network == "udp" {
 		mdata.Hostname = SeqPacketMagicAddress
 		mdata.Type = protocol.MetadataTypeDomain
 	}
@@ -108,12 +73,24 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 
 	vConn, err := NewConn(conn, Metadata{
 		Metadata: mdata,
-		Network:  "udp",
+		Network:  network,
 	}, addr, d.key)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
-
 	return vConn, nil
+}
+
+func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
+	switch network {
+	case "tcp", "udp":
+		return d.dialVMess(ctx, network, addr)
+	default:
+		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
+	}
+}
+
+func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	return d.dialVMess(ctx, "udp", addr)
 }

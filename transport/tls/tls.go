@@ -22,9 +22,8 @@ type Tls struct {
 	passthroughUdp  bool
 	fragment        FragmentConfig
 
-	tlsConfig  *utls.Config
-	utlsConfig *utls.Config
-	utlsID     *utls.ClientHelloID
+	tlsConfig *utls.Config
+	utlsID    *utls.ClientHelloID
 }
 
 type TLSConfig struct {
@@ -78,16 +77,11 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 			return nil, err
 		}
 		t.utlsID = utlsID
-		t.utlsConfig = &utls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
-			NextProtos:         t.tlsConfig.NextProtos,
-			// 内存优化：只保留成熟、低分配的传统曲线
-			CurvePreferences: []utls.CurveID{
-				utls.X25519,
-				utls.CurveP256,
-				utls.CurveP384,
-			},
+		// 内存优化：只保留成熟、低分配的传统曲线
+		t.tlsConfig.CurvePreferences = []utls.CurveID{
+			utls.X25519,
+			utls.CurveP256,
+			utls.CurveP384,
 		}
 	}
 	return t, nil
@@ -121,7 +115,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			tlsConn = utls.Client(rc, s.tlsConfig)
 
 		case "utls":
-			uConn, err := NewUClient(rc, s.utlsConfig.Clone(), *s.utlsID)
+			uConn, err := NewUClient(rc, s.tlsConfig.Clone(), *s.utlsID)
 			if err != nil {
 				rc.Close()
 				return nil, err

@@ -35,7 +35,6 @@ type session struct {
 
 	writeFailed atomic.Bool // set when openStream fails, prevents session reuse
 	closed      atomic.Bool
-	closeCh     chan struct{}
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
 	idleMu      sync.Mutex
@@ -47,7 +46,6 @@ func newSession(conn net.Conn, idleTimeout time.Duration) *session {
 	s := &session{
 		conn:        conn,
 		streams:     make(map[uint16]*stream),
-		closeCh:     make(chan struct{}),
 		idleTimeout: idleTimeout,
 	}
 	go s.run()
@@ -98,6 +96,19 @@ func (s *session) run() {
 		dataLen [2]byte
 	)
 
+	discardData := func() error {
+		if _, err := io.ReadFull(br, dataLen[:]); err != nil {
+			return err
+		}
+		dLen := int(binary.BigEndian.Uint16(dataLen[:]))
+		if dLen > 0 {
+			if _, err := io.CopyN(io.Discard, br, int64(dLen)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	for {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return
@@ -114,19 +125,6 @@ func (s *session) run() {
 			if _, err := io.CopyN(io.Discard, br, int64(mLen-4)); err != nil {
 				return
 			}
-		}
-
-		discardData := func() error {
-			if _, err := io.ReadFull(br, dataLen[:]); err != nil {
-				return err
-			}
-			dLen := int(binary.BigEndian.Uint16(dataLen[:]))
-			if dLen > 0 {
-				if _, err := io.CopyN(io.Discard, br, int64(dLen)); err != nil {
-					return err
-				}
-			}
-			return nil
 		}
 
 		switch opcode {
@@ -308,7 +306,6 @@ func (s *session) startIdleTimer() {
 		}
 		s.streamsMu.Unlock()
 
-		close(s.closeCh)
 		s.cancelIdleTimer()
 		_ = s.conn.Close()
 	})
@@ -412,7 +409,6 @@ func (s *session) writeEnd(id uint16) error {
 
 func (s *session) Close() error {
 	if s.closed.CompareAndSwap(false, true) {
-		close(s.closeCh)
 		s.cancelIdleTimer()
 
 		s.streamsMu.Lock()

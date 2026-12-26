@@ -24,7 +24,6 @@ func newTestRing(constructed *atomic.Int32, dialErr func(id int) error) *Ring[*f
 		},
 		func(*fakeClient, func()) {},
 		func(*fakeClient) error { return nil },
-		0,
 		func(err error) bool { return errors.Is(err, errDial) || errors.Is(err, errHold) },
 	)
 }

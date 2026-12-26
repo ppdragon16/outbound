@@ -229,22 +229,6 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	return &PacketConn{Conn: conn}, nil
 }
 
-func (d *Dialer) DialCmdMsg(ctx context.Context, cmd protocol.MetadataCmd) (c net.Conn, err error) {
-	conn, err := d.clientRing.DialContext(ctx, &Metadata{
-		Metadata: protocol.Metadata{
-			Type:     protocol.MetadataTypeMsg,
-			Cmd:      cmd,
-			IsClient: true,
-		},
-	}, d.nextDialer,
-		d.dialFn,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
-}
-
 // Connect implements netproxy.Dialer.
 func (d *Dialer) Connect() error {
 	d.lifecycleMu.Lock()
