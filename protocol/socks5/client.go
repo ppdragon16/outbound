@@ -23,10 +23,10 @@ func NewSocks5Dialer(s string, d netproxy.Dialer) (netproxy.Dialer, error) {
 	return NewSocks5(s, d)
 }
 
-func (s *Socks5) dialAndConnect(ctx context.Context, cmd byte, target string) (net.Conn, socks.Addr, error) {
+func (s *Socks5) dialAndConnect(ctx context.Context, cmd byte, target string) (net.Conn, string, error) {
 	c, err := s.ParentDialer.DialContext(ctx, "tcp", s.addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
+		return nil, "", fmt.Errorf("[socks5]: dial to %s error: %w", s.addr, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(deadline)
@@ -41,16 +41,21 @@ func (s *Socks5) dialAndConnect(ctx context.Context, cmd byte, target string) (n
 	if err != nil {
 		_ = c.Close()
 		if canceled && ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, "", ctx.Err()
 		}
-		return nil, nil, err
+		return nil, "", err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = c.Close()
-		return nil, nil, ctxErr
+		return nil, "", ctxErr
+	}
+	var bindAddr string
+	if cmd == socks.CmdUDPAssociate {
+		// Format before deferred PutBuffer(buf) releases bAddr's backing slice.
+		bindAddr = bAddr.String()
 	}
 	_ = c.SetDeadline(time.Time{})
-	return c, bAddr, nil
+	return c, bindAddr, nil
 }
 
 func (s *Socks5) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -81,12 +86,11 @@ func (s *Socks5) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	// (daeuniverse/dae#1144). dae cannot know its post-NAT source address, so
 	// the RFC's all-zeros form ("address unspecified") is the only correct
 	// value.
-	ctrlConn, uAddr, err := s.dialAndConnect(ctx, socks.CmdUDPAssociate, "0.0.0.0:0")
+	ctrlConn, uAddress, err := s.dialAndConnect(ctx, socks.CmdUDPAssociate, "0.0.0.0:0")
 	if err != nil {
 		return nil, err
 	}
 
-	uAddress := uAddr.String()
 	h, p, err := net.SplitHostPort(uAddress)
 	if err != nil {
 		_ = ctrlConn.Close()
