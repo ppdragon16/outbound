@@ -156,8 +156,8 @@ func (a *authSHA1v4) packAuthData(data []byte) (outData []byte) {
 	return outData
 }
 
-func (a *authSHA1v4) EncodePkt(buf *bytes.Buffer) (err error) {
-	return nil
+func (a *authSHA1v4) EncodePkt(dst []byte) ([]byte, error) {
+	return dst, nil
 }
 
 func (a *authSHA1v4) DecodePkt(in []byte) (out []byte, err error) {

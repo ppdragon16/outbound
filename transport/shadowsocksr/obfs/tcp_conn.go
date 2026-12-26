@@ -14,9 +14,8 @@ import (
 
 type Conn struct {
 	net.Conn
-	Obfs                IObfs
-	underPostdecryptBuf *bytes.Buffer
-	readLater           io.Reader
+	Obfs      IObfs
+	readLater io.Reader
 
 	init        bool
 	initMu      sync.Mutex
@@ -30,15 +29,10 @@ type Conn struct {
 
 func NewConn(c net.Conn, obfs IObfs) (*Conn, error) {
 	return &Conn{
-		Conn:                c,
-		Obfs:                obfs,
-		underPostdecryptBuf: new(bytes.Buffer),
-		addrLen:             30,
+		Conn:    c,
+		Obfs:    obfs,
+		addrLen: 30,
 	}, nil
-}
-
-func (c *Conn) Close() error {
-	return c.Conn.Close()
 }
 
 func (c *Conn) initEncoder() (err error) {

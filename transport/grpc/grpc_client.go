@@ -51,19 +51,15 @@ func CleanGlobalClientConnectionCache() {
 	}
 }
 
-type ccCanceller func()
-
 type ClientConn struct {
 	gunConn
-	tun    proto.GunService_TunClient
-	closer context.CancelFunc
+	tun proto.GunService_TunClient
 }
 
 func NewClientConn(tun proto.GunService_TunClient, closer context.CancelFunc) *ClientConn {
 	return &ClientConn{
 		gunConn: makeGunConn(tun, closer),
 		tun:     tun,
-		closer:  closer,
 	}
 }
 
@@ -204,9 +200,8 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 		gen := d.disconnectGen
 		d.mu.Unlock()
 
-		meta, cancel, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
+		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, d.ParentDialer, d.ServerName, address, d.AllowInsecure, d.UserAgent)
 		if err != nil {
-			cancel()
 			return nil, err
 		}
 		if hasCachedKey {
@@ -296,7 +291,7 @@ func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	}
 }
 
-func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), grpcCCCacheKey, bool, error) {
+func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
 	key, cacheable := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
 	if cacheable {
 		// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
@@ -307,42 +302,18 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 		if cached, found := globalCCMap[key]; found && cached.cc.GetState() != connectivity.Shutdown {
 			addMetaOwnerLocked(cached, owner, ownerGen)
 			globalCCAccess.Unlock()
-			// Cache hits return a no-op canceller: the shared ClientConn must
-			// outlive any single borrower.
-			return cached, func() {}, nil, key, true, nil
+			return cached, nil, key, true, nil
 		}
 		globalCCAccess.Unlock()
 	}
 
 	roots, err := cert.GetSystemCertPool()
 	if err != nil {
-		return nil, func() {}, nil, grpcCCCacheKey{}, false, fmt.Errorf("failed to get system certificate pool: %w", err)
+		return nil, nil, grpcCCCacheKey{}, false, fmt.Errorf("failed to get system certificate pool: %w", err)
 	}
 	certOption := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: serverName, RootCAs: roots, InsecureSkipVerify: allowInsecure}))
 
-	// Fresh-dial canceller: close the conn only while this dial still owns
-	// the cache entry (or never published it, e.g. DialContext failed). A
-	// conn that another dialer adopted from the cache is no longer ours to
-	// close -- and a stale canceller must not dereference a deleted entry.
-	var meta *clientConnMeta
-	canceller := func() {
-		if !cacheable {
-			if meta != nil && meta.cc != nil {
-				_ = meta.cc.Close()
-			}
-			return
-		}
-		globalCCAccess.Lock()
-		defer globalCCAccess.Unlock()
-		if current, ok := globalCCMap[key]; ok && current == meta {
-			current.cc.Close()
-			delete(globalCCMap, key)
-		}
-	}
-
-	meta = &clientConnMeta{
-		cc: nil,
-	}
+	meta := &clientConnMeta{}
 	opts := []grpc.DialOption{
 		certOption,
 		grpc.WithContextDialer(func(ctxGrpc context.Context, s string) (net.Conn, error) {
@@ -368,20 +339,20 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 	}
 	meta.cc, err = grpc.DialContext(ctx, address, opts...)
 	if err != nil {
-		return nil, canceller, nil, grpcCCCacheKey{}, false, err
+		return nil, nil, grpcCCCacheKey{}, false, err
 	}
 	if !cacheable {
-		return meta, canceller, func() { _ = meta.cc.Close() }, grpcCCCacheKey{}, false, nil
+		return meta, func() { _ = meta.cc.Close() }, grpcCCCacheKey{}, false, nil
 	}
 	globalCCAccess.Lock()
 	if existing, found := globalCCMap[key]; found && existing.cc.GetState() != connectivity.Shutdown {
 		addMetaOwnerLocked(existing, owner, ownerGen)
 		globalCCAccess.Unlock()
 		_ = meta.cc.Close()
-		return existing, func() {}, nil, key, true, nil
+		return existing, nil, key, true, nil
 	}
 	addMetaOwnerLocked(meta, owner, ownerGen)
 	globalCCMap[key] = meta
 	globalCCAccess.Unlock()
-	return meta, canceller, nil, key, true, err
+	return meta, nil, key, true, nil
 }

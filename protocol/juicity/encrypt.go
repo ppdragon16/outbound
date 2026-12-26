@@ -6,23 +6,17 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/pool"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 func createJuicityCipher(masterKey []byte, salt []byte, cipherConf *ciphers.CipherConf) (cipher.AEAD, error) {
-	if cipherConf.KeyLen <= 32 {
-		var subKeyBuf [32]byte
-		subKey := subKeyBuf[:cipherConf.KeyLen]
-		defer clear(subKey)
-		ciphers.FastHKDFSHA1(masterKey, salt, ciphers.JuicityReusedInfo, subKey)
-		return cipherConf.NewCipher(subKey)
-	}
-	subKey := pool.GetBuffer(cipherConf.KeyLen)
-	defer func() {
-		clear(subKey)
-		pool.PutBuffer(subKey)
-	}()
+	// CipherConf is fixed to chacha20-poly1305 (KeyLen == 32); avoid indirect
+	// cipherConf.NewCipher dispatch so subKeyBuf stays on the stack.
+	var subKeyBuf [32]byte
+	subKey := subKeyBuf[:cipherConf.KeyLen]
+	defer clear(subKey)
 	ciphers.FastHKDFSHA1(masterKey, salt, ciphers.JuicityReusedInfo, subKey)
-	return cipherConf.NewCipher(subKey)
+	return chacha20poly1305.New(subKey)
 }
 
 // encryptJuicityUDP encrypts plaintext with AEAD, prepending salt.

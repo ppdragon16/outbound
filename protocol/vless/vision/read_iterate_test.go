@@ -67,7 +67,7 @@ func TestVisionReadIteratesPaddingOnlyFrames(t *testing.T) {
 
 	overlay := &streamOverlay{r: bytes.NewReader(stream.Bytes())}
 	vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
-	vc.reader = &readWrapper{vision: vc}
+	vc.reader.vision = vc
 
 	buf := make([]byte, 64)
 	n, err := vc.Read(buf)
@@ -98,7 +98,7 @@ func TestVisionReadPaddingRemainderIsTracked(t *testing.T) {
 	stream := append([]byte{0xAA, 0xBB, 0xCC}, contentFrame([]byte("ok"), 0)...)
 	overlay := &streamOverlay{r: bytes.NewReader(stream)}
 	vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
-	vc.reader = &readWrapper{vision: vc}
+	vc.reader.vision = vc
 	vc.readLastCommand = commandPaddingContinue
 	vc.readRemainingPadding = 3
 

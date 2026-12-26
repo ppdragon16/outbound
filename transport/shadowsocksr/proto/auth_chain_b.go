@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bytes"
 	"sort"
 
 	"github.com/daeuniverse/outbound/transport/shadowsocksr/internal/crypto"
@@ -13,11 +12,10 @@ func init() {
 
 func NewAuthChainB() IProtocol {
 	a := &authChainA{
-		salt: "auth_chain_b",
-		rnd:  authChainBGetRandLen,
+		salt:     "auth_chain_b",
+		isChainB: true,
 		recvInfo: recvInfo{
 			recvID: 1,
-			buffer: &bytes.Buffer{},
 		},
 	}
 	return a

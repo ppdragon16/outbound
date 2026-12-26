@@ -17,6 +17,6 @@ func CreateCipher(masterKey []byte, salt []byte, cipherConf *ciphers.CipherConf)
 	// 2. 调用零分配 HKDF 填充 subKey
 	ciphers.FastHKDFSHA1(masterKey, salt, ShadowsocksReusedInfo, subKey)
 
-	// 3. 创建 AEAD 对象
-	return cipherConf.NewCipher(subKey)
+	// 3. 创建 AEAD 对象 (直接分发避免 subKeyBuf 逃逸)
+	return cipherConf.NewAEAD(subKey)
 }

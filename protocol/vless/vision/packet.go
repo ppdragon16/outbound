@@ -236,7 +236,7 @@ func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err e
 	} else {
 		buf[4] = 2 // keep
 	}
-	written, err := iout.WriteFull(pc.writer, buf)
+	written, err := iout.WriteFull(&pc.writer, buf)
 	if err != nil {
 		if written > 0 {
 			pc.writeBroken = true

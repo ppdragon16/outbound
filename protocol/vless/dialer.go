@@ -23,7 +23,6 @@ func init() {
 type Dialer struct {
 	protocol.StatelessDialer
 	proxyAddress string
-	nextDialer   netproxy.Dialer
 	flow         string
 	xudp         bool
 	tcpMux       bool
@@ -75,7 +74,6 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 			ParentDialer: nextDialer,
 		},
 		proxyAddress: header.ProxyAddress,
-		nextDialer:   nextDialer,
 		flow:         flowStr,
 		xudp:         flowStr == XRV,
 		tcpMux:       header.Flags&protocol.Flags_VLess_TcpMux != 0,
@@ -97,70 +95,7 @@ func (d *Dialer) handshakeEncryption(ctx context.Context, conn net.Conn) (net.Co
 	return encConn, nil
 }
 
-func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
-	switch network {
-	case "tcp", "udp":
-		mdata, err := protocol.ParseMetadata(addr)
-		if err != nil {
-			return nil, err
-		}
-		mdata.IsClient = true
-
-		conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
-		if err != nil {
-			return nil, fmt.Errorf("dial proxy: %w", err)
-		}
-
-		encConn, err := d.handshakeEncryption(ctx, conn)
-		if err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("vless encryption handshake: %w", err)
-		}
-		conn = encConn
-
-		vConn, err := NewConnContext(ctx, conn, Metadata{
-			Metadata: vmess.Metadata{
-				Metadata: mdata,
-				Network:  network,
-			},
-			Flow: d.flow,
-			Mux:  (network == "udp" && d.xudp) || (d.tcpMux && network == "tcp"),
-		}, d.key)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-
-		if d.flow == XRV {
-			if network == "udp" && d.xudp {
-				pc, err := vision.NewPacketConn(vConn, d.key, network, addr)
-				if err != nil {
-					vConn.Close()
-					return nil, err
-				}
-				return pc, nil
-			}
-			vc, err := vision.NewConn(vConn, d.key)
-			if err != nil {
-				vConn.Close()
-				return nil, err
-			}
-			return vc, nil
-		}
-
-		if network == "udp" {
-			return &netproxy.BindPacketConn{
-				PacketConn: vConn,
-				Address:    netproxy.NewAddr("udp", addr),
-			}, nil
-		}
-		return &tcpConn{Conn: vConn}, nil
-	default:
-		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
-	}
-}
-
-func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+func (d *Dialer) dialVLESS(ctx context.Context, network, addr string, mux bool) (*Conn, error) {
 	mdata, err := protocol.ParseMetadata(addr)
 	if err != nil {
 		return nil, err
@@ -182,20 +117,60 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	vConn, err := NewConnContext(ctx, conn, Metadata{
 		Metadata: vmess.Metadata{
 			Metadata: mdata,
-			Network:  "udp",
+			Network:  network,
 		},
 		Flow: d.flow,
-		Mux:  d.xudp,
+		Mux:  mux,
 	}, d.key)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
+	return vConn, nil
+}
 
+func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
+	switch network {
+	case "tcp":
+		vConn, err := d.dialVLESS(ctx, "tcp", addr, d.tcpMux)
+		if err != nil {
+			return nil, err
+		}
+		if d.flow == XRV {
+			vc, err := vision.NewConn(vConn, d.key)
+			if err != nil {
+				_ = vConn.Close()
+				return nil, err
+			}
+			return vc, nil
+		}
+		return &tcpConn{Conn: vConn}, nil
+	case "udp":
+		pc, err := d.ListenPacket(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		if d.flow == XRV {
+			return pc.(*vision.PacketConn), nil
+		}
+		return &netproxy.BindPacketConn{
+			PacketConn: pc,
+			Address:    netproxy.NewAddr("udp", addr),
+		}, nil
+	default:
+		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
+	}
+}
+
+func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
+	vConn, err := d.dialVLESS(ctx, "udp", addr, d.xudp)
+	if err != nil {
+		return nil, err
+	}
 	if d.flow == XRV {
 		pc, err := vision.NewPacketConn(vConn, d.key, "udp", addr)
 		if err != nil {
-			vConn.Close()
+			_ = vConn.Close()
 			return nil, err
 		}
 		return pc, nil

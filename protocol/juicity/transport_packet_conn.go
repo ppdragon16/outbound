@@ -218,12 +218,9 @@ func (c *TransportPacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n in
 		salt = c.firstIv
 		c.firstIv = nil
 	} else {
-		if CipherConf.SaltLen <= len(saltBuf) {
-			salt = saltBuf[:CipherConf.SaltLen]
-		} else {
-			salt = pool.GetBuffer(CipherConf.SaltLen)
-			defer pool.PutBuffer(salt)
-		}
+		// init() asserts CipherConf.SaltLen == 32; slicing directly avoids
+		// pooling fallback tainting saltBuf's escape analysis.
+		salt = saltBuf[:CipherConf.SaltLen]
 		salt[0] = 0
 		salt[1] = 0
 		fastrand.Read(salt[2:])

@@ -23,7 +23,7 @@ func (shortWriteConn) Write(p []byte) (int, error) {
 
 func TestUDPConnRejectsInvalidAddrPortAndShortWrite(t *testing.T) {
 	conf := ciphers.AeadCiphersConf["aes-128-gcm"]
-	c, err := NewUdpConn(shortWriteConn{}, conf, make([]byte, conf.KeyLen), &RandomSaltGenerator{})
+	c, err := NewUdpConn(shortWriteConn{}, conf, make([]byte, conf.KeyLen))
 	if err != nil {
 		t.Fatalf("NewUdpConn: %v", err)
 	}

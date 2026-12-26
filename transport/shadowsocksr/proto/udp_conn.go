@@ -1,13 +1,11 @@
 package proto
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 
-	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
@@ -34,15 +32,6 @@ func (c *PacketConn) LocalAddr() net.Addr {
 
 func (c *PacketConn) RemoteAddr() net.Addr {
 	return netproxy.NewAddr("udp", c.tgt)
-}
-
-func (c *PacketConn) InnerCipher() *ciphers.StreamCipher {
-	switch innerConn := c.PacketConn.(type) {
-	case *shadowsocks_stream.UdpConn:
-		return innerConn.Cipher()
-	default:
-		return nil
-	}
 }
 
 func (c *PacketConn) Read(b []byte) (n int, err error) {
@@ -105,41 +94,29 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) 
 }
 
 func (c *PacketConn) writeToAddr(b []byte, addr []byte) (n int, err error) {
-	if ip, ok := c.PacketConn.(inPlaceUDPTransport); ok {
-		ivLen := ip.InfoIVLen()
-		// Reserve ivLen prefix + 144B tail headroom so EncodePkt and
-		// WriteTransportInPlace share a single pooled buffer with zero extra copy.
-		pb := pool.GetBuffer(ivLen + len(addr) + len(b) + 144)
-		defer pool.PutBuffer(pb)
-		copy(pb[ivLen:], addr)
-		copy(pb[ivLen+len(addr):], b)
-		buf := bytes.NewBuffer(pb[ivLen : ivLen+len(addr)+len(b)])
-		if err = c.Protocol.EncodePkt(buf); err != nil {
-			return 0, err
-		}
-		encoded := buf.Bytes()
-		if len(encoded) == 0 || (len(encoded) <= len(pb)-ivLen && &encoded[0] == &pb[ivLen]) {
-			if err = ip.WriteTransportInPlace(pb[:ivLen+len(encoded)], ivLen); err != nil {
-				return 0, err
-			}
-			return len(b), nil
-		}
-		if _, err = c.PacketConn.Write(encoded); err != nil {
+	ip, inPlace := c.PacketConn.(inPlaceUDPTransport)
+	ivLen := 0
+	if inPlace {
+		ivLen = ip.InfoIVLen()
+	}
+	// Reserve ivLen prefix + 144B tail headroom so EncodePkt (up to 126B
+	// random padding + 8B auth/uid/hmac) and WriteTransportInPlace share a
+	// single pooled buffer with zero extra copy.
+	pb := pool.GetBuffer(ivLen + len(addr) + len(b) + 144)
+	defer pool.PutBuffer(pb)
+	copy(pb[ivLen:], addr)
+	copy(pb[ivLen+len(addr):], b)
+	encoded, err := c.Protocol.EncodePkt(pb[ivLen : ivLen+len(addr)+len(b)])
+	if err != nil {
+		return 0, err
+	}
+	if inPlace && (len(encoded) == 0 || (len(encoded) <= len(pb)-ivLen && &encoded[0] == &pb[ivLen])) {
+		if err = ip.WriteTransportInPlace(pb[:ivLen+len(encoded)], ivLen); err != nil {
 			return 0, err
 		}
 		return len(b), nil
 	}
-	// Pre-size with 144B tail headroom so Protocol.EncodePkt (up to 126B
-	// random padding + 8B auth/uid/hmac) fits without reallocating pb.
-	pb := pool.GetBuffer(len(addr) + len(b) + 144)
-	defer pool.PutBuffer(pb)
-	copy(pb, addr)
-	copy(pb[len(addr):], b)
-	buf := bytes.NewBuffer(pb[:len(addr)+len(b)])
-	if err = c.Protocol.EncodePkt(buf); err != nil {
-		return 0, err
-	}
-	if _, err = c.PacketConn.Write(buf.Bytes()); err != nil {
+	if _, err = c.PacketConn.Write(encoded); err != nil {
 		return 0, err
 	}
 	return len(b), nil

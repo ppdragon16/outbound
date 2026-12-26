@@ -24,7 +24,6 @@ func NewAuthAES128MD5() IProtocol {
 		packID: 1,
 		recvInfo: recvInfo{
 			recvID: 1,
-			buffer: &bytes.Buffer{},
 		},
 	}
 	return a
@@ -32,7 +31,7 @@ func NewAuthAES128MD5() IProtocol {
 
 type recvInfo struct {
 	recvID uint32
-	buffer *bytes.Buffer
+	buffer bytes.Buffer
 }
 
 type authAES128 struct {
@@ -223,11 +222,11 @@ func (a *authAES128) packAuthData(data []byte) (outData []byte) {
 	return
 }
 
-func (a *authAES128) EncodePkt(buf *bytes.Buffer) (err error) {
-	buf.Write(a.uid[:])
+func (a *authAES128) EncodePkt(dst []byte) ([]byte, error) {
+	dst = append(dst, a.uid[:]...)
 	var hmacBuf [20]byte
-	buf.Write(a.hmac(hmacBuf[:0], a.userKey, buf.Bytes())[:4])
-	return nil
+	dst = append(dst, a.hmac(hmacBuf[:0], a.userKey, dst)[:4]...)
+	return dst, nil
 }
 
 func (a *authAES128) DecodePkt(in []byte) (out []byte, err error) {

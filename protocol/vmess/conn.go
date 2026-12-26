@@ -63,12 +63,12 @@ type Conn struct {
 	writeBroken           bool
 	writeErr              error
 	writeBodyCipher       cipher.AEAD
-	writeNonceGenerator   BytesGenerator
+	writeNonce            chunkNonce
 	writeChunkSizeParser  ChunkSizeEncoder
 	writePaddingGenerator PaddingLengthGenerator
 
 	readBodyCipher       cipher.AEAD
-	readNonceGenerator   BytesGenerator
+	readNonce            chunkNonce
 	readChunkSizeParser  ChunkSizeDecoder
 	readPaddingGenerator PaddingLengthGenerator
 
@@ -160,15 +160,56 @@ func (c *Conn) chunks(size int) (payloadSize int, numChunks int) {
 	return payloadSize, size/payloadSize + 1
 }
 
-func GenerateChunkNonce(nonce []byte, size uint32) BytesGenerator {
-	c := make([]byte, size)
-	copy(c[2:], nonce[2:])
-	count := uint16(0)
-	return func() []byte {
-		binary.BigEndian.PutUint16(c, count)
-		count++
-		return c[:size]
+// chunkNonce generates monotonically increasing AEAD nonces in-place without
+// per-connection heap closures.
+type chunkNonce struct {
+	buf   [12]byte
+	size  uint8
+	count uint16
+}
+
+func (n *chunkNonce) init(iv []byte, size int) {
+	n.size = uint8(size)
+	copy(n.buf[2:size], iv[2:])
+	n.count = 0
+}
+
+func (n *chunkNonce) next() []byte {
+	binary.BigEndian.PutUint16(n.buf[:2], n.count)
+	n.count++
+	return n.buf[:n.size]
+}
+
+func (c *Conn) initWriteChunkCodec(iv []byte) {
+	if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
+		p := NewShakeSizeParser(iv)
+		c.writeChunkSizeParser = p
+		if ContainOption(c.requestOptions, OptionGlobalPadding) {
+			c.writePaddingGenerator = p
+		} else {
+			c.writePaddingGenerator = PlainPaddingGenerator{}
+		}
+	} else {
+		c.writeChunkSizeParser = PlainChunkSizeParser{}
+		c.writePaddingGenerator = PlainPaddingGenerator{}
 	}
+	c.writeNonce.init(iv, c.writeBodyCipher.NonceSize())
+}
+
+func (c *Conn) initReadChunkCodec(iv []byte) {
+	if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
+		p := NewShakeSizeParser(iv)
+		c.readChunkSizeParser = p
+		if ContainOption(c.requestOptions, OptionGlobalPadding) {
+			c.readPaddingGenerator = p
+		} else {
+			c.readPaddingGenerator = PlainPaddingGenerator{}
+		}
+	} else {
+		c.readChunkSizeParser = PlainChunkSizeParser{}
+		c.readPaddingGenerator = PlainPaddingGenerator{}
+	}
+	c.readNonce.init(iv, c.readBodyCipher.NonceSize())
 }
 
 // sealInto packs b into dst (which must have capacity for SizeBytes + Overhead + MaxPaddingLen + len(b))
@@ -181,27 +222,27 @@ func (c *Conn) sealInto(dst, b []byte) []byte {
 
 	data := dst[:totalLen]
 	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), data)
-	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
+	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonce.next(), b, nil)
 	if paddingSize > 0 {
 		fastrand.Read(data[totalLen-paddingSize:])
 	}
 	return data
 }
 
-// seal packs the b. The overhead is sizeParser.SizeBytes() + auth.Overhead() + paddingSize(no more than maxPadding).
-func (c *Conn) sealFromPool(b []byte) (data []byte) {
-	sizeSize := c.writeChunkSizeParser.SizeBytes()
-	encryptedSize := int32(len(b) + c.writeBodyCipher.Overhead())
-	paddingSize := int32(c.writePaddingGenerator.NextPaddingLen())
-
-	data = pool.GetBuffer(int(sizeSize + encryptedSize + paddingSize))
-	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), data)
-
-	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
-	if paddingSize > 0 {
-		fastrand.Read(data[len(data)-int(paddingSize):])
+// writeSingleChunk seals a single chunk (optionally preceded by preWrite) into
+// one pooled buffer and writes it in a single underlying WriteFull call.
+func (c *Conn) writeSingleChunk(b []byte, preWrite []byte) error {
+	maxChunkOverhead := int(c.writeChunkSizeParser.SizeBytes()) + c.writeBodyCipher.Overhead() + int(c.writePaddingGenerator.MaxPaddingLen())
+	buf := pool.GetBuffer(len(preWrite) + len(b) + maxChunkOverhead)
+	defer pool.PutBuffer(buf)
+	off := copy(buf, preWrite)
+	sealed := c.sealInto(buf[off:], b)
+	if _, err := iout.WriteFull(c.Conn, buf[:off+len(sealed)]); err != nil {
+		c.writeBroken = true
+		c.writeErr = err
+		return err
 	}
-	return data
+	return nil
 }
 
 // writeStream splits b into chunks of payloadSize, coalescing multiple AEAD
@@ -271,25 +312,8 @@ func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 		return 0, fmt.Errorf("%w (%d bytes sealed): %w",
 			ErrDatagramTooLarge, len(b), netproxy.DatagramDropped(io.ErrShortBuffer))
 	}
-	data := c.sealFromPool(b)
-	defer pool.PutBuffer(data)
-	if len(preWrite) > 0 {
-		combined := pool.GetBuffer(len(preWrite) + len(data))
-		copy(combined, preWrite)
-		copy(combined[len(preWrite):], data)
-		_, err = iout.WriteFull(c.Conn, combined)
-		pool.PutBuffer(combined)
-		if err != nil {
-			c.writeBroken = true
-			c.writeErr = err
-			return 0, err
-		}
-	} else {
-		if _, err = iout.WriteFull(c.Conn, data); err != nil {
-			c.writeBroken = true
-			c.writeErr = err
-			return 0, err
-		}
+	if err = c.writeSingleChunk(b, preWrite); err != nil {
+		return 0, err
 	}
 	return len(b), nil
 }
@@ -339,19 +363,7 @@ func (c *Conn) WriteReqHeader() (err error) {
 		if c.writeBodyCipher, err = c.NewAEAD(c.requestBodyKey[:]); err != nil {
 			return
 		}
-
-		if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-			c.writeChunkSizeParser = NewShakeSizeParser(c.requestBodyIV[:])
-			if ContainOption(c.requestOptions, OptionGlobalPadding) {
-				c.writePaddingGenerator = c.writeChunkSizeParser.(PaddingLengthGenerator)
-			}
-		} else {
-			c.writeChunkSizeParser = PlainChunkSizeParser{}
-		}
-		if c.writePaddingGenerator == nil {
-			c.writePaddingGenerator = PlainPaddingGenerator{}
-		}
-		c.writeNonceGenerator = GenerateChunkNonce(c.requestBodyIV[:], uint32(c.writeBodyCipher.NonceSize()))
+		c.initWriteChunkCodec(c.requestBodyIV[:])
 		_, err = iout.WriteFull(c.Conn, header)
 	})
 	// The once has already run: a failed init must surface on every call,
@@ -423,19 +435,7 @@ func (c *Conn) write(b []byte) (n int, err error) {
 			if c.writeBodyCipher, err = c.NewAEAD(c.responseBodyKey[:]); err != nil {
 				return
 			}
-			if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-				c.writeChunkSizeParser = NewShakeSizeParser(c.responseBodyIV[:])
-
-				if ContainOption(c.requestOptions, OptionGlobalPadding) {
-					c.writePaddingGenerator = c.writeChunkSizeParser.(PaddingLengthGenerator)
-				}
-			} else {
-				c.writeChunkSizeParser = PlainChunkSizeParser{}
-			}
-			if c.writePaddingGenerator == nil {
-				c.writePaddingGenerator = PlainPaddingGenerator{}
-			}
-			c.writeNonceGenerator = GenerateChunkNonce(c.responseBodyIV[:], uint32(c.writeBodyCipher.NonceSize()))
+			c.initWriteChunkCodec(c.responseBodyIV[:])
 		}
 	})
 	if len(encRespHeader) != 0 {
@@ -448,22 +448,7 @@ func (c *Conn) write(b []byte) (n int, err error) {
 		return 0, err
 	}
 	if len(b) == 0 {
-		data := c.sealFromPool(nil)
-		defer pool.PutBuffer(data)
-		if len(encRespHeader) > 0 {
-			combined := pool.GetBuffer(len(encRespHeader) + len(data))
-			copy(combined, encRespHeader)
-			copy(combined[len(encRespHeader):], data)
-			_, err = iout.WriteFull(c.Conn, combined)
-			pool.PutBuffer(combined)
-		} else {
-			_, err = iout.WriteFull(c.Conn, data)
-		}
-		if err != nil {
-			c.writeBroken = true
-			c.writeErr = err
-		}
-		return 0, err
+		return 0, c.writeSingleChunk(nil, encRespHeader)
 	}
 	//log.Trace("vmess: write len(b)=%v", len(b))
 	switch c.metadata.Network {
@@ -507,7 +492,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 	if b == nil {
 		return 0, nil
 	}
-	if c.readNonceGenerator == nil {
+	if c.readNonce.size == 0 {
 		// did not initiate successfully
 		return 0, net.ErrClosed
 	}
@@ -545,7 +530,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 		if _, err = io.ReadFull(r, target); err != nil {
 			return 0, err
 		}
-		out, err := c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), target[:int(size)-int(padding)], nil)
+		out, err := c.readBodyCipher.Open(b[:0], c.readNonce.next(), target[:int(size)-int(padding)], nil)
 		if err != nil {
 			return 0, err
 		}
@@ -556,7 +541,7 @@ func (c *Conn) read(b []byte) (n int, err error) {
 		pool.PutBuffer(chunk)
 		return 0, err
 	}
-	out, err := c.readBodyCipher.Open(chunk[:0], c.readNonceGenerator(), chunk[:int(size)-int(padding)], nil)
+	out, err := c.readBodyCipher.Open(chunk[:0], c.readNonce.next(), chunk[:int(size)-int(padding)], nil)
 	if err != nil {
 		pool.PutBuffer(chunk)
 		return 0, err
@@ -657,20 +642,7 @@ func (c *Conn) ensureReadInitLocked() error {
 			c.readInitErr = err
 			return err
 		}
-
-		if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-			c.readChunkSizeParser = NewShakeSizeParser(c.responseBodyIV[:])
-
-			if ContainOption(c.requestOptions, OptionGlobalPadding) {
-				c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
-			}
-		} else {
-			c.readChunkSizeParser = PlainChunkSizeParser{}
-		}
-		if c.readPaddingGenerator == nil {
-			c.readPaddingGenerator = PlainPaddingGenerator{}
-		}
-		c.readNonceGenerator = GenerateChunkNonce(c.responseBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
+		c.initReadChunkCodec(c.responseBodyIV[:])
 	} else {
 		// assume that EAuthID has been read
 		buf := pool.GetBuffer(26) // len(2) + tag(16) + connection_nonce(8)
@@ -724,19 +696,7 @@ func (c *Conn) ensureReadInitLocked() error {
 			c.readInitErr = err
 			return err
 		}
-		if ContainOption(c.requestOptions, OptionChunkLengthMasking) {
-			c.readChunkSizeParser = NewShakeSizeParser(c.requestBodyIV[:])
-
-			if ContainOption(c.requestOptions, OptionGlobalPadding) {
-				c.readPaddingGenerator = c.readChunkSizeParser.(PaddingLengthGenerator)
-			}
-		} else {
-			c.readChunkSizeParser = PlainChunkSizeParser{}
-		}
-		if c.readPaddingGenerator == nil {
-			c.readPaddingGenerator = PlainPaddingGenerator{}
-		}
-		c.readNonceGenerator = GenerateChunkNonce(c.requestBodyIV[:], uint32(c.readBodyCipher.NonceSize()))
+		c.initReadChunkCodec(c.requestBodyIV[:])
 	}
 	c.readInitialized = true
 	return nil
@@ -766,7 +726,7 @@ func (c *Conn) readWholeChunkFromPool() (b []byte, err error) {
 	if err = c.ensureReadInitLocked(); err != nil {
 		return nil, err
 	}
-	if c.readNonceGenerator == nil {
+	if c.readNonce.size == 0 {
 		return nil, net.ErrClosed
 	}
 	if c.indexToRead < len(c.leftToRead) {
@@ -799,7 +759,7 @@ func (c *Conn) readChunkFromPool() (b []byte, err error) {
 		pool.PutBuffer(b)
 		return nil, err
 	}
-	out, err := c.readBodyCipher.Open(b[:0], c.readNonceGenerator(), b[:len(b)-int(padding)], nil)
+	out, err := c.readBodyCipher.Open(b[:0], c.readNonce.next(), b[:len(b)-int(padding)], nil)
 	if err != nil {
 		pool.PutBuffer(b)
 		return nil, err

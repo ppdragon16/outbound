@@ -21,7 +21,7 @@ func init() {
 		Overhead: 5,
 	})
 	register("tls1.2_ticket_fastauth", &constructor{
-		New:      newTLS12TicketFastAuth,
+		New:      newTLS12TicketAuth,
 		Overhead: 5,
 	})
 }
@@ -44,11 +44,6 @@ type tls12TicketAuth struct {
 
 // newTLS12TicketAuth create a tlv1.2_ticket_auth object
 func newTLS12TicketAuth() IObfs {
-	return &tls12TicketAuth{}
-}
-
-// newTLS12TicketFastAuth create a tlv1.2_ticket_fastauth object
-func newTLS12TicketFastAuth() IObfs {
 	return &tls12TicketAuth{}
 }
 
@@ -110,55 +105,31 @@ func packData(buffer *bytes.Buffer, suffixData []byte) {
 	}
 }
 
+func packChunkedData(dst *bytes.Buffer, data []byte) {
+	if len(data) < 1024 {
+		packData(dst, data)
+		return
+	}
+	for len(data) > 2048 {
+		l := min(rand.Intn(4096)+100, len(data))
+		packData(dst, data[:l])
+		data = data[l:]
+	}
+	if len(data) > 0 {
+		packData(dst, data)
+	}
+}
+
 func (t *tls12TicketAuth) Encode(data []byte) ([]byte, error) {
 	t.encodeBuf.Reset()
 	status := t.handshakeStatus.Load()
 	switch status {
 	case 8:
-		if len(data) < 1024 {
-			d := []byte{0x17, 0x3, 0x3, 0, 0}
-			binary.BigEndian.PutUint16(d[3:5], uint16(len(data)&0xFFFF))
-			t.encodeBuf.Write(d)
-			t.encodeBuf.Write(data)
-			return t.encodeBuf.Bytes(), nil
-		} else {
-			start := 0
-			var l int
-			for len(data)-start > 2048 {
-				l = rand.Intn(4096) + 100
-				if l > len(data)-start {
-					l = len(data) - start
-				}
-				packData(&t.encodeBuf, data[start:start+l])
-				start += l
-			}
-			if len(data)-start > 0 {
-				l = len(data) - start
-				packData(&t.encodeBuf, data[start:start+l])
-			}
-			return t.encodeBuf.Bytes(), nil
-		}
+		packChunkedData(&t.encodeBuf, data)
+		return t.encodeBuf.Bytes(), nil
 	case 1:
 		if len(data) > 0 {
-			if len(data) < 1024 {
-				packData(&t.sendSaver, data)
-			} else {
-				start := 0
-				var l int
-				for len(data)-start > 2048 {
-					l = rand.Intn(4096) + 100
-					if l > len(data)-start {
-						l = len(data) - start
-					}
-					packData(&t.encodeBuf, data[start:start+l])
-					start += l
-				}
-				if len(data)-start > 0 {
-					l = len(data) - start
-					packData(&t.encodeBuf, data[start:start+l])
-				}
-				_, _ = io.Copy(&t.sendSaver, &t.encodeBuf)
-			}
+			packChunkedData(&t.sendSaver, data)
 			return []byte{}, nil
 		}
 		hmacData := make([]byte, 43)
@@ -266,9 +237,6 @@ func (t *tls12TicketAuth) decodeAppDataRecords() ([]byte, error) {
 
 func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack bool, err error) {
 	status := t.handshakeStatus.Load()
-	if status == -1 {
-		return data, false, nil
-	}
 	t.decodeBuf.Reset()
 	if status == 8 || t.serverHelloDone.Load() {
 		t.recvBuffer.Write(data)
@@ -340,13 +308,6 @@ func (t *tls12TicketAuth) Decode(data []byte) (decodedData []byte, needSendBack 
 			}
 			seenCCS = true
 			off += 5 + recLen
-		case 0x17:
-			// Minimal peer omitted CCS/Finished and jumped straight to application data.
-			if off == 0 {
-				t.recvBuffer.Reset()
-				return nil, false, fmt.Errorf("%w: expected ServerHello record 0x16, got 0x17", proto.ErrTLS12TicketAuthIncorrectMagicNumber)
-			}
-			flightComplete = true
 		default:
 			t.recvBuffer.Reset()
 			return nil, false, fmt.Errorf("%w: unexpected record type 0x%02x in ServerHello flight", proto.ErrTLS12TicketAuthIncorrectMagicNumber, recType)

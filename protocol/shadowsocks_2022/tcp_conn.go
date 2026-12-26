@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pkg/oops"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
@@ -28,8 +29,6 @@ const (
 
 	HeaderTypeClientStream = 0
 	HeaderTypeServerStream = 1
-	MinPaddingLength       = 0
-	MaxPaddingLength       = 900
 )
 
 // TCPConn represents a Shadowsocks TCP connection
@@ -39,7 +38,6 @@ type TCPConn struct {
 	cipherConf *ciphers.CipherConf2022
 	pskList    [][]byte
 	uPSK       []byte
-	sg         shadowsocks.SaltGenerator
 
 	cipherRead  cipher.AEAD
 	cipherWrite cipher.AEAD
@@ -71,19 +69,13 @@ type TCPConn struct {
 	chunkLengthBuf [2]byte
 }
 
-type Key struct {
-	CipherConf *ciphers.CipherConf
-	MasterKey  []byte
-}
-
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, sg shadowsocks.SaltGenerator, addr *socks5.AddressInfo) net.Conn {
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, addr *socks5.AddressInfo) net.Conn {
 	tcpConn := &TCPConn{
 		Conn:       conn,
 		addr:       addr,
 		cipherConf: conf,
 		pskList:    pskList,
 		uPSK:       uPSK,
-		sg:         sg,
 	}
 	if _, ok := conn.(netproxy.CloseWriter); ok {
 		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: conn.(netproxy.CloseWriter)}
@@ -212,10 +204,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			payloadLength = int(binary.BigEndian.Uint16(payloadLenBuf))
 		}
 
-		if c.cipherRead == nil {
-			return 0, oops.Errorf("cipher is not initialized")
-		}
-
 		if len(b) >= payloadLength+c.cipherConf.TagLen {
 			// Fast path
 			// Uses b for inplace decryption if it's bigger than Payload + Tag
@@ -334,7 +322,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 	if !c.onceWrite {
 		// --- A. Salt ---
 		salt := buf[curr : curr+c.cipherConf.SaltLen]
-		c.sg.Get(salt)
+		fastrand.Read(salt)
 		c.saltMu.Lock()
 		c.requestSalt = append(c.requestSalt[:0], salt...)
 		c.saltMu.Unlock()

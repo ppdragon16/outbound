@@ -10,6 +10,7 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
@@ -20,15 +21,13 @@ type UdpConn struct {
 
 	cipherConf *ciphers.CipherConf
 	masterKey  []byte
-	sg         SaltGenerator
 }
 
-func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator) (*UdpConn, error) {
+func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte) (*UdpConn, error) {
 	return &UdpConn{
 		Conn:       conn,
 		cipherConf: conf,
 		masterKey:  masterKey,
-		sg:         sg,
 	}, nil
 }
 
@@ -70,7 +69,8 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	defer pool.PutBuffer(buf)
 
 	// 3. Handshake: Generate Salt
-	salt := c.sg.Get(buf[:c.cipherConf.SaltLen])
+	salt := buf[:c.cipherConf.SaltLen]
+	fastrand.Read(salt)
 
 	// 4. Construct Plaintext: [Address][Payload]
 	plaintext := buf[c.cipherConf.SaltLen : c.cipherConf.SaltLen+totalPayloadLen]

@@ -2,11 +2,7 @@ package vision
 
 import (
 	"bytes"
-	"encoding/binary"
 
-	"github.com/daeuniverse/outbound/pool"
-
-	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/google/uuid"
 )
 
@@ -19,37 +15,6 @@ const (
 
 	BufferSize = 32 * 1024
 )
-
-func ApplyPaddingFromPool(p []byte, command byte, userUUID []byte, longPadding bool) (prefix, suffix []byte) {
-	contentLen := int32(len(p))
-	var paddingLen int32
-	if contentLen < 900 && longPadding {
-		//logrus.Debugln("long padding")
-		paddingLen = fastrand.Int31n(500) + 900 - contentLen
-	} else {
-		paddingLen = fastrand.Int31n(256)
-	}
-
-	prefix = pool.GetBuffer(len(userUUID) + 1 + 2 + 2)
-	suffix = pool.GetBuffer(int(paddingLen))
-	if paddingLen > 0 {
-		// Pool memory is reused dirty; fill the padding so stale bytes are
-		// never leaked on the wire and the padding stays opaque.
-		_, _ = fastrand.Read(suffix)
-	}
-	start := 0
-	if userUUID != nil {
-		copy(prefix, userUUID[:])
-		start += len(userUUID)
-	}
-	prefix[start] = command
-	start++
-	binary.BigEndian.PutUint16(prefix[start:], uint16(contentLen))
-	start += 2
-	binary.BigEndian.PutUint16(prefix[start:], uint16(paddingLen))
-	// logrus.Debugln("XTLS Vision write padding2: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
-	return prefix, suffix
-}
 
 func ReshapeBytes(b []byte) (_ []byte, b2 []byte) {
 	if len(b) < BufferSize-PaddingHeaderLen {

@@ -9,6 +9,7 @@ import (
 
 	proto "github.com/daeuniverse/outbound/pkg/gun_proto"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -47,45 +48,23 @@ type gunConn struct {
 	sendClosed chan struct{}
 	sendDone   chan error
 
-	deadlineMu    sync.Mutex
-	readDeadline  *time.Timer
-	writeDeadline *time.Timer
-	ctxRead       context.Context
-	cancelRead    func()
-	ctxWrite      context.Context
-	cancelWrite   func()
+	deadlineMu    sync.Mutex // serializes Set*Deadline vs Close so closed conns cannot arm new timers
+	readDeadline  protocol.Deadline
+	writeDeadline protocol.Deadline
 	ctx           context.Context
 	cancel        func()
 }
 
 func makeGunConn(stream gunStream, onClose func()) gunConn {
 	ctx, cancel := context.WithCancel(context.Background())
-	ctxRead, cancelRead := context.WithCancel(context.Background())
-	ctxWrite, cancelWrite := context.WithCancel(context.Background())
 	return gunConn{
-		stream:      stream,
-		onClose:     onClose,
-		ctx:         ctx,
-		cancel:      cancel,
-		ctxRead:     ctxRead,
-		cancelRead:  cancelRead,
-		ctxWrite:    ctxWrite,
-		cancelWrite: cancelWrite,
+		stream:        stream,
+		onClose:       onClose,
+		readDeadline:  protocol.MakeDeadline(),
+		writeDeadline: protocol.MakeDeadline(),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
-}
-
-func (c *gunConn) readCtx() context.Context {
-	c.deadlineMu.Lock()
-	ctx := c.ctxRead
-	c.deadlineMu.Unlock()
-	return ctx
-}
-
-func (c *gunConn) writeCtx() context.Context {
-	c.deadlineMu.Lock()
-	ctx := c.ctxWrite
-	c.deadlineMu.Unlock()
-	return ctx
 }
 
 func (c *gunConn) ensureSendLoop() {
@@ -138,9 +117,9 @@ func (c *gunConn) ensureRecvLoop() {
 }
 
 func (c *gunConn) Read(p []byte) (n int, err error) {
-	ctxRead := c.readCtx()
+	readDone := c.readDeadline.Wait()
 	select {
-	case <-ctxRead.Done():
+	case <-readDone:
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -152,12 +131,14 @@ func (c *gunConn) Read(p []byte) (n int, err error) {
 	if c.ctx.Err() != nil {
 		return 0, io.EOF
 	}
-	// Re-read ctxRead after acquiring muReading so a SetReadDeadline that
-	// raced while waiting for the lock is observed before returning buffered
-	// data or entering the select loop.
-	ctxRead = c.readCtx()
-	if ctxRead.Err() != nil {
+	// Re-read deadline channel after acquiring muReading so a SetReadDeadline
+	// that raced while waiting for the lock is observed before returning
+	// buffered data or entering the select loop.
+	readDone = c.readDeadline.Wait()
+	select {
+	case <-readDone:
 		return 0, os.ErrDeadlineExceeded
+	default:
 	}
 	if c.buf != nil {
 		n = copy(p, c.buf[c.offset:])
@@ -171,7 +152,7 @@ func (c *gunConn) Read(p []byte) (n int, err error) {
 	c.ensureRecvLoop()
 	for {
 		select {
-		case <-ctxRead.Done():
+		case <-readDone:
 			return 0, os.ErrDeadlineExceeded
 		case <-c.ctx.Done():
 			return 0, io.EOF
@@ -206,9 +187,9 @@ func (c *gunConn) Read(p []byte) (n int, err error) {
 }
 
 func (c *gunConn) Write(p []byte) (n int, err error) {
-	ctxWrite := c.writeCtx()
+	writeDone := c.writeDeadline.Wait()
 	select {
-	case <-ctxWrite.Done():
+	case <-writeDone:
 		return 0, os.ErrDeadlineExceeded
 	case <-c.ctx.Done():
 		return 0, io.EOF
@@ -220,9 +201,11 @@ func (c *gunConn) Write(p []byte) (n int, err error) {
 	if c.ctx.Err() != nil {
 		return 0, io.EOF
 	}
-	ctxWrite = c.writeCtx()
-	if ctxWrite.Err() != nil {
+	writeDone = c.writeDeadline.Wait()
+	select {
+	case <-writeDone:
 		return 0, os.ErrDeadlineExceeded
+	default:
 	}
 	c.ensureSendLoop()
 	// Copy p into a pooled buffer owned by the persistent send loop so returning
@@ -233,7 +216,7 @@ func (c *gunConn) Write(p []byte) (n int, err error) {
 	done := c.sendDone
 	select {
 	case c.sendReqCh <- grpcSendReq{payload: payload, done: done}:
-	case <-ctxWrite.Done():
+	case <-writeDone:
 		pool.PutBuffer(payload)
 		return 0, os.ErrDeadlineExceeded
 	case <-c.sendClosed:
@@ -244,7 +227,7 @@ func (c *gunConn) Write(p []byte) (n int, err error) {
 		return 0, io.EOF
 	}
 	select {
-	case <-ctxWrite.Done():
+	case <-writeDone:
 		// Previous send still owns done; allocate a fresh channel for the next Write.
 		c.sendDone = make(chan error, 1)
 		return 0, os.ErrDeadlineExceeded
@@ -270,14 +253,8 @@ func (c *gunConn) Close() error {
 		c.cancel()
 	}
 	c.deadlineMu.Lock()
-	if c.readDeadline != nil {
-		c.readDeadline.Stop()
-		c.readDeadline = nil
-	}
-	if c.writeDeadline != nil {
-		c.writeDeadline.Stop()
-		c.writeDeadline = nil
-	}
+	c.readDeadline.Set(time.Time{})
+	c.writeDeadline.Set(time.Time{})
 	c.deadlineMu.Unlock()
 	if c.onClose != nil {
 		c.onClose()
@@ -291,58 +268,30 @@ func (c *gunConn) Close() error {
 	return nil
 }
 
-// setDeadlineLocked updates one direction while preserving the context used by
-// pending I/O. Only an expired context needs replacing. Caller holds deadlineMu.
-func (c *gunConn) setDeadlineLocked(slot **time.Timer, ctx *context.Context, cancel *func(), t time.Time) {
-	if *slot != nil {
-		(*slot).Stop()
-		*slot = nil
-	}
-	if c.ctx.Err() != nil {
-		return
-	}
-	if !t.IsZero() && !t.After(time.Now()) {
-		(*cancel)()
-		return
-	}
-	if (*ctx).Err() != nil {
-		*ctx, *cancel = context.WithCancel(context.Background())
-	}
-	if t.IsZero() {
-		return
-	}
-	cancelDeadline := *cancel
-	var timer *time.Timer
-	timer = time.AfterFunc(time.Until(t), func() {
-		c.deadlineMu.Lock()
-		defer c.deadlineMu.Unlock()
-		// Stop does not wait for a callback already blocked on deadlineMu.
-		// The slot identity prevents that old epoch from cancelling new I/O.
-		if *slot == timer {
-			cancelDeadline()
-		}
-	})
-	*slot = timer
-}
-
 func (c *gunConn) SetDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
-	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
+	if c.ctx.Err() == nil {
+		c.readDeadline.Set(t)
+		c.writeDeadline.Set(t)
+	}
 	return nil
 }
 
 func (c *gunConn) SetReadDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.readDeadline, &c.ctxRead, &c.cancelRead, t)
+	if c.ctx.Err() == nil {
+		c.readDeadline.Set(t)
+	}
 	return nil
 }
 
 func (c *gunConn) SetWriteDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
-	c.setDeadlineLocked(&c.writeDeadline, &c.ctxWrite, &c.cancelWrite, t)
+	if c.ctx.Err() == nil {
+		c.writeDeadline.Set(t)
+	}
 	return nil
 }

@@ -1,11 +1,8 @@
 package proto
 
 import (
-	"bytes"
 	"strings"
 	"sync"
-
-	"github.com/daeuniverse/outbound/transport/shadowsocksr/internal/crypto"
 )
 
 type creator func() IProtocol
@@ -15,13 +12,11 @@ var (
 	creatorMap   = make(map[string]creator)
 )
 
-type rndMethod func(dataLength int, random *crypto.Shift128plusContext, lastHash []byte, dataSizeList, dataSizeList2 []int, overhead int) int
-
 type IProtocol interface {
 	InitWithServerInfo(s *ServerInfo)
 	Encode(data []byte) ([]byte, error)
 	Decode(data []byte) ([]byte, int, error)
-	EncodePkt(buf *bytes.Buffer) error
+	EncodePkt(dst []byte) ([]byte, error)
 	DecodePkt(data []byte) ([]byte, error)
 	SetData(data interface{})
 	GetData() interface{}

@@ -23,7 +23,7 @@ func TestTCPConnCloseConcurrentWithReadNoRaceOrDoublePut(t *testing.T) {
 
 	for iter := 0; iter < 30; iter++ {
 		c1, c2 := net.Pipe()
-		ss := NewTCPConn(c1, conf, key, &RandomSaltGenerator{}, &socks5.AddressInfo{
+		ss := NewTCPConn(c1, conf, key, &socks5.AddressInfo{
 			Type: socks5.AddressTypeIPv4,
 			IP:   netip.MustParseAddr("1.1.1.1"),
 			Port: 80,
@@ -97,7 +97,7 @@ func TestUDPConnWriteToAddrPortUnmapsIPv4(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	u, err := NewUdpConn(c1, conf, key, &RandomSaltGenerator{})
+	u, err := NewUdpConn(c1, conf, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestUDPConnReadFromAddrPortLargeReplyWithSmallCallerBuf(t *testing.T) {
 		t.Fatalf("WriteToUDP: %v", err)
 	}
 
-	u, err := NewUdpConn(clientConn, conf, key, &RandomSaltGenerator{})
+	u, err := NewUdpConn(clientConn, conf, key)
 	if err != nil {
 		t.Fatal(err)
 	}

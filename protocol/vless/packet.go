@@ -1,14 +1,8 @@
 package vless
 
 import (
-	"encoding/binary"
-	"io"
-	"math"
 	"net"
 	"net/netip"
-
-	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/pool"
 )
 
 func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -22,23 +16,12 @@ func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 func (c *Conn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
 	c.readMutex.Lock()
 	defer c.readMutex.Unlock()
-	// FIXME: a compromise on Symmetric NAT
-	addr = c.cachedProxyAddrIpIP
-
-	if _, err = io.ReadFull(&c.readWrapper, c.readLenBuf[:]); err != nil {
+	n, err = c.readUDPLocked(p)
+	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
-	if len(p) < length {
-		// Drain the oversized datagram so its tail cannot be mistaken for
-		// the next packet.
-		if _, discardErr := io.CopyN(io.Discard, &c.readWrapper, int64(length)); discardErr != nil {
-			return 0, netip.AddrPort{}, discardErr
-		}
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
-	}
-	n, err = io.ReadFull(&c.readWrapper, p[:length])
-	return n, addr, err
+	// FIXME: a compromise on Symmetric NAT
+	return n, c.cachedProxyAddrIpIP, nil
 }
 
 func (c *Conn) WriteTo(p []byte, _ net.Addr) (n int, err error) {
@@ -49,29 +32,10 @@ func (c *Conn) WriteTo(p []byte, _ net.Addr) (n int, err error) {
 }
 
 func (c *Conn) WriteToAddrPort(p []byte, _ netip.AddrPort) (n int, err error) {
-	if len(p) > math.MaxUint16 {
-		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
-	}
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	// Coalesce the 2-byte length prefix and the payload into one pooled
-	// buffer and one Write: the previous two-write shape produced two
-	// downstream TLS records / smux frames and two syscalls per datagram.
-	// (A stack array for the prefix alone does NOT work: c.write is
-	// non-inlinable, so the slice escapes and every call would malloc.)
-	buf := pool.GetBuffer(2 + len(p))
-	defer pool.PutBuffer(buf)
-	binary.BigEndian.PutUint16(buf, uint16(len(p)))
-	copy(buf[2:], p)
-	// Return the payload bytes actually carried by the successful write,
-	// not a recomputed len(p): c.write promises full-write-or-error today,
-	// and deriving it from n keeps that contract honest if the underlying
-	// writer ever changes.
-	if n, err = c.write(buf[:2+len(p)]); err != nil {
-		return 0, err
-	}
-	return n - 2, nil
+	return c.writeUDPLocked(p)
 }

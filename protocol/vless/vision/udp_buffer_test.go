@@ -55,7 +55,7 @@ func frameVisionUDPDatagram(t *testing.T, addr netip.AddrPort, payload []byte) [
 func newVisionPacketConn(framed []byte) (*PacketConn, *bufferConn) {
 	underlay := &bufferConn{Buffer: bytes.NewBuffer(framed)}
 	vc := &Conn{Conn: underlay, toReadDirect: true}
-	vc.reader = &readWrapper{directRead: true, vision: vc}
+	vc.reader = readWrapper{directRead: true, vision: vc}
 	return &PacketConn{Conn: vc, network: "udp"}, underlay
 }
 

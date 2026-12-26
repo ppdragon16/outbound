@@ -61,7 +61,7 @@ func TestLeftToReadNotDoublePutOnClose(t *testing.T) {
 	c.readInitialized = true
 	c.readChunkSizeParser = PlainChunkSizeParser{}
 	c.readPaddingGenerator = PlainPaddingGenerator{}
-	c.readNonceGenerator = func() []byte { return make([]byte, 12) }
+	c.readNonce.size = 12
 	c.readBodyCipher = inPlaceIdentityAEAD{}
 
 	// First read consumes half the chunk, populating c.leftToRead.
@@ -131,7 +131,7 @@ func TestReadChunkRejectsSizeSmallerThanMinimum(t *testing.T) {
 			c.readInitialized = true
 			c.readChunkSizeParser = PlainChunkSizeParser{}
 			c.readPaddingGenerator = fixedPaddingGenerator{pad: tc.padding}
-			c.readNonceGenerator = func() []byte { return make([]byte, 12) }
+			c.readNonce.size = 12
 			c.readBodyCipher = inPlaceIdentityAEAD{overhead: tc.overhead}
 
 			buf := make([]byte, 64)
@@ -279,7 +279,7 @@ func TestWriteStreamCoalescesMultiChunkAndRoundTrips(t *testing.T) {
 				wConn.writeChunkSizeParser = PlainChunkSizeParser{}
 				wConn.writePaddingGenerator = PlainPaddingGenerator{}
 			}
-			wConn.writeNonceGenerator = GenerateChunkNonce(iv, uint32(wConn.writeBodyCipher.NonceSize()))
+			wConn.writeNonce.init(iv, wConn.writeBodyCipher.NonceSize())
 
 			// 48 KiB splits into 3+ VMess AEAD chunks, all of which must coalesce
 			// into a single underlying Write syscall.
@@ -326,7 +326,7 @@ func TestWriteStreamCoalescesMultiChunkAndRoundTrips(t *testing.T) {
 				rConn.readChunkSizeParser = PlainChunkSizeParser{}
 				rConn.readPaddingGenerator = PlainPaddingGenerator{}
 			}
-			rConn.readNonceGenerator = GenerateChunkNonce(iv, uint32(rConn.readBodyCipher.NonceSize()))
+			rConn.readNonce.init(iv, rConn.readBodyCipher.NonceSize())
 
 			want := append(append([]byte(nil), payload...), bigPayload...)
 			got, err := io.ReadAll(rConn)
@@ -389,7 +389,7 @@ func TestReadWholeChunkFromPoolReleasesReaderOnConcurrentClose(t *testing.T) {
 	c.readInitialized = true
 	c.readChunkSizeParser = PlainChunkSizeParser{}
 	c.readPaddingGenerator = PlainPaddingGenerator{}
-	c.readNonceGenerator = func() []byte { return make([]byte, 12) }
+	c.readNonce.size = 12
 	c.readBodyCipher = inPlaceIdentityAEAD{}
 
 	done := make(chan struct{})

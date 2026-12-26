@@ -21,7 +21,7 @@ func TestVisionErrNotTLS13LatchesWriteBroken(t *testing.T) {
 		writeFilterApplicationData: true,
 		userUUID:                   make([]byte, 16),
 	}
-	vc.writer = &writeWrapper{vision: vc}
+	vc.writer.vision = vc
 
 	if err := vc.write([]byte("hello")); !errors.Is(err, ErrNotTLS13) {
 		t.Fatalf("first write err = %v, want ErrNotTLS13", err)

@@ -26,6 +26,16 @@ func deriveContextCV(ctx string) [8]uint32 {
 	return cv
 }
 
+// deriveKeyFast derives a single-block BLAKE3 key directly into subKey without
+// calling blake3.DeriveKey, keeping caller stack buffers from escaping.
+func deriveKeyFast(subKey []byte, cv *[8]uint32, srcKey []byte) {
+	node := guts.CompressSlice(srcKey, cv, 0, guts.FlagDeriveKeyMaterial)
+	node.Flags |= guts.FlagRoot
+	fullOut := guts.CompressNode(node)
+	finalBytes := guts.WordsToBytes(fullOut)
+	copy(subKey, finalBytes[:len(subKey)])
+}
+
 func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
 	// Fast single-block path: SS-2022 keys are 16..32 bytes and srcKey is
 	// 32..64 bytes (well under guts.ChunkSize=1024 and 64-byte root output).
@@ -44,11 +54,7 @@ func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
 				return
 			}
 		}
-		node := guts.CompressSlice(srcKey, &cv, 0, guts.FlagDeriveKeyMaterial)
-		node.Flags |= guts.FlagRoot
-		fullOut := guts.CompressNode(node)
-		finalBytes := guts.WordsToBytes(fullOut)
-		copy(subKey, finalBytes[:len(subKey)])
+		deriveKeyFast(subKey, &cv, srcKey)
 		return
 	}
 	blake3.DeriveKey(subKey, ctx, srcKey)

@@ -17,7 +17,7 @@ import (
 type Conn struct {
 	net.Conn
 	Protocol            IProtocol
-	underPostdecryptBuf *bytes.Buffer
+	underPostdecryptBuf bytes.Buffer
 	leftBuf             []byte
 	leftOff             int
 
@@ -34,9 +34,8 @@ func NewConn(c net.Conn, proto IProtocol) (*Conn, error) {
 		return nil, fmt.Errorf("unsupported inner Conn")
 	}
 	return &Conn{
-		Conn:                c,
-		Protocol:            proto,
-		underPostdecryptBuf: new(bytes.Buffer),
+		Conn:     c,
+		Protocol: proto,
 	}, nil
 }
 

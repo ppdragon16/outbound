@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -50,7 +49,7 @@ func (p *fixedFrameProtocol) Decode(data []byte) ([]byte, int, error) {
 	}
 	return data[:p.frameLen], p.frameLen, nil
 }
-func (*fixedFrameProtocol) EncodePkt(buf *bytes.Buffer) error { return nil }
+func (*fixedFrameProtocol) EncodePkt(dst []byte) ([]byte, error) { return dst, nil }
 func (*fixedFrameProtocol) DecodePkt(data []byte) ([]byte, error) {
 	return append([]byte(nil), data...), nil
 }
@@ -85,7 +84,6 @@ func TestConnReadSkipsEmptyDecodedFrame(t *testing.T) {
 			frameLen:  len("payload"),
 			skipFrame: '!',
 		},
-		underPostdecryptBuf: new(bytes.Buffer),
 	}
 	buf := make([]byte, len("payload"))
 
@@ -104,9 +102,8 @@ func TestConnReadSkipsEmptyDecodedFrame(t *testing.T) {
 func TestConnReadPreservesDecodedRemainder(t *testing.T) {
 	underlay := &oneByteReadConn{data: []byte("payloadanother")}
 	conn := &Conn{
-		Conn:                underlay,
-		Protocol:            &fixedFrameProtocol{frameLen: len("payload")},
-		underPostdecryptBuf: new(bytes.Buffer),
+		Conn:     underlay,
+		Protocol: &fixedFrameProtocol{frameLen: len("payload")},
 	}
 	buf := make([]byte, 3)
 	var got []byte
@@ -125,9 +122,8 @@ func TestConnReadPreservesDecodedRemainder(t *testing.T) {
 func TestConnReadCollectsFragmentedFrame(t *testing.T) {
 	underlay := &oneByteReadConn{data: []byte("payload")}
 	conn := &Conn{
-		Conn:                underlay,
-		Protocol:            &fixedFrameProtocol{frameLen: len("payload")},
-		underPostdecryptBuf: new(bytes.Buffer),
+		Conn:     underlay,
+		Protocol: &fixedFrameProtocol{frameLen: len("payload")},
 	}
 	buf := make([]byte, len("payload"))
 
@@ -189,9 +185,8 @@ func TestConnCloseReleasesLeftBufOnConcurrentRead(t *testing.T) {
 		closed:  make(chan struct{}),
 	}
 	conn := &Conn{
-		Conn:                underlay,
-		Protocol:            &fixedFrameProtocol{frameLen: len("payload-extra")},
-		underPostdecryptBuf: new(bytes.Buffer),
+		Conn:     underlay,
+		Protocol: &fixedFrameProtocol{frameLen: len("payload-extra")},
 	}
 
 	readDone := make(chan struct{})

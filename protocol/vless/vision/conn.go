@@ -102,8 +102,8 @@ type Conn struct {
 	readFilterUUID             bool
 	readLastCommand            byte
 	writeFilterApplicationData bool
-	writer                     *writeWrapper
-	reader                     *readWrapper
+	writer                     writeWrapper
+	reader                     readWrapper
 	toWriteDirect              bool
 	toReadDirect               bool
 	writeBroken                bool
@@ -159,7 +159,7 @@ func (vc *Conn) CloseWrite() error {
 func (vc *Conn) readMode() (toDirect, directRead bool) {
 	vc.muRead.Lock()
 	toDirect = vc.toReadDirect
-	directRead = vc.reader != nil && vc.reader.directRead
+	directRead = vc.reader.directRead
 	vc.muRead.Unlock()
 	return toDirect, directRead
 }
@@ -224,7 +224,7 @@ func (vc *Conn) read(b []byte) (int, error) {
 			return n, err
 		}
 		if vc.readRemainingPadding > 0 {
-			n, err := io.CopyN(io.Discard, vc.reader, int64(vc.readRemainingPadding))
+			n, err := io.CopyN(io.Discard, &vc.reader, int64(vc.readRemainingPadding))
 			// Decrement by what was actually copied: on a short read the
 			// remainder still has to be skipped next time.
 			vc.readRemainingPadding -= int(n)
@@ -251,7 +251,7 @@ func (vc *Conn) read(b []byte) (int, error) {
 				}
 				header = headerScratch[:need]
 			}
-			if _, err := io.ReadFull(vc.reader, header); err != nil {
+			if _, err := io.ReadFull(&vc.reader, header); err != nil {
 				return 0, err
 			}
 			if vc.readFilterUUID {
@@ -414,7 +414,7 @@ func (vc *Conn) write(p []byte) (err error) {
 			vc.writeFilterApplicationData = false
 			vc.stopFilter()
 			if p2 != nil {
-				if _, err = iout.WriteFull(vc.writer, p2); err != nil {
+				if _, err = iout.WriteFull(&vc.writer, p2); err != nil {
 					vc.writeBroken = true
 					vc.writeErr = err
 				}
@@ -472,7 +472,7 @@ func (vc *Conn) write(p []byte) (err error) {
 					return err
 				}
 				vc.writeFilterApplicationData = false
-				if _, err = iout.WriteFull(vc.writer, p2); err != nil {
+				if _, err = iout.WriteFull(&vc.writer, p2); err != nil {
 					vc.writeBroken = true
 					vc.writeErr = err
 				}
@@ -493,7 +493,7 @@ func (vc *Conn) write(p []byte) (err error) {
 }
 
 func (vc *Conn) writePadding(p []byte, command byte, userUUID []byte, longPadding bool) error {
-	written, err := writePaddingCount(vc.writer, p, command, userUUID, longPadding)
+	written, err := writePaddingCount(&vc.writer, p, command, userUUID, longPadding)
 	if err != nil && written > 0 {
 		vc.writeBroken = true
 		vc.writeErr = err

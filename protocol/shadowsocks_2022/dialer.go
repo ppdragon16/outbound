@@ -10,7 +10,6 @@ import (
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
-	"github.com/daeuniverse/outbound/protocol/shadowsocks"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
 
@@ -24,7 +23,6 @@ type Dialer struct {
 	conf               *ciphers.CipherConf2022
 	pskList            [][]byte
 	uPSK               []byte
-	sg                 shadowsocks.SaltGenerator
 	blockCipherEncrypt cipher.Block
 	blockCipherDecrypt cipher.Block
 }
@@ -63,10 +61,6 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 			return nil, err
 		}
 	}
-	sg, err := shadowsocks.NewRandomSaltGenerator(conf.SaltLen)
-	if err != nil {
-		return nil, err
-	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: parentDialer,
@@ -75,7 +69,6 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		conf:               conf,
 		pskList:            pskList,
 		uPSK:               uPSK,
-		sg:                 sg,
 		blockCipherEncrypt: blockCipherEncrypt,
 		blockCipherDecrypt: blockCipherDecrypt,
 	}, nil
@@ -93,7 +86,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return NewTCPConn(conn, d.conf, d.pskList, d.uPSK, d.sg, addrInfo), nil
+		return NewTCPConn(conn, d.conf, d.pskList, d.uPSK, addrInfo), nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, d.proxyAddress)
 		if err != nil {

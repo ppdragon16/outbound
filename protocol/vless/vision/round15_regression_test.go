@@ -35,7 +35,7 @@ func TestVisionDefersStateUntilWriteSucceedsAndLatchesWriteBroken(t *testing.T) 
 		writeFilterApplicationData: true,
 		userUUID:                   make([]byte, 16),
 	}
-	vc.writer = &writeWrapper{vision: vc}
+	vc.writer.vision = vc
 
 	if err := vc.write([]byte("plain-not-tls")); err == nil {
 		t.Fatal("expected handshake write to fail")
@@ -75,7 +75,7 @@ func TestVisionDefersStateUntilWriteSucceedsAndLatchesWriteBroken(t *testing.T) 
 	// PacketConn XUDP: 0-byte write error must keep needHandshake=true; partial write latches writeBroken.
 	pfc := &failOverlayConn{fail: true, partial: 0}
 	pvc := &Conn{overlayConn: pfc, needHandshake: true}
-	pvc.writer = &writeWrapper{vision: pvc}
+	pvc.writer.vision = pvc
 	pc := &PacketConn{Conn: pvc}
 	ap := netip.MustParseAddrPort("1.1.1.1:53")
 	if _, err := pc.WriteToAddrPort([]byte("dns"), ap); err == nil {
@@ -120,7 +120,7 @@ func TestVisionSplitWriteP2FailureLatchesWriteBrokenAndBlocksDirectWrite(t *test
 		needHandshake:              false,
 		writeFilterApplicationData: true,
 	}
-	vc.writer = &writeWrapper{vision: vc}
+	vc.writer.vision = vc
 
 	payload := bytes.Repeat([]byte("A"), BufferSize)
 	if n, err := vc.Write(payload); err == nil || n != 0 {

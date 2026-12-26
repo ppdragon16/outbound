@@ -58,7 +58,7 @@ func newDirectReadPacketAddrConn(framed []byte) *Conn {
 	c.readInitialized = true
 	c.readChunkSizeParser = PlainChunkSizeParser{}
 	c.readPaddingGenerator = PlainPaddingGenerator{}
-	c.readNonceGenerator = func() []byte { return make([]byte, 12) }
+	c.readNonce.size = 12
 	c.readBodyCipher = identityAEAD{}
 	return c
 }
@@ -152,7 +152,7 @@ func newWriteOnlyPacketAddrConn() *Conn {
 	c.writeBodyCipher = identityAEAD{}
 	c.writeChunkSizeParser = PlainChunkSizeParser{}
 	c.writePaddingGenerator = PlainPaddingGenerator{}
-	c.writeNonceGenerator = func() []byte { return make([]byte, 12) }
+	c.writeNonce.size = 12
 	return c
 }
 

@@ -107,8 +107,8 @@ func TestVisionConcurrentReadWriteFilterNoRace(t *testing.T) {
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
 	}
-	vc.reader = &readWrapper{vision: vc}
-	vc.writer = &writeWrapper{vision: vc}
+	vc.reader.vision = vc
+	vc.writer.vision = vc
 	// Route reader through readBuf while writer goes to overlay.
 	vc.overlayConn = &splitConn{r: readBuf, w: overlay}
 
@@ -153,7 +153,7 @@ func TestVisionWriteToNonStructAndEOF(t *testing.T) {
 		userUUID:       userUUID,
 		readFilterUUID: true,
 	}
-	vc.reader = &readWrapper{vision: vc}
+	vc.reader.vision = vc
 
 	n, err := vc.WriteTo(io.Discard)
 	if err != nil {
@@ -176,7 +176,7 @@ func TestVisionDirectTransitionEmptyBuffersFallsThrough(t *testing.T) {
 		input:           bytes.NewReader(nil),
 		rawInput:        bytes.NewBuffer(nil),
 	}
-	vc.reader = &readWrapper{vision: vc}
+	vc.reader.vision = vc
 
 	buf := make([]byte, 32)
 	n, err := vc.Read(buf)
@@ -206,7 +206,7 @@ func TestWritePaddingChunksOversizedPayloads(t *testing.T) {
 		userUUID:       userUUID,
 		readFilterUUID: true,
 	}
-	vc.reader = &readWrapper{vision: vc}
+	vc.reader.vision = vc
 
 	got, err := io.ReadAll(vc)
 	if err != nil {

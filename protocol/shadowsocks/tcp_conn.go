@@ -13,6 +13,7 @@ import (
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pkg/oops"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
@@ -27,7 +28,6 @@ type TCPConn struct {
 	addr       *socks5.AddressInfo
 	cipherConf *ciphers.CipherConf
 	masterKey  []byte
-	sg         SaltGenerator
 
 	cipherRead  cipher.AEAD
 	cipherWrite cipher.AEAD
@@ -49,13 +49,12 @@ type TCPConn struct {
 	lenWriteBuf [2]byte
 }
 
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator, addr *socks5.AddressInfo) net.Conn {
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr *socks5.AddressInfo) net.Conn {
 	tcpConn := &TCPConn{
 		Conn:       conn,
 		addr:       addr,
 		cipherConf: conf,
 		masterKey:  masterKey,
-		sg:         sg,
 	}
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: cw}
@@ -243,7 +242,8 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 	curr := 0
 	// 1. Initial Handshake: Salt generation
 	if !c.onceWrite {
-		salt := c.sg.Get(buf[curr : curr+c.cipherConf.SaltLen])
+		salt := buf[curr : curr+c.cipherConf.SaltLen]
+		fastrand.Read(salt)
 		curr += c.cipherConf.SaltLen
 		c.cipherWrite, err = CreateCipher(c.masterKey, salt, c.cipherConf)
 		if err != nil {

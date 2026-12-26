@@ -1,9 +1,5 @@
 package proto
 
-import (
-	"bytes"
-)
-
 func init() {
 	register("origin", NewOrigin)
 }
@@ -21,12 +17,8 @@ func (o *origin) InitWithServerInfo(s *ServerInfo) {
 	o.ServerInfo = *s
 }
 
-func (o *origin) GetServerInfo() (s *ServerInfo) {
-	return &o.ServerInfo
-}
-
-func (a *origin) EncodePkt(buf *bytes.Buffer) (err error) {
-	return nil
+func (a *origin) EncodePkt(dst []byte) ([]byte, error) {
+	return dst, nil
 }
 
 func (a *origin) DecodePkt(in []byte) (out []byte, err error) {

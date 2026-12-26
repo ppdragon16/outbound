@@ -21,7 +21,6 @@ type Dialer struct {
 	proxyAddress string
 	conf         *ciphers.CipherConf
 	key          []byte
-	sg           SaltGenerator
 }
 
 func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
@@ -30,11 +29,6 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		return nil, fmt.Errorf("shadowsocks: unsupported cipher %q", header.Cipher)
 	}
 	key := common.EVPBytesToKey(header.Password, conf.KeyLen)
-	sg, err := NewRandomSaltGenerator(conf.SaltLen)
-	if err != nil {
-		return nil, err
-	}
-	//log.Trace("shadowsocks.NewDialer: metadata: %v, password: %v", metadata, password)
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
@@ -42,7 +36,6 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		proxyAddress: header.ProxyAddress,
 		conf:         conf,
 		key:          key,
-		sg:           sg,
 	}, nil
 }
 
@@ -58,7 +51,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return NewTCPConn(conn, d.conf, d.key, d.sg, addrInfo), nil
+		return NewTCPConn(conn, d.conf, d.key, addrInfo), nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, d.proxyAddress)
 		if err != nil {
@@ -79,5 +72,5 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	if err != nil {
 		return nil, err
 	}
-	return NewUdpConn(conn, d.conf, d.key, d.sg)
+	return NewUdpConn(conn, d.conf, d.key)
 }

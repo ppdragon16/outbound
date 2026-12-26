@@ -16,6 +16,16 @@ type CipherConf2022 struct {
 	TagLen         int
 	NewCipher      func(key []byte) (cipher.AEAD, error)
 	NewBlockCipher func(key []byte) (cipher.Block, error)
+	kind           aeadKind
+}
+
+// NewAEAD constructs the AEAD directly without indirect function-field dispatch
+// so callers passing stack-allocated subkeys avoid heap escapes.
+func (c *CipherConf2022) NewAEAD(key []byte) (cipher.AEAD, error) {
+	if c.kind == aeadKindGCM {
+		return NewGcm(key)
+	}
+	return nil, fmt.Errorf("ciphers: unsupported 2022 AEAD kind %d", c.kind)
 }
 
 const (
@@ -25,8 +35,8 @@ const (
 
 var (
 	Aead2022CiphersConf = map[string]*CipherConf2022{
-		"2022-blake3-aes-256-gcm": {KeyLen: 32, SaltLen: 32, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher},
-		"2022-blake3-aes-128-gcm": {KeyLen: 16, SaltLen: 16, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher},
+		"2022-blake3-aes-256-gcm": {KeyLen: 32, SaltLen: 32, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
+		"2022-blake3-aes-128-gcm": {KeyLen: 16, SaltLen: 16, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
 	}
 )
 

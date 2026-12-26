@@ -17,7 +17,6 @@ type Dialer struct {
 	Protocol      string
 	ProtocolParam string
 	ObfsOverhead  int
-	protocolData  interface{}
 }
 
 func (d *Dialer) Alive() bool {

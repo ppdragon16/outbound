@@ -90,10 +90,9 @@ func newTestTLS12Conn(wire *chunkedWireConn) (*Conn, *tls12TicketAuth) {
 		Key:  []byte("0123456789abcdef"),
 	})
 	c := &Conn{
-		Conn:                wire,
-		Obfs:                ob,
-		underPostdecryptBuf: new(bytes.Buffer),
-		init:                true,
+		Conn: wire,
+		Obfs: ob,
+		init: true,
 	}
 	return c, ob
 }

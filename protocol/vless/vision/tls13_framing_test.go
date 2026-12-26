@@ -245,8 +245,8 @@ func TestVisionTLS13HandshakeWaitsForApplicationDataBeforeDirectCopy(t *testing.
 		needHandshake:              false, // inner ClientHello already sent
 		writeFilterApplicationData: true,
 	}
-	vc.writer = &writeWrapper{vision: vc}
-	vc.reader = &readWrapper{vision: vc}
+	vc.writer.vision = vc
+	vc.reader.vision = vc
 
 	// Step 1: Inner ClientHello + ServerHello filtered.
 	clientHello := []byte{0x16, 0x03, 0x01, 0x00, 0x10, tlsHandshakeTypeClientHello}
@@ -339,8 +339,8 @@ func TestVisionTLS13ReshapedMultiRecordAppData(t *testing.T) {
 		needHandshake:              false,
 		writeFilterApplicationData: true,
 	}
-	vc.writer = &writeWrapper{vision: vc}
-	vc.reader = &readWrapper{vision: vc}
+	vc.writer.vision = vc
+	vc.reader.vision = vc
 
 	vc.FilterTLS(buildTLS13ServerHelloRecord())
 

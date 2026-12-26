@@ -34,12 +34,8 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
 	}
-	c.writer = &writeWrapper{
-		vision: c,
-	}
-	c.reader = &readWrapper{
-		vision: c,
-	}
+	c.writer.vision = c
+	c.reader.vision = c
 	// Unwrap intermediate wrappers (vless.Conn, fragment conns, ...) until we
 	// reach the actual TLS/REALITY connection. Each wrapper exposes IntrinsicConn() returning its child;
 	// the TLS types are terminal leaves and do not implement it. The walk is

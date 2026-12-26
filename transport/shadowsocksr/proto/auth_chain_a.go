@@ -47,7 +47,7 @@ type authChainA struct {
 	uid               [4]byte
 	salt              string
 	data              *AuthData
-	rnd               rndMethod
+	isChainB          bool
 	dataSizeList      []int
 	dataSizeList2     []int
 	chunkID           uint32
@@ -56,10 +56,8 @@ type authChainA struct {
 func NewAuthChainA() IProtocol {
 	a := &authChainA{
 		salt: "auth_chain_a",
-		rnd:  authChainAGetRandLen,
 		recvInfo: recvInfo{
 			recvID: 1,
-			buffer: &bytes.Buffer{},
 		},
 	}
 	return a
@@ -91,7 +89,7 @@ func (a *authChainA) InitWithServerInfo(s *ServerInfo) {
 	} else {
 		a.tcpMss.Store(1460)
 	}
-	if a.salt == "auth_chain_b" {
+	if a.isChainB {
 		a.authChainBInitDataSize()
 	}
 	a.initUser()
@@ -134,12 +132,19 @@ func getRandStartPos(random *crypto.Shift128plusContext, randLength int) int {
 	return 0
 }
 
+func (a *authChainA) getRandLen(dataLength int, random *crypto.Shift128plusContext, lastHash []byte, overhead int) int {
+	if a.isChainB {
+		return authChainBGetRandLen(dataLength, random, lastHash, a.dataSizeList, a.dataSizeList2, overhead)
+	}
+	return authChainAGetRandLen(dataLength, random, lastHash, a.dataSizeList, a.dataSizeList2, overhead)
+}
+
 func (a *authChainA) getClientRandLen(dataLength int, overhead int) int {
-	return a.rnd(dataLength, &a.randomClient, a.lastClientHash, a.dataSizeList, a.dataSizeList2, overhead)
+	return a.getRandLen(dataLength, &a.randomClient, a.lastClientHash, overhead)
 }
 
 func (a *authChainA) getServerRandLen(dataLength int, overhead int) int {
-	return a.rnd(dataLength, &a.randomServer, a.lastServerHash, a.dataSizeList, a.dataSizeList2, overhead)
+	return a.getRandLen(dataLength, &a.randomServer, a.lastServerHash, overhead)
 }
 
 func (a *authChainA) packedDataLen(data []byte) (chunkLength, randLength int) {
@@ -262,12 +267,20 @@ func authChainAPktGetRandLen(ctx *crypto.Shift128plusContext, lastHash []byte) i
 	return int(ctx.Next() % 127)
 }
 
-func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
+func (a *authChainA) EncodePkt(dst []byte) ([]byte, error) {
+	origLen := len(dst)
+	if cap(dst)-origLen < 3 {
+		dst = append(dst, 0, 0, 0)
+	}
+	// Generate 3 random authData bytes in dst's tail headroom so passing them
+	// to HmacMD5Into never forces stack authData to escape to the heap.
+	authSlice := dst[origLen : origLen+3]
+	rand.Read(authSlice)
 	var authData [3]byte
-	rand.Read(authData[:])
+	copy(authData[:], authSlice)
 
 	var md5Buf [20]byte
-	md5Data := common.HmacMD5Into(md5Buf[:0], a.Key, authData[:])
+	md5Data := common.HmacMD5Into(md5Buf[:0], a.Key, authSlice)
 
 	var rng crypto.Shift128plusContext
 	randDataLength := authChainAPktGetRandLen(&rng, md5Data)
@@ -275,26 +288,27 @@ func (a *authChainA) EncodePkt(buf *bytes.Buffer) (err error) {
 	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
 	rc4Cipher, err := rc4.NewCipher(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	rc4Cipher.XORKeyStream(buf.Bytes(), buf.Bytes())
+	rc4Cipher.XORKeyStream(dst[:origLen], dst[:origLen])
 
-	var extendStack [128]byte
-	var extendBuf []byte
-	if randDataLength <= len(extendStack) {
-		extendBuf = extendStack[:randDataLength]
+	totalLen := origLen + randDataLength + 3 + 4 + 1
+	if cap(dst) >= totalLen {
+		dst = dst[:totalLen]
 	} else {
-		extendBuf = make([]byte, randDataLength)
+		grown := make([]byte, totalLen)
+		copy(grown, dst[:origLen])
+		dst = grown
 	}
-	rand.Read(extendBuf)
-	buf.Write(extendBuf)
-	buf.Write(authData[:])
-	var uidBuf [4]byte
-	binary.LittleEndian.PutUint32(uidBuf[:], binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
-	buf.Write(uidBuf[:])
+	rand.Read(dst[origLen : origLen+randDataLength])
+	off := origLen + randDataLength
+	copy(dst[off:off+3], authData[:])
+	off += 3
+	binary.LittleEndian.PutUint32(dst[off:off+4], binary.LittleEndian.Uint32(a.uid[:])^binary.LittleEndian.Uint32(md5Data[:4]))
+	off += 4
 	var tagBuf [20]byte
-	buf.Write(common.HmacMD5Into(tagBuf[:0], a.userKey, buf.Bytes())[:1])
-	return nil
+	dst[off] = common.HmacMD5Into(tagBuf[:0], a.userKey, dst[:off])[0]
+	return dst, nil
 }
 
 func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {

@@ -12,7 +12,6 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/protocol"
-	"github.com/daeuniverse/outbound/protocol/shadowsocks"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
 
@@ -53,7 +52,7 @@ func TestTCPConnCloseReturnsNilAndNoReadRace(t *testing.T) {
 	// 1. Normal Close must return nil (not net.ErrClosed from double c.Conn.Close()).
 	c1, c2 := net.Pipe()
 	defer c2.Close()
-	conn := NewTCPConn(c1, conf, [][]byte{psk}, psk, &shadowsocks.RandomSaltGenerator{}, &socks5.AddressInfo{
+	conn := NewTCPConn(c1, conf, [][]byte{psk}, psk, &socks5.AddressInfo{
 		Type: socks5.AddressTypeIPv4,
 		IP:   netip.MustParseAddr("1.1.1.1"),
 		Port: 443,
@@ -70,7 +69,7 @@ func TestTCPConnCloseReturnsNilAndNoReadRace(t *testing.T) {
 		readEntered: make(chan struct{}),
 		releaseRead: make(chan struct{}),
 	}
-	ss := NewTCPConn(stub, conf, [][]byte{psk}, psk, &shadowsocks.RandomSaltGenerator{}, &socks5.AddressInfo{
+	ss := NewTCPConn(stub, conf, [][]byte{psk}, psk, &socks5.AddressInfo{
 		Type: socks5.AddressTypeIPv4,
 		IP:   netip.MustParseAddr("1.1.1.1"),
 		Port: 443,

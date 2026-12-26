@@ -50,7 +50,6 @@ func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
 		ctx:           sessionContext,
 		tripper:       c.tripper,
 		finish:        finish,
-		readBuffer:    bytes.NewBuffer(nil),
 		writerChan:    make(chan []byte),
 		readerChan:    make(chan []byte, 16),
 		assembler:     c,
@@ -71,7 +70,8 @@ type assemblerClientSession struct {
 
 	assembler  *assemblerClient
 	tripper    Tripper
-	readBuffer *bytes.Buffer
+	readBuffer bytes.Buffer
+	sendBuffer bytes.Buffer
 	writerChan chan []byte
 	readerChan chan []byte
 	ctx        context.Context
@@ -123,7 +123,12 @@ func (s *assemblerClientSession) keepRunning() {
 }
 
 func (s *assemblerClientSession) runOnce() {
-	sendBuffer := bytes.NewBuffer(nil)
+	sendBuffer := &s.sendBuffer
+	if sendBuffer.Cap() > 2*int(s.assembler.config.MaxWriteSize) {
+		*sendBuffer = bytes.Buffer{}
+	} else {
+		sendBuffer.Reset()
+	}
 	if s.currentWriteWait != 0 {
 		waitTimer := time.NewTimer(time.Millisecond * time.Duration(s.currentWriteWait))
 		defer waitTimer.Stop()

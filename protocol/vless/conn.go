@@ -55,7 +55,6 @@ type Conn struct {
 	closed          atomic.Bool
 
 	addonsBytes []byte
-	readWrapper netproxy.ReadWrapper
 	readLenBuf  [2]byte
 	respHdrBuf  [2]byte
 }
@@ -110,7 +109,6 @@ func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKe
 		metadata: metadata,
 		cmdKey:   key,
 	}
-	c.readWrapper = netproxy.ReadWrapper{ReadFunc: c.read}
 	if metadata.Network == "udp" && metadata.Flow != XRV {
 		proxyAddrIp, err := common.ResolveUDPAddrContext(ctx, net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
 		if err != nil {
@@ -182,29 +180,28 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	if c.hasFlushTimer.Load() {
-		c.timerMu.Lock()
-		if c.flushTimer != nil {
-			c.flushTimer.Stop()
-			c.flushTimer = nil
-			c.hasFlushTimer.Store(false)
-		}
-		c.timerMu.Unlock()
-	}
+	c.stopFlushTimer()
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		if len(b) > math.MaxUint16 {
-			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
-		}
-		buf := pool.GetBuffer(2 + len(b))
-		defer pool.PutBuffer(buf)
-		binary.BigEndian.PutUint16(buf, uint16(len(b)))
-		copy(buf[2:], b)
-		if n, err = c.write(buf); err != nil {
-			return 0, err
-		}
-		return n - 2, nil
+		return c.writeUDPLocked(b)
 	}
 	return c.write(b)
+}
+
+func (c *Conn) writeUDPLocked(p []byte) (n int, err error) {
+	if len(p) > math.MaxUint16 {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	// Coalesce the 2-byte length prefix and the payload into one pooled
+	// buffer and one Write: the previous two-write shape produced two
+	// downstream TLS records / smux frames and two syscalls per datagram.
+	buf := pool.GetBuffer(2 + len(p))
+	defer pool.PutBuffer(buf)
+	binary.BigEndian.PutUint16(buf, uint16(len(p)))
+	copy(buf[2:], p)
+	if n, err = c.write(buf); err != nil {
+		return 0, err
+	}
+	return n - 2, nil
 }
 
 func (c *Conn) write(b []byte) (n int, err error) {
@@ -291,20 +288,29 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	defer c.readMutex.Unlock()
 
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		if _, err = io.ReadFull(&c.readWrapper, c.readLenBuf[:]); err != nil {
-			return 0, err
-		}
-		length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
-		if len(b) < length {
-			if _, discardErr := io.CopyN(io.Discard, &c.readWrapper, int64(length)); discardErr != nil {
-				return 0, discardErr
-			}
-			return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
-		}
-		return io.ReadFull(&c.readWrapper, b[:length])
+		return c.readUDPLocked(b)
 	}
 
 	return c.read(b)
+}
+
+func (c *Conn) readUDPLocked(p []byte) (n int, err error) {
+	if err = c.ensureReadHeaderLocked(); err != nil {
+		return 0, err
+	}
+	if _, err = io.ReadFull(c.Conn, c.readLenBuf[:]); err != nil {
+		return 0, err
+	}
+	length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
+	if len(p) < length {
+		// Drain the oversized datagram so its tail cannot be mistaken for
+		// the next packet.
+		if _, discardErr := io.CopyN(io.Discard, c.Conn, int64(length)); discardErr != nil {
+			return 0, discardErr
+		}
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	return io.ReadFull(c.Conn, p[:length])
 }
 
 func (c *Conn) ensureReadHeaderLocked() error {
@@ -364,11 +370,6 @@ var (
 	_ netproxy.CloseWriter = (*tcpConn)(nil)
 )
 
-func (c *Conn) ReadReqHeader() (err error) {
-	_, err = c.readReqHeaderCount()
-	return err
-}
-
 func (c *Conn) readReqHeaderCount() (consumed int, err error) {
 	buf := pool.GetBuffer(18)
 	defer pool.PutBuffer(buf)
@@ -393,11 +394,6 @@ func (c *Conn) readReqHeaderCount() (consumed int, err error) {
 		return consumed, err
 	}
 	return consumed, nil
-}
-
-func (c *Conn) ReadRespHeader() (err error) {
-	_, err = c.readRespHeaderCount()
-	return err
 }
 
 func (c *Conn) readRespHeaderCount() (consumed int, err error) {
