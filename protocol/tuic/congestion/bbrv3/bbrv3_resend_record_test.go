@@ -20,7 +20,7 @@ import (
 )
 
 func TestResendKeepsTheFirstSendRecord(t *testing.T) {
-	b := newBandwidthSampler(10)
+	b := common.NewBandwidthSampler(10)
 	base := time.Now()
 
 	// Warm-up: the very first packet on a connection produces no send-rate
@@ -45,15 +45,15 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 
 	// Queue level: the duplicate insert was refused, the entry is the first
 	// send's.
-	entry := b.connectionStateMap.GetEntry(pn)
+	entry := b.GetConnectionStateEntry(pn)
 	if entry == nil {
 		t.Fatal("first send record missing from the connection state map")
 	}
-	if entry.size != firstSendBytes {
-		t.Fatalf("first send record was overwritten: size = %d, want %d", entry.size, firstSendBytes)
+	if entry.Size != firstSendBytes {
+		t.Fatalf("first send record was overwritten: size = %d, want %d", entry.Size, firstSendBytes)
 	}
-	if wantNs := int64(10 * time.Millisecond); entry.sentTimeNs != wantNs {
-		t.Fatalf("first send record was overwritten: sentTimeNs = %v, want %v", entry.sentTimeNs, wantNs)
+	if wantNs := int64(10 * time.Millisecond); entry.SentTimeNs != wantNs {
+		t.Fatalf("first send record was overwritten: sentTimeNs = %v, want %v", entry.SentTimeNs, wantNs)
 	}
 
 	// Sampler level: acknowledging the packet must produce the sample anchored
@@ -65,8 +65,8 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 		nil,
 		0, 0, 0,
 	)
-	if sample.sampleRtt != 50*time.Millisecond {
-		t.Fatalf("delivery sample anchored on the wrong send: sample_rtt = %v, want 50ms (measured from the first send)", sample.sampleRtt)
+	if sample.SampleRtt != 50*time.Millisecond {
+		t.Fatalf("delivery sample anchored on the wrong send: sample_rtt = %v, want 50ms (measured from the first send)", sample.SampleRtt)
 	}
 }
 
@@ -75,17 +75,17 @@ func TestResendKeepsTheFirstSendRecord(t *testing.T) {
 func TestEmplaceRefusesDuplicateAndOutOfOrderInserts(t *testing.T) {
 	q := common.NewPacketNumberIndexedQueue[connectionStateOnSentPacket](8)
 
-	if !q.Emplace(1, connectionStateOnSentPacket{sentTimeNs: 0, size: 1200}) {
+	if !q.Emplace(1, connectionStateOnSentPacket{SentTimeNs: 0, Size: 1200}) {
 		t.Fatal("first insert rejected")
 	}
-	if q.Emplace(1, connectionStateOnSentPacket{sentTimeNs: int64(time.Second), size: 1}) {
+	if q.Emplace(1, connectionStateOnSentPacket{SentTimeNs: int64(time.Second), Size: 1}) {
 		t.Fatal("duplicate insert of the same packet number accepted")
 	}
-	if q.Emplace(0, connectionStateOnSentPacket{sentTimeNs: 0, size: 1}) {
+	if q.Emplace(0, connectionStateOnSentPacket{SentTimeNs: 0, Size: 1}) {
 		t.Fatal("out-of-order insert below the window accepted")
 	}
 	entry := q.GetEntry(1)
-	if entry == nil || entry.size != 1200 {
+	if entry == nil || entry.Size != 1200 {
 		t.Fatalf("first record clobbered: %+v", entry)
 	}
 }

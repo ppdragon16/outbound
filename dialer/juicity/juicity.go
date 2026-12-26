@@ -112,12 +112,6 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 	return d, nil
 }
 
-// QuicV2Requested reports whether a link asks for QUIC v2 (RFC 9369) in the
-// first packet via ?quic_version=2 (or the quicv2=1 alias).
-func QuicV2Requested(q url.Values) bool {
-	return dialer.QuicV2Requested(q)
-}
-
 func ParseJuicityURL(u string) (data *Juicity, err error) {
 	t, err := url.Parse(u)
 	if err != nil {

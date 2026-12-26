@@ -2,8 +2,6 @@ package bbr
 
 import (
 	"fmt"
-	"math"
-	"math/bits"
 	"time"
 
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -261,7 +259,7 @@ func newBbrSender(
 	b := &bbrSender{
 		clock:                        clock,
 		mode:                         bbrModeStartup,
-		sampler:                      newBandwidthSampler(roundTripCount(bandwidthWindowSize)),
+		sampler:                      common.NewBandwidthSampler(roundTripCount(bandwidthWindowSize)),
 		lastSentPacket:               invalidPacketNumber,
 		currentRoundTripEnd:          invalidPacketNumber,
 		maxBandwidth:                 common.NewWindowedFilter(roundTripCount(bandwidthWindowSize), common.MaxFilter[Bandwidth]),
@@ -436,8 +434,8 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 
 	sample := b.sampler.OnCongestionEvent(eventTime,
 		ackedPackets, lostPackets, b.maxBandwidth.GetBest(), infBandwidth, b.roundTripCount)
-	if sample.lastPacketSendState.isValid {
-		b.lastSampleIsAppLimited = sample.lastPacketSendState.isAppLimited
+	if sample.LastPacketSendState.IsValid {
+		b.lastSampleIsAppLimited = sample.LastPacketSendState.IsAppLimited
 		b.hasNoAppLimitedSample = b.hasNoAppLimitedSample || !b.lastSampleIsAppLimited
 	}
 	// Avoid updating |max_bandwidth_| if a) this is a loss-only event, or b) all
@@ -445,18 +443,18 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// ack-only packets). In both cases, sampler_.total_bytes_acked() will not
 	// change.
 	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
-		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
-			b.maxBandwidth.Update(sample.sampleMaxBandwidth, b.roundTripCount)
+		if !sample.SampleIsAppLimited || sample.SampleMaxBandwidth > b.maxBandwidth.GetBest() {
+			b.maxBandwidth.Update(sample.SampleMaxBandwidth, b.roundTripCount)
 		}
 	}
 
-	if sample.sampleRtt != infRTT {
-		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
+	if sample.SampleRtt != infRTT {
+		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.SampleRtt)
 	}
 	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
 
-	excessAcked = sample.extraAcked
-	lastPacketSendState = sample.lastPacketSendState
+	excessAcked = sample.ExtraAcked
+	lastPacketSendState = sample.LastPacketSendState
 
 	if len(lostPackets) != 0 {
 		b.numLossEventsInRound++
@@ -917,11 +915,11 @@ func (b *bbrSender) calculateRecoveryWindow(bytesAcked, bytesLost congestion.Byt
 
 // Return whether we should exit STARTUP due to excessive loss.
 func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeState) bool {
-	if b.numLossEventsInRound < defaultStartupFullLossCount || !lastPacketSendState.isValid {
+	if b.numLossEventsInRound < defaultStartupFullLossCount || !lastPacketSendState.IsValid {
 		return false
 	}
 
-	inflightAtSend := lastPacketSendState.bytesInFlight
+	inflightAtSend := lastPacketSendState.BytesInFlight
 
 	if inflightAtSend > 0 && b.bytesLostInRound > 0 {
 		return b.bytesLostInRound > congestion.ByteCount(float64(inflightAtSend)*quicBbr2DefaultLossThreshold)
@@ -930,17 +928,5 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 }
 
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
-	if rtt <= 0 || bandwidth <= 0 {
-		return 0
-	}
-	hi, lo := bits.Mul64(uint64(rtt), uint64(bandwidth))
-	const denom = uint64(BytesPerSecond) * uint64(time.Second)
-	if hi >= denom {
-		return math.MaxInt64
-	}
-	q, _ := bits.Div64(hi, lo, denom)
-	if q > math.MaxInt64 {
-		return math.MaxInt64
-	}
-	return congestion.ByteCount(q)
+	return bytesFromBandwidthAndTimeDelta(bandwidth, rtt)
 }

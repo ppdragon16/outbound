@@ -58,7 +58,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return NewTCPConn(conn, d.conf, d.key, d.sg, addrInfo, nil), nil
+		return NewTCPConn(conn, d.conf, d.key, d.sg, addrInfo), nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, d.proxyAddress)
 		if err != nil {
@@ -79,5 +79,5 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	if err != nil {
 		return nil, err
 	}
-	return NewUdpConn(conn, d.conf, d.key, d.sg, nil)
+	return NewUdpConn(conn, d.conf, d.key, d.sg)
 }

@@ -284,11 +284,6 @@ func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure
 	}, true
 }
 
-func getGrpcClientConn(ctx context.Context, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, ccCanceller, func(), error) {
-	meta, cancel, closeOnEnd, _, _, err := getGrpcClientConnForOwner(ctx, nil, 0, dialer, serverName, address, allowInsecure, userAgent)
-	return meta, cancel, closeOnEnd, err
-}
-
 func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	if owner == nil || meta == nil {
 		return

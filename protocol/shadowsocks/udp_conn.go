@@ -13,7 +13,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
-	disk_bloom "github.com/mzz2017/disk-bloom"
 )
 
 type UdpConn struct {
@@ -22,16 +21,14 @@ type UdpConn struct {
 	cipherConf *ciphers.CipherConf
 	masterKey  []byte
 	sg         SaltGenerator
-	bloom      *disk_bloom.FilterGroup
 }
 
-func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator, bloom *disk_bloom.FilterGroup) (*UdpConn, error) {
+func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator) (*UdpConn, error) {
 	return &UdpConn{
 		Conn:       conn,
 		cipherConf: conf,
 		masterKey:  masterKey,
 		sg:         sg,
-		bloom:      bloom,
 	}, nil
 }
 
@@ -134,13 +131,8 @@ func (c *UdpConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("packet too short"))
 	}
 
-	// 1. Replay Protection
+	// 1. Creates cipher
 	salt := wireBuf[:c.cipherConf.SaltLen]
-	if c.bloom != nil && c.bloom.ExistOrAdd(salt) {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(protocol.ErrReplayAttack)
-	}
-
-	// 2. Creates cipher
 	ciph, err := CreateCipher(c.masterKey, salt, c.cipherConf)
 	if err != nil {
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)

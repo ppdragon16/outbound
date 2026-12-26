@@ -27,7 +27,7 @@ func TestTCPConnCloseConcurrentWithReadNoRaceOrDoublePut(t *testing.T) {
 			Type: socks5.AddressTypeIPv4,
 			IP:   netip.MustParseAddr("1.1.1.1"),
 			Port: 80,
-		}, nil).(*TCPConn)
+		}).(*TCPConn)
 
 		// Write a valid salt + 1 chunk of 64 bytes from peer c2 so Read fills bufReader.
 		go func() {
@@ -97,7 +97,7 @@ func TestUDPConnWriteToAddrPortUnmapsIPv4(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	u, err := NewUdpConn(c1, conf, key, &RandomSaltGenerator{}, nil)
+	u, err := NewUdpConn(c1, conf, key, &RandomSaltGenerator{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestUDPConnReadFromAddrPortLargeReplyWithSmallCallerBuf(t *testing.T) {
 		t.Fatalf("WriteToUDP: %v", err)
 	}
 
-	u, err := NewUdpConn(clientConn, conf, key, &RandomSaltGenerator{}, nil)
+	u, err := NewUdpConn(clientConn, conf, key, &RandomSaltGenerator{})
 	if err != nil {
 		t.Fatal(err)
 	}

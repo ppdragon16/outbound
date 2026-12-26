@@ -20,7 +20,6 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/shadowsocks"
 	"github.com/daeuniverse/outbound/protocol/socks5"
-	disk_bloom "github.com/mzz2017/disk-bloom"
 	"lukechampine.com/blake3"
 )
 
@@ -70,8 +69,6 @@ type TCPConn struct {
 	lenReadBuf     [32]byte
 	respHdrBuf     [64]byte // max: Fixed(11) + Salt(32) + Tag(16) = 59 bytes
 	chunkLengthBuf [2]byte
-
-	bloom *disk_bloom.FilterGroup
 }
 
 type Key struct {
@@ -79,7 +76,7 @@ type Key struct {
 	MasterKey  []byte
 }
 
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, sg shadowsocks.SaltGenerator, addr *socks5.AddressInfo, bloom *disk_bloom.FilterGroup) net.Conn {
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, sg shadowsocks.SaltGenerator, addr *socks5.AddressInfo) net.Conn {
 	tcpConn := &TCPConn{
 		Conn:       conn,
 		addr:       addr,
@@ -87,7 +84,6 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, u
 		pskList:    pskList,
 		uPSK:       uPSK,
 		sg:         sg,
-		bloom:      bloom,
 	}
 	if _, ok := conn.(netproxy.CloseWriter); ok {
 		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: conn.(netproxy.CloseWriter)}
@@ -154,9 +150,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, err
 			}
-			var saltCopy [32]byte
-			saltSaved := saltCopy[:c.cipherConf.SaltLen]
-			copy(saltSaved, salt)
 			c.cipherRead, err = CreateCipher(c.uPSK, salt, c.cipherConf)
 			if err != nil {
 				return 0, oops.Wrapf(err, "fail to initiate cipher")
@@ -185,13 +178,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 			if !timestampInWindow(timestamp, time.Now()) {
 				return 0, protocol.ErrReplayAttack
-			}
-
-			// TODO: 不应该使用 bloom filter
-			if c.bloom != nil {
-				if c.bloom.ExistOrAdd(saltSaved) {
-					return 0, protocol.ErrReplayAttack
-				}
 			}
 
 			// SIP022 §3.1.3: the client MUST check the request salt echoed in

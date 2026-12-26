@@ -372,18 +372,18 @@ func TestSamplerLostSendStates(t *testing.T) {
 		}
 	}
 	sample := h.s.sampler.OnCongestionEvent(h.clock.now, acked, lost, h.s.maxBw(), infBandwidth, h.s.roundCount)
-	if len(sample.lostSendStates) != 4 {
-		t.Fatalf("lostSendStates = %d, want 4", len(sample.lostSendStates))
+	if len(sample.LostSendStates) != 4 {
+		t.Fatalf("LostSendStates = %d, want 4", len(sample.LostSendStates))
 	}
-	for i, st := range sample.lostSendStates {
-		if !st.isValid {
-			t.Fatalf("lostSendStates[%d] invalid", i)
+	for i, st := range sample.LostSendStates {
+		if !st.IsValid {
+			t.Fatalf("LostSendStates[%d] invalid", i)
 		}
-		if st.size != mss {
-			t.Fatalf("lostSendStates[%d].size = %d, want %d", i, st.size, mss)
+		if st.Size != mss {
+			t.Fatalf("LostSendStates[%d].Size = %d, want %d", i, st.Size, mss)
 		}
-		if st.bytesInFlight == 0 {
-			t.Fatalf("lostSendStates[%d].bytesInFlight = 0 (tx_in_flight unusable)", i)
+		if st.BytesInFlight == 0 {
+			t.Fatalf("LostSendStates[%d].BytesInFlight = 0 (tx_in_flight unusable)", i)
 		}
 	}
 }
@@ -437,7 +437,7 @@ func TestTimerLossPath(t *testing.T) {
 // negative when the lost fraction already exceeds the threshold.
 func TestInflightAtLossClamp(t *testing.T) {
 	h := newHarness(t)
-	st := sendTimeState{isValid: true, bytesInFlight: mss, size: mss}
+	st := sendTimeState{IsValid: true, BytesInFlight: mss, Size: mss}
 	rs := &rateSample{txInFlight: mss, lost: mss, valid: true}
 	if got := h.s.inflightAtLoss(&st, rs); got < 0 {
 		t.Fatalf("inflightAtLoss = %d, must be clamped ≥ 0", got)

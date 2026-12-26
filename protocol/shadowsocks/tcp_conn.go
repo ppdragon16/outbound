@@ -17,7 +17,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
-	disk_bloom "github.com/mzz2017/disk-bloom"
 )
 
 // TCPChunkMaxLen defines the maximum size of a single SS AEAD chunk payload (16KB - 1).
@@ -48,17 +47,15 @@ type TCPConn struct {
 	bufReader   ReusableReader
 	lenReadBuf  [32]byte
 	lenWriteBuf [2]byte
-	bloom       *disk_bloom.FilterGroup
 }
 
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator, addr *socks5.AddressInfo, bloom *disk_bloom.FilterGroup) net.Conn {
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, sg SaltGenerator, addr *socks5.AddressInfo) net.Conn {
 	tcpConn := &TCPConn{
 		Conn:       conn,
 		addr:       addr,
 		cipherConf: conf,
 		masterKey:  masterKey,
 		sg:         sg,
-		bloom:      bloom,
 	}
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: cw}
@@ -126,9 +123,6 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		c.cipherRead, err = CreateCipher(c.masterKey, salt, c.cipherConf)
 		if err != nil {
 			return 0, oops.Wrapf(err, "failed to initiate cipher")
-		}
-		if c.bloom != nil && c.bloom.ExistOrAdd(salt) {
-			return 0, protocol.ErrReplayAttack
 		}
 		c.onceRead = true
 	}

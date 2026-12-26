@@ -355,26 +355,12 @@ func (c *StreamCipher) EncIV() []byte {
 	return iv
 }
 
-func (c *StreamCipher) SetIV(iv []byte) {
-	c.ivMu.Lock()
-	c.encIV = iv
-	c.ivMu.Unlock()
-}
-
 func (c *StreamCipher) SetDecIV(iv []byte) {
 	c.ivMu.Lock()
 	c.decIV = iv
 	c.ivMu.Unlock()
 }
 
-func (c *StreamCipher) SetKey(key []byte) {
-	c.key = key
-}
-
 func (c *StreamCipher) InfoIVLen() int {
 	return c.info.ivLen
-}
-
-func (c *StreamCipher) InfoKeyLen() int {
-	return c.info.keyLen
 }

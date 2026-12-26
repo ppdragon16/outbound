@@ -50,7 +50,7 @@ func TestBBRv1OverflowAndEmptyCongestionEvent(t *testing.T) {
 		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}},
 		nil,
 	)
-	if s.sampler.totalBytesAcked != 1200 {
-		t.Fatalf("empty OnCongestionEventEx evicted in-flight packet: totalBytesAcked = %d, want 1200", s.sampler.totalBytesAcked)
+	if s.sampler.TotalBytesAcked() != 1200 {
+		t.Fatalf("empty OnCongestionEventEx evicted in-flight packet: totalBytesAcked = %d, want 1200", s.sampler.TotalBytesAcked())
 	}
 }

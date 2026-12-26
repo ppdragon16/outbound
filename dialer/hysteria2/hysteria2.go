@@ -132,11 +132,6 @@ func normalizeCertHash(hash string) string {
 }
 
 // ref: https://v2.hysteria.network/zh/docs/developers/URI-Scheme/
-// QuicV2Requested reports whether a link asks for QUIC v2 (RFC 9369) in the
-// first packet via ?quic_version=2 (or the quicv2=1 alias).
-func QuicV2Requested(q url.Values) bool {
-	return dialer.QuicV2Requested(q)
-}
 
 // parsePortHoppingURL parses a hysteria2/hy2 URL using stdlib net/url while
 // allowing Hysteria2 port-hopping ranges in the host port (e.g.
@@ -239,7 +234,7 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		MaxRx:        maxRx,
 		RTT:          rtt,
 		ObfsPassword: obfsPassword,
-		QuicV2:       QuicV2Requested(q),
+		QuicV2:       dialer.QuicV2Requested(q),
 	}
 	conf.Password, _ = u.User.Password()
 	return conf, nil

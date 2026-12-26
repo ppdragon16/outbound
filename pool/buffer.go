@@ -966,21 +966,19 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	// Sum L1 and shard counters BEFORE locking p.mu so sh.mu and p.mu are
 	// never nested.
 	var gets, puts, abandoned uint64
-	if p.size > smallClassSize {
-		anyCredit := false
-		for s := range activeL1Shards {
-			sh := &p.l1[s]
-			sh.mu.Lock()
-			gets += sh.gets
-			puts += sh.puts
-			if sh.credit > 0 {
-				anyCredit = true
-			}
-			sh.mu.Unlock()
+	anyCredit := false
+	for s := range activeL1Shards {
+		sh := &p.l1[s]
+		sh.mu.Lock()
+		gets += sh.gets
+		puts += sh.puts
+		if sh.credit > 0 {
+			anyCredit = true
 		}
-		if anyCredit {
-			markCreditsDirty()
-		}
+		sh.mu.Unlock()
+	}
+	if anyCredit {
+		markCreditsDirty()
 	}
 	for s := range p.shards {
 		gets += p.shards[s].gets.Load()
@@ -1078,42 +1076,40 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 
 	// Sweep idle L1 shards independently (never nested with p.mu): demote
 	// buffers idle past bucketTTL to L3 and flush idle shard byte credits.
-	if p.size > smallClassSize {
-		var l1Detach [maxMagCap]*byte
-		for s := range activeL1Shards {
-			sh := &p.l1[s]
-			sh.mu.Lock()
-			if sh.n > 0 && nowSec-sh.lastSec > bucketTTLSecs {
-				nDet := sh.n
-				copy(l1Detach[:nDet], sh.ptrs[:nDet])
-				for j := 0; j < nDet; j++ {
-					sh.ptrs[j] = nil
-				}
-				sh.n = 0
-				flush := sh.credit + int64(nDet)*size
-				sh.credit = 0
-				sh.mu.Unlock()
-				if flush > 0 {
-					retainedBytes.Add(-flush)
-				}
-				p.shards[s].demoted.Add(uint64(nDet))
-				for j := 0; j < nDet; j++ {
-					pools[i].Put(l1Detach[j])
-				}
-				continue
+	var l1Detach [maxMagCap]*byte
+	for s := range activeL1Shards {
+		sh := &p.l1[s]
+		sh.mu.Lock()
+		if sh.n > 0 && nowSec-sh.lastSec > bucketTTLSecs {
+			nDet := sh.n
+			copy(l1Detach[:nDet], sh.ptrs[:nDet])
+			for j := 0; j < nDet; j++ {
+				sh.ptrs[j] = nil
 			}
-			if sh.n == 0 && sh.credit > 0 {
-				flush := sh.credit
-				sh.credit = 0
-				sh.mu.Unlock()
-				retainedBytes.Add(-flush)
-				continue
-			}
-			shHasCredit := sh.credit > 0
+			sh.n = 0
+			flush := sh.credit + int64(nDet)*size
+			sh.credit = 0
 			sh.mu.Unlock()
-			if shHasCredit {
-				markCreditsDirty()
+			if flush > 0 {
+				retainedBytes.Add(-flush)
 			}
+			p.shards[s].demoted.Add(uint64(nDet))
+			for j := 0; j < nDet; j++ {
+				pools[i].Put(l1Detach[j])
+			}
+			continue
+		}
+		if sh.n == 0 && sh.credit > 0 {
+			flush := sh.credit
+			sh.credit = 0
+			sh.mu.Unlock()
+			retainedBytes.Add(-flush)
+			continue
+		}
+		shHasCredit := sh.credit > 0
+		sh.mu.Unlock()
+		if shHasCredit {
+			markCreditsDirty()
 		}
 	}
 }

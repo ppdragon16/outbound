@@ -19,47 +19,13 @@ import (
 //	[VER(1)][TYPE(1)][ASSOC_ID(2)][PKT_ID(2)][FRAG_TOTAL(1)][FRAG_ID(1)][SIZE(2)]
 //	[ADDR_TYPE(1)][ADDR(var)][PORT(2)][DATA(var)]
 func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
-	var addrType byte
-	var ip4 [4]byte
-	var ip6 [16]byte
-	var addrRaw []byte
-	ip := addr.Addr().Unmap()
-	if ip.Is4() {
-		addrType = AtypIPv4
-		ip4 = ip.As4()
-		addrRaw = ip4[:]
-	} else {
-		addrType = AtypIPv6
-		ip6 = ip.As16()
-		addrRaw = ip6[:]
+	addrLen := 16
+	if addr.Addr().Unmap().Is4() {
+		addrLen = 4
 	}
-	// header: 2 + 2+2+1+1+2 = 10, plus addr: 1 + len(addrRaw) + 2
-	headerSize := 10 + 1 + len(addrRaw) + 2
-	totalSize := headerSize + len(data)
-	buf := pool.GetBuffer(totalSize)
-	off := 0
-	buf[off] = Ver5
-	off++
-	buf[off] = byte(PacketType)
-	off++
-	binary.BigEndian.PutUint16(buf[off:], connId)
-	off += 2
-	binary.BigEndian.PutUint16(buf[off:], pktId)
-	off += 2
-	buf[off] = fragTotal
-	off++
-	buf[off] = fragId
-	off++
-	binary.BigEndian.PutUint16(buf[off:], uint16(len(data)))
-	off += 2
-	buf[off] = addrType
-	off++
-	copy(buf[off:], addrRaw)
-	off += len(addrRaw)
-	binary.BigEndian.PutUint16(buf[off:], addr.Port())
-	off += 2
-	copy(buf[off:], data)
-	return buf
+	// header: 2 + 2+2+1+1+2 = 10, plus addr: 1 + addrLen + 2
+	buf := pool.GetBuffer(10 + 1 + addrLen + 2 + len(data))
+	return writePacketBufInto(buf, connId, pktId, fragTotal, fragId, data, addr)
 }
 
 // writePacketBufInto serializes a full packet into the caller's buffer

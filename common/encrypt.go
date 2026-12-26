@@ -68,11 +68,6 @@ func HmacSHA1Into(dst, key, data []byte) []byte {
 	return hmacInto(&sha1HmacPool, dst, key, data)[:20]
 }
 
-func HmacMD5(key []byte, data []byte) []byte {
-	var out [16]byte
-	return HmacMD5Into(out[:0], key, data)
-}
-
 func HmacSHA1(key []byte, data []byte) []byte {
 	var out [20]byte
 	return HmacSHA1Into(out[:0], key, data)

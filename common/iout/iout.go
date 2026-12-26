@@ -5,11 +5,7 @@
 
 package iout
 
-import (
-	"io"
-
-	"github.com/daeuniverse/outbound/pool"
-)
+import "io"
 
 // WriteFull writes all of b to w. A short write with a nil error is
 // retried; a zero-length write with a nil error is treated as
@@ -28,18 +24,4 @@ func WriteFull(w io.Writer, b []byte) (int, error) {
 		}
 	}
 	return n, nil
-}
-
-func MultiWrite(dst io.Writer, bs ...[]byte) (int64, error) {
-	var n int
-	for _, b := range bs {
-		n += len(b)
-	}
-	buf := pool.GetBuffer(n)[:0]
-	defer pool.PutBuffer(buf)
-	for _, b := range bs {
-		buf = append(buf, b...)
-	}
-	n, err := dst.Write(buf)
-	return int64(n), err
 }

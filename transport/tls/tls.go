@@ -17,14 +17,10 @@ import (
 // Tls is a base Tls struct
 type Tls struct {
 	protocol.StatelessDialer
-	addr                string
-	tlsImplentation     string
-	passthroughUdp      bool
-	fragmentation       bool
-	fragmentMinLength   int64
-	fragmentMaxLength   int64
-	fragmentMinInterval int64
-	fragmentMaxInterval int64
+	addr            string
+	tlsImplentation string
+	passthroughUdp  bool
+	fragment        FragmentConfig
 
 	tlsConfig  *utls.Config
 	utlsConfig *utls.Config
@@ -72,20 +68,9 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 		t.tlsConfig.NextProtos = strings.Split(s.Alpn, ",")
 	}
 
-	if option.TlsFragment {
-		t.fragmentation = true
-		minLen, maxLen, err := ParseFragmentRange(option.TlsFragmentLength)
-		if err != nil {
-			return nil, err
-		}
-		t.fragmentMinLength = minLen
-		t.fragmentMaxLength = maxLen
-		minInterval, maxInterval, err := ParseFragmentRange(option.TlsFragmentInterval)
-		if err != nil {
-			return nil, err
-		}
-		t.fragmentMinInterval = minInterval
-		t.fragmentMaxInterval = maxInterval
+	var err error
+	if t.fragment, err = ParseFragmentConfig(true, option); err != nil {
+		return nil, err
 	}
 	if option.TlsImplementation == "utls" {
 		utlsID, err := nameToUtlsClientHelloID(option.UtlsImitate)
@@ -117,9 +102,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			return nil, fmt.Errorf("[Tls]: dial to %s: %w", s.addr, err)
 		}
 
-		if s.fragmentation {
-			rc = NewFragmentConn(rc, s.fragmentMinLength, s.fragmentMaxLength, s.fragmentMinInterval, s.fragmentMaxInterval)
-		}
+		rc = s.fragment.Wrap(rc)
 
 		// The TLS conn wraps the underlay directly, so each record leaves as
 		// its own underlying write: that pacing is the camouflage contract of

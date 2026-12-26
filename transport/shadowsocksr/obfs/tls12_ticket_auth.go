@@ -38,7 +38,6 @@ type tls12TicketAuth struct {
 	serverHelloDone atomic.Bool
 	sendSaver       bytes.Buffer
 	recvBuffer      bytes.Buffer
-	fastAuth        bool
 	encodeBuf       bytes.Buffer
 	decodeBuf       bytes.Buffer
 }
@@ -50,9 +49,7 @@ func newTLS12TicketAuth() IObfs {
 
 // newTLS12TicketFastAuth create a tlv1.2_ticket_fastauth object
 func newTLS12TicketFastAuth() IObfs {
-	return &tls12TicketAuth{
-		fastAuth: true,
-	}
+	return &tls12TicketAuth{}
 }
 
 func (t *tls12TicketAuth) SetServerInfo(s *ServerInfo) {

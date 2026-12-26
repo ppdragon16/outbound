@@ -8,14 +8,10 @@ type SaltGenerator interface {
 	Get(buf []byte) []byte
 	Close() error
 }
-type RandomSaltGenerator struct {
-	saltSize int
-}
+type RandomSaltGenerator struct{}
 
-func NewRandomSaltGenerator(saltSize int) (*RandomSaltGenerator, error) {
-	return &RandomSaltGenerator{
-		saltSize: saltSize,
-	}, nil
+func NewRandomSaltGenerator(_ int) (*RandomSaltGenerator, error) {
+	return &RandomSaltGenerator{}, nil
 }
 
 func (g *RandomSaltGenerator) Get(buf []byte) []byte {

@@ -218,7 +218,7 @@ func NewBbr3Sender(clock Clock, initialMaxDatagramSize congestion.ByteCount) *bb
 		clock: clock,
 		// BBRv3 computes ACK aggregation directly via updateACKAggregation /
 		// extraAckedFilter, so disable the redundant sampler-side tracker.
-		sampler:           newBandwidthSampler(0),
+		sampler:           common.NewBandwidthSampler(0),
 		maxBwFilter:       common.NewWindowedFilter(maxBwFilterLen, common.MaxFilter[Bandwidth]),
 		extraAckedFilter:  common.NewWindowedFilter(extraAckedFilterLen, common.MaxFilter[congestion.ByteCount]),
 		bwShortterm:       infBandwidth,
@@ -640,15 +640,15 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	// and control parameters without advancing rounds or zeroing bwLatest.
 	rs := &rateSample{rtt: infRTT}
 	rs.newlyAcked = b.sampler.TotalBytesAcked() - totalAckedBefore
-	if rs.newlyAcked > 0 && sample.lastPacketSendState.isValid {
+	if rs.newlyAcked > 0 && sample.LastPacketSendState.IsValid {
 		rs.valid = true
-		rs.deliveryRate = sample.sampleMaxBandwidth
-		rs.rtt = sample.sampleRtt
-		rs.isAppLimited = sample.lastPacketSendState.isAppLimited
-		rs.txInFlight = sample.lastPacketSendState.bytesInFlight
-		rs.lost = b.sampler.TotalBytesLost() - sample.lastPacketSendState.totalBytesLost
-		rs.delivered = b.sampler.TotalBytesAcked() - sample.lastPacketSendState.totalBytesAcked
-		rs.priorDelivered = sample.lastPacketSendState.totalBytesAcked
+		rs.deliveryRate = sample.SampleMaxBandwidth
+		rs.rtt = sample.SampleRtt
+		rs.isAppLimited = sample.LastPacketSendState.IsAppLimited
+		rs.txInFlight = sample.LastPacketSendState.BytesInFlight
+		rs.lost = b.sampler.TotalBytesLost() - sample.LastPacketSendState.TotalBytesLost
+		rs.delivered = b.sampler.TotalBytesAcked() - sample.LastPacketSendState.TotalBytesAcked
+		rs.priorDelivered = sample.LastPacketSendState.TotalBytesAcked
 	}
 
 	now := eventTime
@@ -657,7 +657,7 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	}
 
 	// Per-loss steps (draft §5.2.4 / §5.5.10.2 HandleLostPacket).
-	b.handleLostPackets(lostPackets, sample.lostSendStates, now)
+	b.handleLostPackets(lostPackets, sample.LostSendStates, now)
 
 	// UpdateModelAndState (draft L2138-2149), in draft order.
 	b.updateLatestDeliverySignals(rs)
@@ -715,8 +715,8 @@ func (b *bbr3Sender) handleLostPackets(lostPackets []congestion.LostPacketInfo, 
 	// high-loss denominator (§5.3.1.3), independent of the probe-reaction
 	// loop below (which stops at the first reaction in non-probing states).
 	for i := range lostSendStates {
-		if st := &lostSendStates[i]; st.bytesInFlight > b.maxLossTxInFlight {
-			b.maxLossTxInFlight = st.bytesInFlight
+		if st := &lostSendStates[i]; st.BytesInFlight > b.maxLossTxInFlight {
+			b.maxLossTxInFlight = st.BytesInFlight
 		}
 	}
 	for i := range lostSendStates {
@@ -725,9 +725,9 @@ func (b *bbr3Sender) handleLostPackets(lostPackets []congestion.LostPacketInfo, 
 			break // not a packet sent while probing bandwidth
 		}
 		rs := &rateSample{
-			txInFlight:   st.bytesInFlight,
-			lost:         totalLostNow - st.totalBytesLost,
-			isAppLimited: st.isAppLimited,
+			txInFlight:   st.BytesInFlight,
+			lost:         totalLostNow - st.TotalBytesLost,
+			isAppLimited: st.IsAppLimited,
 			valid:        true,
 		}
 		if !b.isInflightTooHigh(rs) {
@@ -763,8 +763,8 @@ func (b *bbr3Sender) handleInflightTooHigh(rs *rateSample, now time.Time) {
 // inflightAtLoss implements InflightAtLoss (draft L3954-3964): estimate at
 // what prefix of lost packet P the loss rate crossed BBR.LossThresh.
 func (b *bbr3Sender) inflightAtLoss(st *sendTimeState, rs *rateSample) congestion.ByteCount {
-	inflightPrev := rs.txInFlight - st.size
-	lostPrev := rs.lost - st.size
+	inflightPrev := rs.txInFlight - st.Size
+	lostPrev := rs.lost - st.Size
 	lostPrefix := (lossThresh*float64(inflightPrev) - float64(lostPrev)) / (1 - lossThresh)
 	if lostPrefix < 0 {
 		lostPrefix = 0

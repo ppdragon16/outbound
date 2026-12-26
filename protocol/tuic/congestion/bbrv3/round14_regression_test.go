@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion/common"
 	"github.com/daeuniverse/quic-go/congestion"
 )
 
@@ -15,16 +16,16 @@ func TestOnPacketSentPriorInFlightAndCwndLimited(t *testing.T) {
 
 	// Send first packet: quic-go adds packet size before calling OnPacketSent.
 	s.OnPacketSent(now, 1200, 1, 1200, true)
-	entry := s.sampler.connectionStateMap.GetEntry(1)
+	entry := s.sampler.GetConnectionStateEntry(1)
 	if entry == nil {
 		t.Fatal("packet 1 missing from sampler")
 	}
-	if entry.sendTimeState.bytesInFlight != 1200 {
-		t.Fatalf("txInFlight = %d, want 1200 (must not double-count packet bytes)", entry.sendTimeState.bytesInFlight)
+	if entry.SendTimeState.BytesInFlight != 1200 {
+		t.Fatalf("txInFlight = %d, want 1200 (must not double-count packet bytes)", entry.SendTimeState.BytesInFlight)
 	}
 	// First packet from quiescent state must have initialized A_0 timestamp.
-	if s.sampler.lastAckedPacketAckTimeNs != 0 {
-		t.Fatalf("lastAckedPacketAckTimeNs = %d, want 0 (A_0 initialized)", s.sampler.lastAckedPacketAckTimeNs)
+	if s.sampler.LastAckedPacketAckTimeNs() != 0 {
+		t.Fatalf("lastAckedPacketAckTimeNs = %d, want 0 (A_0 initialized)", s.sampler.LastAckedPacketAckTimeNs())
 	}
 
 	// Exact bytesInFlight == cwnd must mark sentCwndLimited.
@@ -56,7 +57,7 @@ func TestOnPacketSentPriorInFlightAndCwndLimited(t *testing.T) {
 }
 
 func TestMaxAckHeightTrackerRecordsExtraBytes(t *testing.T) {
-	tr := newMaxAckHeightTracker(10)
+	tr := common.NewMaxAckHeightTracker(10)
 	t0 := time.Unix(2000, 0)
 	// First update initializes epoch.
 	tr.Update(Bandwidth(1_000_000)*BytesPerSecond, false, 1, 1, 1, t0, 2000)
@@ -76,9 +77,9 @@ func TestBbr3OnPacketSentAckOnlyDoesNotRestartFromIdleAndMaxAckHeightNilSafe(t *
 	s := NewBbr3Sender(clk, 1200)
 	s.SetRTTStatsProvider(&fakeRTTStats{srtt: 20 * time.Millisecond})
 
-	// Sampler in BBRv3 disables its redundant maxAckHeightTracker; max_ack_height() must not panic.
-	if got := s.sampler.max_ack_height(); got != 0 {
-		t.Fatalf("max_ack_height() on disabled tracker = %d, want 0", got)
+	// Sampler in BBRv3 disables its redundant maxAckHeightTracker; MaxAckHeight() must not panic.
+	if got := s.sampler.MaxAckHeight(); got != 0 {
+		t.Fatalf("MaxAckHeight() on disabled tracker = %d, want 0", got)
 	}
 
 	s.sampler.OnAppLimited()

@@ -2,9 +2,8 @@ package protocol
 
 import (
 	"fmt"
+	"slices"
 	"strings"
-
-	"github.com/daeuniverse/outbound/common"
 )
 
 var (
@@ -31,5 +30,5 @@ func (p Protocol) Valid() bool {
 }
 
 func (p Protocol) WithTLS() bool {
-	return common.StringsHas(strings.Split(string(p), "+"), "tls")
+	return slices.Contains(strings.Split(string(p), "+"), "tls")
 }

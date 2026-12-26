@@ -20,29 +20,25 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
-func generateSessionID(password string) TLSSessionIDGeneratorFunc {
-	return func(clientHello []byte, sessionID []byte) error {
-		const sessionIDStart = 1 + 3 + 2 + tlsRandomSize + 1
-		if len(clientHello) < sessionIDStart+tlsSessionIDSize || len(sessionID) < tlsSessionIDSize {
-			return errors.New("shadow-tls: unexpected ClientHello length")
-		}
-		if _, err := rand.Read(sessionID[:tlsSessionIDSize-hmacSize]); err != nil {
-			return err
-		}
-		for i := tlsSessionIDSize - hmacSize; i < tlsSessionIDSize; i++ {
-			sessionID[i] = 0
-		}
-		h := hmac.New(sha1.New, []byte(password))
-		_, _ = h.Write(clientHello[:sessionIDStart])
-		_, _ = h.Write(sessionID[:tlsSessionIDSize])
-		_, _ = h.Write(clientHello[sessionIDStart+tlsSessionIDSize:])
-		var sum [sha1.Size]byte
-		copy(sessionID[tlsSessionIDSize-hmacSize:], h.Sum(sum[:0])[:hmacSize])
-		return nil
+func generateSessionID(password string, clientHello, sessionID []byte) error {
+	const sessionIDStart = 1 + 3 + 2 + tlsRandomSize + 1
+	if len(clientHello) < sessionIDStart+tlsSessionIDSize || len(sessionID) < tlsSessionIDSize {
+		return errors.New("shadow-tls: unexpected ClientHello length")
 	}
+	if _, err := rand.Read(sessionID[:tlsSessionIDSize-hmacSize]); err != nil {
+		return err
+	}
+	for i := tlsSessionIDSize - hmacSize; i < tlsSessionIDSize; i++ {
+		sessionID[i] = 0
+	}
+	h := hmac.New(sha1.New, []byte(password))
+	_, _ = h.Write(clientHello[:sessionIDStart])
+	_, _ = h.Write(sessionID[:tlsSessionIDSize])
+	_, _ = h.Write(clientHello[sessionIDStart+tlsSessionIDSize:])
+	var sum [sha1.Size]byte
+	copy(sessionID[tlsSessionIDSize-hmacSize:], h.Sum(sum[:0])[:hmacSize])
+	return nil
 }
-
-type TLSSessionIDGeneratorFunc func(clientHello []byte, sessionID []byte) error
 
 type streamWrapper struct {
 	net.Conn

@@ -31,11 +31,11 @@ func TestUDPConnReadFromShortBufferReturnsDatagramDropped(t *testing.T) {
 	key := bytes.Repeat([]byte{0x42}, conf.KeyLen)
 	wire := &packetReplayConn{}
 
-	writer, err := NewUdpConn(wire, conf, key, &RandomSaltGenerator{}, nil)
+	writer, err := NewUdpConn(wire, conf, key, &RandomSaltGenerator{})
 	if err != nil {
 		t.Fatalf("NewUdpConn(writer): %v", err)
 	}
-	reader, err := NewUdpConn(wire, conf, key, &RandomSaltGenerator{}, nil)
+	reader, err := NewUdpConn(wire, conf, key, &RandomSaltGenerator{})
 	if err != nil {
 		t.Fatalf("NewUdpConn(reader): %v", err)
 	}

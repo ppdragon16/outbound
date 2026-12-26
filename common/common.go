@@ -11,25 +11,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/url"
-	"slices"
 	"strings"
 )
-
-func Deduplicate(list []string) []string {
-	if list == nil {
-		return nil
-	}
-	res := make([]string, 0, len(list))
-	m := make(map[string]struct{})
-	for _, v := range list {
-		if _, ok := m[v]; ok {
-			continue
-		}
-		m[v] = struct{}{}
-		res = append(res, v)
-	}
-	return res
-}
 
 func Base64UrlDecode(s string) (string, error) {
 	s = strings.TrimSpace(s)
@@ -127,8 +110,4 @@ func StringToUUID5(str string) string {
 	buf[23] = '-'
 	hex.Encode(buf[24:], u[10:])
 	return string(buf[:])
-}
-
-func StringsHas(strs []string, str string) bool {
-	return slices.Contains(strs, str)
 }

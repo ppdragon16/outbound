@@ -149,19 +149,6 @@ func ResolveUDPAddrWithResolver(resolver *net.Resolver, address string) (*net.UD
 	}, nil
 }
 
-func ResolveTCPAddrWithResolver(resolver *net.Resolver, address string) (*net.TCPAddr, error) {
-	addr, port, err := resolveIPAddrWithResolver(resolver, address)
-	if err != nil {
-		return nil, err
-	}
-
-	return &net.TCPAddr{
-		IP:   addr.IP,
-		Zone: addr.Zone,
-		Port: port,
-	}, nil
-}
-
 func ResolveIPAddr(address string) (*net.IPAddr, error) {
 	return ResolveIPAddrWithResolver(net.DefaultResolver, address)
 }
@@ -183,8 +170,4 @@ func ResolveUDPAddrContext(ctx context.Context, address string) (*net.UDPAddr, e
 		Zone: addr.Zone,
 		Port: port,
 	}, nil
-}
-
-func ResolveTCPAddr(address string) (*net.TCPAddr, error) {
-	return ResolveTCPAddrWithResolver(net.DefaultResolver, address)
 }

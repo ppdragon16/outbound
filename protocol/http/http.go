@@ -29,13 +29,14 @@ type HttpProxy struct {
 }
 
 func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	q := u.Query()
 	s := &HttpProxy{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: parentDialer,
 		},
 		Addr: u.Host,
 		Path: u.Path,
-		Host: u.Query().Get("host"),
+		Host: q.Get("host"),
 	}
 	if !strings.HasPrefix(s.Path, "/") {
 		s.Path = "/" + s.Path
@@ -47,30 +48,20 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 		s.Password, _ = u.User.Password()
 	}
 
-	s.transport, _ = strconv.ParseBool(u.Query().Get("transport"))
+	s.transport, _ = strconv.ParseBool(q.Get("transport"))
 
 	if u.Scheme == "https" {
 		s.https = true
 		s.h2Pool = newH2ConnsPool()
-		alpn := u.Query().Get("alpn")
+		alpn := q.Get("alpn")
 		if alpn == "" {
 			alpn = "h2,http/1.1"
-		}
-		allowInsecure, _ := strconv.ParseBool(u.Query().Get("allowInsecure"))
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(u.Query().Get("allow_insecure"))
-		}
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(u.Query().Get("allowinsecure"))
-		}
-		if !allowInsecure {
-			allowInsecure, _ = strconv.ParseBool(u.Query().Get("skipVerify"))
 		}
 		tlsConfig := tls2.TLSConfig{
 			Host:          u.Host,
 			Alpn:          alpn,
-			Sni:           u.Query().Get("sni"),
-			AllowInsecure: allowInsecure,
+			Sni:           q.Get("sni"),
+			AllowInsecure: dialer.ParseAllowInsecure(q),
 		}
 		var err error
 		if s.ParentDialer, err = tlsConfig.Dialer(option, s.ParentDialer); err != nil {

@@ -57,7 +57,7 @@ func TestTCPConnCloseReturnsNilAndNoReadRace(t *testing.T) {
 		Type: socks5.AddressTypeIPv4,
 		IP:   netip.MustParseAddr("1.1.1.1"),
 		Port: 443,
-	}, nil)
+	})
 	if err := conn.Close(); err != nil {
 		t.Fatalf("first Close returned %v, want nil", err)
 	}
@@ -74,7 +74,7 @@ func TestTCPConnCloseReturnsNilAndNoReadRace(t *testing.T) {
 		Type: socks5.AddressTypeIPv4,
 		IP:   netip.MustParseAddr("1.1.1.1"),
 		Port: 443,
-	}, nil).(*TCPConn)
+	}).(*TCPConn)
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -119,7 +119,7 @@ func TestUdpConnClientSessionIDVerificationAndUnmap(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	u, err := NewUdpConn(c1, conf, encBlock, decBlock, [][]byte{psk}, psk, nil)
+	u, err := NewUdpConn(c1, conf, encBlock, decBlock, [][]byte{psk}, psk)
 	if err != nil {
 		t.Fatal(err)
 	}

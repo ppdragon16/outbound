@@ -16,11 +16,15 @@ type (
 	WindowedFilterValue                                         = common.WindowedFilterValue
 	WindowedFilterTime                                          = common.WindowedFilterTime
 	WindowedFilter[V WindowedFilterValue, T WindowedFilterTime] = common.WindowedFilter[V, T]
-	packetNumberIndexedQueue[T any]                             = common.PacketNumberIndexedQueue[T]
+	roundTripCount                                              = common.RoundTripCount
+	sendTimeState                                               = common.SendTimeState
+	bandwidthSampler                                            = common.BandwidthSampler
+	connectionStateOnSentPacket                                 = common.ConnectionStateOnSentPacket
 )
 
 const (
 	infBandwidth        = common.InfBandwidth
+	infRTT              = common.InfRTT
 	BitsPerSecond       = common.BitsPerSecond
 	BytesPerSecond      = common.BytesPerSecond
 	invalidPacketNumber = common.InvalidPacketNumber
@@ -28,6 +32,14 @@ const (
 
 func BandwidthFromDelta(bytes congestion.ByteCount, delta time.Duration) Bandwidth {
 	return common.BandwidthFromDelta(bytes, delta)
+}
+
+func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
+	return common.BytesFromBandwidthAndTimeDelta(bandwidth, delta)
+}
+
+func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
+	return common.TimeDeltaFromBytesAndBandwidth(bytes, bandwidth)
 }
 
 func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {

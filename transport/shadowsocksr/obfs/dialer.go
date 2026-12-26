@@ -7,7 +7,6 @@ import (
 	"net"
 
 	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/protocol/shadowsocks_stream"
 )
 
 type Dialer struct {
@@ -59,11 +58,7 @@ func (d *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketCo
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	magicNetwork, err := shadowsocks_stream.ParseMagicNetwork(network)
-	if err != nil {
-		return nil, err
-	}
-	switch magicNetwork.Network {
+	switch network {
 	case "tcp":
 		conn, err := d.NextDialer.DialContext(ctx, network, addr)
 		if err != nil {

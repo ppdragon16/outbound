@@ -30,15 +30,11 @@ func init() {
 // Ws is a base Ws struct
 type Ws struct {
 	protocol.StatelessDialer
-	wsAddr              string
-	header              http.Header
-	tlsClientConfig     *tls.Config
-	passthroughUdp      bool
-	tlsFragmentation    bool
-	fragmentMinLength   int64
-	fragmentMaxLength   int64
-	fragmentMinInterval int64
-	fragmentMaxInterval int64
+	wsAddr          string
+	header          http.Header
+	tlsClientConfig *tls.Config
+	passthroughUdp  bool
+	fragment        transportTls.FragmentConfig
 
 	wssScheme bool
 	// utls fingerprint impersonation for the wss TLS layer. gorilla's own
@@ -162,20 +158,9 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		}
 	}
 	ws.tlsClientConfig.NextProtos = ws.alpn
-	if ws.wssScheme && option.TlsFragment {
-		ws.tlsFragmentation = true
-		minLen, maxLen, err := transportTls.ParseFragmentRange(option.TlsFragmentLength)
-		if err != nil {
-			return nil, err
-		}
-		ws.fragmentMinLength = minLen
-		ws.fragmentMaxLength = maxLen
-		minInterval, maxInterval, err := transportTls.ParseFragmentRange(option.TlsFragmentInterval)
-		if err != nil {
-			return nil, err
-		}
-		ws.fragmentMinInterval = minInterval
-		ws.fragmentMaxInterval = maxInterval
+	var err error
+	if ws.fragment, err = transportTls.ParseFragmentConfig(ws.wssScheme, option); err != nil {
+		return nil, err
 	}
 	return ws, nil
 }
@@ -188,10 +173,7 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 			if err != nil {
 				return nil, err
 			}
-			if s.tlsFragmentation {
-				c = transportTls.NewFragmentConn(c, s.fragmentMinLength, s.fragmentMaxLength, s.fragmentMinInterval, s.fragmentMaxInterval)
-			}
-			return c, nil
+			return s.fragment.Wrap(c), nil
 		}
 		wsDialer := &websocket.Dialer{
 			NetDial: func(_, addr string) (net.Conn, error) {

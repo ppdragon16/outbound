@@ -21,9 +21,6 @@ type CipherConf2022 struct {
 const (
 	// Timestamp tolerance
 	TimestampTolerance = 30 * time.Second
-
-	// Salt storage duration
-	SaltStorageDuration = 60 * time.Second
 )
 
 var (

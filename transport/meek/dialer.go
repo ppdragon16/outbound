@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 )
@@ -52,10 +53,7 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 	}
 
 	// skipVerify
-	if query.Get("allowInsecure") == "true" || query.Get("allowInsecure") == "1" ||
-		query.Get("skipVerify") == "true" || query.Get("skipVerify") == "1" {
-		m.skipVerify = true
-	}
+	m.skipVerify = dialer.ParseAllowInsecure(query)
 	// alpn
 	if query.Get("alpn") != "" {
 		// Set it not nil.

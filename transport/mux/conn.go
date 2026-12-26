@@ -12,14 +12,6 @@ const (
 )
 
 const (
-	OptionNone  = byte(0x00)
-	OptionData  = byte(0x01)
-	OptionError = byte(0x02)
+	OptionNone = byte(0x00)
+	OptionData = byte(0x01)
 )
-
-type MuxOption struct {
-	ID   [2]byte
-	Port uint16
-	Host string
-	Type string
-}

@@ -3,6 +3,8 @@ package bbr
 import (
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/protocol/tuic/congestion/common"
 )
 
 type round14FakeClock struct{ now time.Time }
@@ -24,12 +26,12 @@ func TestBbrOnPacketSentPriorInFlightAndExtraAcked(t *testing.T) {
 	if !s.exitingQuiescence {
 		t.Fatal("first retransmittable packet with bytesInFlight==bytes must set exitingQuiescence")
 	}
-	entry := s.sampler.connectionStateMap.GetEntry(2)
-	if entry == nil || entry.sendTimeState.bytesInFlight != 1200 {
+	entry := s.sampler.GetConnectionStateEntry(2)
+	if entry == nil || entry.SendTimeState.BytesInFlight != 1200 {
 		t.Fatalf("sampler bytesInFlight = %+v, want 1200", entry)
 	}
 
-	tr := newMaxAckHeightTracker(10)
+	tr := common.NewMaxAckHeightTracker(10)
 	tr.Update(Bandwidth(1_000_000)*BytesPerSecond, false, 1, 1, 1, now, 2000)
 	extra := tr.Update(Bandwidth(1_000_000)*BytesPerSecond, false, 2, 2, 2, now.Add(time.Millisecond), 5000)
 	if extra != 6000 || tr.Get() != 6000 {

@@ -21,7 +21,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
-	disk_bloom "github.com/mzz2017/disk-bloom"
 	"lukechampine.com/blake3"
 )
 
@@ -39,7 +38,6 @@ type UdpConn struct {
 	identityHashes [][]byte
 	cipherBlocks   []cipher.Block
 	uPSK           []byte
-	bloom          *disk_bloom.FilterGroup
 
 	writeCipher       cipher.AEAD
 	lastReadMu        sync.Mutex
@@ -47,7 +45,7 @@ type UdpConn struct {
 	lastReadSessionID [8]byte
 }
 
-func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt cipher.Block, blockCipherDecrypt cipher.Block, pskList [][]byte, uPSK []byte, bloom *disk_bloom.FilterGroup) (*UdpConn, error) {
+func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt cipher.Block, blockCipherDecrypt cipher.Block, pskList [][]byte, uPSK []byte) (*UdpConn, error) {
 	u := &UdpConn{
 		Conn:               conn,
 		cipherConf:         conf,
@@ -57,7 +55,6 @@ func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt 
 		identityHashes:     make([][]byte, len(pskList)-1),
 		cipherBlocks:       make([]cipher.Block, len(pskList)-1),
 		uPSK:               uPSK,
-		bloom:              bloom,
 	}
 
 	for i := 0; i < len(pskList)-1; i++ {

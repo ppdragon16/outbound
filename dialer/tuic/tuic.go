@@ -105,12 +105,6 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 	return d, nil
 }
 
-// QuicV2Requested reports whether a link asks for QUIC v2 (RFC 9369) in the
-// first packet via ?quic_version=2 (or the quicv2=1 alias).
-func QuicV2Requested(q url.Values) bool {
-	return dialer.QuicV2Requested(q)
-}
-
 func ParseTuicURL(u string) (data *Tuic, err error) {
 	//tuic://uuid:password@server:port#escape(remarks)
 	t, err := url.Parse(u)

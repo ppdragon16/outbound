@@ -57,11 +57,7 @@ func (d *Dialer) Addr() string {
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	magicNetwork, err := ParseMagicNetwork(network)
-	if err != nil {
-		return nil, err
-	}
-	switch magicNetwork.Network {
+	switch network {
 	case "tcp":
 		target, err := socks.ParseAddr(addr)
 		if err != nil {
@@ -81,6 +77,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	case "udp":
 		var target socks.Addr
 		if addr != TransportMagicAddr {
+			var err error
 			target, err = socks.ParseAddr(addr)
 			if err != nil {
 				return nil, err

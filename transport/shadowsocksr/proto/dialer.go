@@ -91,11 +91,7 @@ func (d *Dialer) protocolFromInnerConn(conn interface{}, addr socks.Addr) (proto
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	magicNetwork, err := shadowsocks_stream.ParseMagicNetwork(network)
-	if err != nil {
-		return nil, err
-	}
-	switch magicNetwork.Network {
+	switch network {
 	case "tcp":
 		addr, err := socks.ParseAddr(address)
 		if err != nil {

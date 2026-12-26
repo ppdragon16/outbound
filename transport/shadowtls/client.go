@@ -79,7 +79,7 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 			return nil, fmt.Errorf("shadow-tls: marshal ClientHello: %w", err)
 		}
 	}
-	if err := generateSessionID(cfg.Password)(hello.Raw, hello.SessionId); err != nil {
+	if err := generateSessionID(cfg.Password, hello.Raw, hello.SessionId); err != nil {
 		return nil, fmt.Errorf("shadow-tls: %w", err)
 	}
 	if err := uconn.MarshalClientHelloNoECH(); err != nil {

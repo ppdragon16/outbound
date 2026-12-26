@@ -8,9 +8,50 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 )
+
+// FragmentConfig holds parsed TLS ClientHello fragmentation parameters.
+type FragmentConfig struct {
+	Enabled     bool
+	MinLength   int64
+	MaxLength   int64
+	MinInterval int64
+	MaxInterval int64
+}
+
+// ParseFragmentConfig parses fragmentation range settings from option when
+// enabled is true.
+func ParseFragmentConfig(enabled bool, option *dialer.ExtraOption) (FragmentConfig, error) {
+	if !enabled || option == nil || !option.TlsFragment {
+		return FragmentConfig{}, nil
+	}
+	minLen, maxLen, err := ParseFragmentRange(option.TlsFragmentLength)
+	if err != nil {
+		return FragmentConfig{}, err
+	}
+	minInterval, maxInterval, err := ParseFragmentRange(option.TlsFragmentInterval)
+	if err != nil {
+		return FragmentConfig{}, err
+	}
+	return FragmentConfig{
+		Enabled:     true,
+		MinLength:   minLen,
+		MaxLength:   maxLen,
+		MinInterval: minInterval,
+		MaxInterval: maxInterval,
+	}, nil
+}
+
+// Wrap wraps conn in a FragmentConn when fragmentation is enabled.
+func (fc FragmentConfig) Wrap(conn net.Conn) net.Conn {
+	if !fc.Enabled {
+		return conn
+	}
+	return NewFragmentConn(conn, fc.MinLength, fc.MaxLength, fc.MinInterval, fc.MaxInterval)
+}
 
 // ParseFragmentRange parses a "min-max" non-negative integer range string.
 func ParseFragmentRange(str string) (min, max int64, err error) {

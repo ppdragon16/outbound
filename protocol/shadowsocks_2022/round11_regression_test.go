@@ -39,7 +39,7 @@ func TestSS2022UDPSpoofedPacketDoesNotPoisonCacheAndWrapsDatagramDropped(t *test
 	}
 	defer clientConn.Close()
 
-	u, err := NewUdpConn(clientConn, conf, blkEnc, blkDec, [][]byte{psk}, psk, nil)
+	u, err := NewUdpConn(clientConn, conf, blkEnc, blkDec, [][]byte{psk}, psk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestSS2022UDPCacheNotPoisonedByWrongClientSessionOrReplay(t *testing.T) {
 	}
 	defer clientConn.Close()
 
-	u, err := NewUdpConn(clientConn, conf, blkEnc, blkDec, [][]byte{psk}, psk, nil)
+	u, err := NewUdpConn(clientConn, conf, blkEnc, blkDec, [][]byte{psk}, psk)
 	if err != nil {
 		t.Fatal(err)
 	}

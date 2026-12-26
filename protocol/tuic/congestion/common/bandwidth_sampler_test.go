@@ -1,4 +1,4 @@
-package bbr
+package common
 
 import (
 	"testing"
@@ -8,7 +8,7 @@ import (
 )
 
 func TestChooseA0PointDrainsAllButLastCandidate(t *testing.T) {
-	s := newBandwidthSampler(0)
+	s := NewBandwidthSampler(0)
 	s.EnableOverestimateAvoidance()
 	for i := 1; i <= 10; i++ {
 		s.a0Candidates.PushBack(ackPoint{
