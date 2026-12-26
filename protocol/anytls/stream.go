@@ -205,8 +205,9 @@ type stream struct {
 	// never clobber the underlying session connection's write deadline.
 	writeDeadline atomic.Int64
 
-	closed  atomic.Bool
-	finSent atomic.Bool
+	closed      atomic.Bool
+	localClosed atomic.Bool
+	finSent     atomic.Bool
 }
 
 func newStream(session *session, id uint32) *stream {
@@ -419,10 +420,13 @@ func (c *stream) remoteClose() {
 }
 
 func (c *stream) Close() error {
+	c.localClosed.Store(true)
+	// Always drain unread chunks and stop any read deadline timer on local
+	// Close — even if remoteClose() already set c.closed = true — so pooled
+	// buffers are immediately returned to the pool and session.run() cannot
+	// stall on a full readRing while FIN writes.
+	c.closeRead()
 	if c.closed.CompareAndSwap(false, true) {
-		// Unblock session.run() before writing FIN so a full readRing cannot
-		// stall the session read loop while FIN blocks up to frameWriteTimeout.
-		c.closeRead()
 		if c.finSent.CompareAndSwap(false, true) {
 			c.writeMu.Lock()
 			frame := newFrame(cmdFIN, c.id)
@@ -539,7 +543,7 @@ func (ps *packetStream) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (ps *packetStream) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
-	if ps.closed.Load() {
+	if ps.localClosed.Load() {
 		return 0, netip.AddrPort{}, net.ErrClosed
 	}
 	var recycledStack [8][]byte

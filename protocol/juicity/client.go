@@ -244,20 +244,17 @@ func (t *clientImpl) Close() error {
 		go t.detachCallback()
 		t.detachCallback = nil
 	}
+	qc := t.quicConn
+	t.quicConn = nil
+	uc := t.underConn
+	t.underConn = nil
 	t.connMutex.Unlock()
-	// Give 10s for closing.
-	time.AfterFunc(10*time.Second, func() {
-		t.connMutex.Lock()
-		defer t.connMutex.Unlock()
-		if t.quicConn != nil {
-			_ = t.quicConn.CloseWithError(tuic.ProtocolError, common.ErrClientClosed.Error())
-			t.quicConn = nil
-		}
-		if t.underConn != nil {
-			_ = t.underConn.Close()
-			t.underConn = nil
-		}
-	})
+	if qc != nil {
+		_ = qc.CloseWithError(tuic.ProtocolError, common.ErrClientClosed.Error())
+	}
+	if uc != nil {
+		_ = uc.Close()
+	}
 	return nil
 }
 

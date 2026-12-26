@@ -23,6 +23,7 @@ func TestUserAgentMatchesFingerprint(t *testing.T) {
 		{"ios_14", &utls.HelloIOS_14, []string{"iPhone OS 14_0", "Version/14.0"}},
 		{"ios_legacy_111", &utls.HelloIOS_11_1, []string{"iPhone OS 11_1", "Version/11.1"}},
 		{"android_okhttp", &utls.HelloAndroid_11_OkHttp, []string{"okhttp/"}},
+		{"randomized", &utls.HelloRandomized, []string{"Chrome/133.0.0.0"}},
 		{"nil_falls_back", nil, []string{"Chrome/133.0.0.0"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,6 +54,10 @@ func TestHeadersFamilyConsistency(t *testing.T) {
 	}
 	if !strings.Contains(chrome.Get("Sec-Ch-Ua"), `v="133"`) {
 		t.Errorf("chrome Sec-CH-UA should carry the fingerprint version, got %q", chrome.Get("Sec-Ch-Ua"))
+	}
+	randomized := Headers(&utls.HelloRandomized)
+	if !strings.Contains(randomized.Get("Sec-Ch-Ua"), `v="133"`) {
+		t.Errorf("randomized Sec-CH-UA should fall back to default Chrome version, got %q", randomized.Get("Sec-Ch-Ua"))
 	}
 	if chrome.Get("Sec-Ch-Ua-Mobile") != "?0" {
 		t.Errorf("chrome Sec-CH-UA-Mobile = %q, want ?0 (desktop fingerprint)", chrome.Get("Sec-Ch-Ua-Mobile"))

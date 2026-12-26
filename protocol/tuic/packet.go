@@ -19,9 +19,10 @@ import (
 )
 
 type Packets struct {
-	mu     sync.Mutex
-	ch     chan *Packet
-	closed atomic.Bool
+	mu       sync.Mutex
+	ch       chan *Packet
+	closed   atomic.Bool
+	chClosed bool
 }
 
 func NewPackets(cap int) *Packets {
@@ -72,27 +73,36 @@ func (p *Packets) PopFrontWait(deadlineCh <-chan struct{}) (packet *Packet, clos
 	}
 }
 
+// CloseProducer marks the queue closed for further writes without discarding
+// already-buffered packets, so readers can drain packets received right before
+// the underlying QUIC connection closed.
+func (p *Packets) CloseProducer() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed.Store(true)
+	if !p.chClosed {
+		p.chClosed = true
+		close(p.ch)
+	}
+}
+
 func (p *Packets) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed.Load() {
-		return nil
-	}
 	p.closed.Store(true)
-	// Drain buffered packets so pool-backed resources are returned.
-	// Use a non-blocking select because PopFrontBlock receives from p.ch
-	// without holding p.mu and may concurrently drain the last element.
-	for {
-		select {
-		case pkt := <-p.ch:
-			if pkt != nil {
-				pkt.Release()
-			}
-		default:
-			close(p.ch)
-			return nil
+	if !p.chClosed {
+		p.chClosed = true
+		close(p.ch)
+	}
+	// Drain any remaining buffered packets so pool-backed resources are returned.
+	// Reading from a closed buffered channel is safe alongside concurrent
+	// PopFrontBlock/PopFrontWait readers; each packet is delivered at most once.
+	for pkt := range p.ch {
+		if pkt != nil {
+			pkt.Release()
 		}
 	}
+	return nil
 }
 
 type quicStreamPacketConn struct {

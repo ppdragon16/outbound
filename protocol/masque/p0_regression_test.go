@@ -18,9 +18,17 @@ import (
 type mockDatagramStream struct {
 	http3.RequestStream
 
+	ctx      context.Context
 	recvFn   func(ctx context.Context) ([]byte, error)
 	sendFn   func(b []byte) error
 	canceled atomic.Bool
+}
+
+func (m *mockDatagramStream) Context() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 func (m *mockDatagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {

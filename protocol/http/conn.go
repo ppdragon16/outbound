@@ -793,18 +793,6 @@ type h2Conn struct {
 	h2Conn  *http2.ClientConn
 }
 
-type lockedList struct {
-	l  *list.List
-	mu sync.Mutex
-}
-
-func newLockedList() *lockedList {
-	return &lockedList{
-		l:  list.New(),
-		mu: sync.Mutex{},
-	}
-}
-
 type poolIdent struct {
 	ele  *list.Element
 	addr string
@@ -812,7 +800,7 @@ type poolIdent struct {
 type h2ConnsPool struct {
 	mu           sync.Mutex
 	closed       bool
-	h2ConnsPool  map[string]*lockedList
+	h2ConnsPool  map[string]*list.List
 	h2Conn2Ident map[*http2.ClientConn]*poolIdent
 	addr2Dialer  sync.Map
 	addr2Somark  sync.Map
@@ -820,10 +808,8 @@ type h2ConnsPool struct {
 
 func newH2ConnsPool() *h2ConnsPool {
 	return &h2ConnsPool{
-		mu:           sync.Mutex{},
-		h2ConnsPool:  make(map[string]*lockedList),
+		h2ConnsPool:  make(map[string]*list.List),
 		h2Conn2Ident: make(map[*http2.ClientConn]*poolIdent),
-		addr2Dialer:  sync.Map{},
 	}
 }
 
@@ -840,16 +826,13 @@ func (p *h2ConnsPool) Close() error {
 	p.closed = true
 	var toClose []*h2Conn
 	for _, conns := range p.h2ConnsPool {
-		conns.mu.Lock()
-		for e := conns.l.Front(); e != nil; e = e.Next() {
+		for e := conns.Front(); e != nil; e = e.Next() {
 			if hc, ok := e.Value.(*h2Conn); ok && hc != nil {
 				toClose = append(toClose, hc)
 			}
 		}
-		conns.l.Init()
-		conns.mu.Unlock()
 	}
-	p.h2ConnsPool = make(map[string]*lockedList)
+	p.h2ConnsPool = make(map[string]*list.List)
 	p.h2Conn2Ident = make(map[*http2.ClientConn]*poolIdent)
 	p.mu.Unlock()
 
@@ -882,22 +865,16 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 		p.mu.Unlock()
 		return nil, nil, net.ErrClosed
 	}
-	conns := p.h2ConnsPool[addr]
-	if conns == nil {
-		conns = newLockedList()
-		p.h2ConnsPool[addr] = conns
-	}
-	p.mu.Unlock()
-
-	conns.mu.Lock()
-	for e := conns.l.Front(); e != nil; e = e.Next() {
-		hc := e.Value.(*h2Conn)
-		if hc.h2Conn.CanTakeNewRequest() {
-			conns.mu.Unlock()
-			return hc.rawConn, hc.h2Conn, nil
+	if conns := p.h2ConnsPool[addr]; conns != nil {
+		for e := conns.Front(); e != nil; e = e.Next() {
+			hc := e.Value.(*h2Conn)
+			if hc.h2Conn.CanTakeNewRequest() {
+				p.mu.Unlock()
+				return hc.rawConn, hc.h2Conn, nil
+			}
 		}
 	}
-	conns.mu.Unlock()
+	p.mu.Unlock()
 
 	// New.
 	ctx, cancel := netproxy.NewDialTimeoutContext()
@@ -947,16 +924,15 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 			_ = rawConn.Close()
 			return nil, nil, net.ErrClosed
 		}
-		if p.h2ConnsPool[addr] == nil {
-			p.h2ConnsPool[addr] = newLockedList()
+		conns := p.h2ConnsPool[addr]
+		if conns == nil {
+			conns = list.New()
+			p.h2ConnsPool[addr] = conns
 		}
-		conns = p.h2ConnsPool[addr]
-		conns.mu.Lock()
-		ele := conns.l.PushFront(&h2Conn{
+		ele := conns.PushFront(&h2Conn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
 		})
-		conns.mu.Unlock()
 		p.h2Conn2Ident[h2clientConn] = &poolIdent{
 			ele:  ele,
 			addr: addr,
@@ -1010,12 +986,14 @@ func (p *h2ConnsPool) MarkDead(h2c *http2.ClientConn) {
 		p.mu.Unlock()
 		return
 	}
-	conns := p.h2ConnsPool[ident.addr]
 	delete(p.h2Conn2Ident, h2c)
+	if conns := p.h2ConnsPool[ident.addr]; conns != nil {
+		conns.Remove(ident.ele)
+		if conns.Len() == 0 {
+			delete(p.h2ConnsPool, ident.addr)
+		}
+	}
 	p.mu.Unlock()
-	conns.mu.Lock()
-	conns.l.Remove(ident.ele)
-	conns.mu.Unlock()
 }
 
 var connPool = newH2ConnsPool()

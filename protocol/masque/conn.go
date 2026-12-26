@@ -489,8 +489,16 @@ func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
 // flowReadLoop pumps HTTP datagrams from one CONNECT-UDP stream.
 func (pc *packetConn) flowReadLoop(flow *udpFlow) {
 	defer pc.flowWG.Done()
+	// Bind ReceiveDatagram to both pc.ctx and the flow stream's own context so
+	// server-side stream teardown immediately unblocks ReceiveDatagram and
+	// reclaims pc.flows + http3.connection.streams entries instead of leaking
+	// until pc.Close().
+	fctx, cancel := context.WithCancel(pc.ctx)
+	defer cancel()
+	stop := context.AfterFunc(flow.str.Context(), cancel)
+	defer stop()
 	for {
-		buf, err := flow.str.ReceiveDatagram(pc.ctx)
+		buf, err := flow.str.ReceiveDatagram(fctx)
 		if err != nil {
 			pc.dropFlow(flow)
 			return

@@ -81,6 +81,16 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 			protocol.ReportHandshake(t.ProxyAddress, hsDur)
 		}
 	}()
+	var (
+		closeQuic  quic.Connection
+		closeUnder net.PacketConn
+		closeErr   error
+	)
+	defer func() {
+		if closeQuic != nil || closeUnder != nil {
+			closeTuicResources(closeQuic, closeUnder, closeErr)
+		}
+	}()
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
 	if t.closed.Load() {
@@ -91,7 +101,8 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 		case <-t.quicConn.Context().Done():
 			deadConn := t.quicConn
 			t.quicConn = nil
-			t.forceCloseLocked(deadConn, common.ErrClientClosed)
+			closeQuic, closeUnder = t.forceCloseLocked(deadConn)
+			closeErr = common.ErrClientClosed
 			return nil, common.ErrClientClosed
 		default:
 		}
@@ -438,50 +449,51 @@ func (t *clientImpl) deferQuicConn(quicConn quic.Connection, err error) {
 
 func (t *clientImpl) forceClose(quicConn quic.Connection, err error) {
 	t.connMutex.Lock()
-	t.forceCloseLocked(quicConn, err)
+	closeQuic, closeUnder := t.forceCloseLocked(quicConn)
 	t.connMutex.Unlock()
+	closeTuicResources(closeQuic, closeUnder, err)
 }
 
-// forceCloseLocked marks the client closed, triggers onClose, and schedules
-// delayed resource teardown. Caller must hold t.connMutex.
-func (t *clientImpl) forceCloseLocked(quicConn quic.Connection, err error) {
+func closeTuicResources(quicConn quic.Connection, underConn net.PacketConn, err error) {
+	if quicConn != nil {
+		errStr := ""
+		if err != nil {
+			errStr = err.Error()
+		}
+		_ = quicConn.CloseWithError(ProtocolError, errStr)
+	}
+	if underConn != nil {
+		_ = underConn.Close()
+	}
+}
+
+// forceCloseLocked marks the client closed, triggers onClose, drains queued
+// UDP packet channels, and returns any QUIC/underlay handles for immediate
+// teardown outside t.connMutex. Caller must hold t.connMutex.
+func (t *clientImpl) forceCloseLocked(quicConn quic.Connection) (quic.Connection, net.PacketConn) {
 	if t.closed.Load() {
-		return
+		return nil, nil
 	}
 	t.closed.Store(true)
 	if t.onClose != nil {
 		go t.onClose()
 		t.onClose = nil
 	}
-	// Give 10s for closing.
-	time.AfterFunc(10*time.Second, func() {
-		t.connMutex.Lock()
-		defer t.connMutex.Unlock()
-		if quicConn == nil {
-			quicConn = t.quicConn
+	if quicConn == nil {
+		quicConn = t.quicConn
+	}
+	if quicConn != nil && quicConn == t.quicConn {
+		t.quicConn = nil
+	}
+	underConn := t.underConn
+	t.underConn = nil
+	t.udpIncomingPacketsMap.Range(func(key, value any) bool {
+		if v, loaded := t.udpIncomingPacketsMap.LoadAndDelete(key); loaded {
+			v.(*Packets).CloseProducer()
 		}
-		if quicConn != nil {
-			if quicConn == t.quicConn {
-				t.quicConn = nil
-			}
-		}
-		errStr := ""
-		if err != nil {
-			errStr = err.Error()
-		}
-		if quicConn != nil {
-			_ = quicConn.CloseWithError(ProtocolError, errStr)
-		}
-		if t.underConn != nil {
-			err = t.underConn.Close()
-			t.underConn = nil
-		}
-		t.udpIncomingPacketsMap.Range(func(key, value any) bool {
-			_ = value.(*Packets).Close()
-			t.udpIncomingPacketsMap.Delete(key)
-			return true
-		})
+		return true
 	})
+	return quicConn, underConn
 }
 
 func (t *clientImpl) Close() error {
@@ -600,6 +612,12 @@ func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *proto
 		if !loaded {
 			break
 		}
+	}
+	if t.closed.Load() {
+		if _, loaded := t.udpIncomingPacketsMap.LoadAndDelete(connId); loaded {
+			_ = incomingPackets.Close()
+		}
+		return nil, common.ErrClientClosed
 	}
 	// targetAddrPort is parsed once here (H4) so net.Conn-form Write() does
 	// not re-parse the target string per datagram.

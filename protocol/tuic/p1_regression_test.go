@@ -36,6 +36,9 @@ func (s *stubQuicConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return m, nil
 }
 func (s *stubQuicConn) ReleaseDatagram([]byte) {}
+func (s *stubQuicConn) CloseWithError(quic.ApplicationErrorCode, string) error {
+	return nil
+}
 
 func TestSetDeadlineZeroDoesNotClosePacketConn(t *testing.T) {
 	pkts := NewPackets(4)

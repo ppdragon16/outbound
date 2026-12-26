@@ -71,4 +71,14 @@ func TestNewWsUtlsTakeoverAndAlpn(t *testing.T) {
 	if !w.wssScheme {
 		t.Fatal("wssScheme not set")
 	}
+
+	// Explicit TlsImplementation="tls" must keep uTLS disabled even when
+	// UtlsImitate is populated.
+	wsStd, err := cfg.Dialer(&dialer.ExtraOption{TlsImplementation: "tls", UtlsImitate: "chrome"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wsStd.(*Ws).utlsEnabled {
+		t.Fatal("utls takeover must stay disabled when TlsImplementation is \"tls\"")
+	}
 }

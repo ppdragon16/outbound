@@ -245,6 +245,11 @@ func teardownDialOutcome(r dialOutcome) {
 }
 
 func (c *Client) Connect() (err error) {
+	if c.config.NextDialer != nil {
+		if cerr := c.config.NextDialer.Connect(); cerr != nil {
+			return cerr
+		}
+	}
 	// Tear down any existing connection while holding the lock, and cancel a
 	// still-in-flight previous handshake (e.g. an overlapping Connect from
 	// another check-option loop): without the cancel it would burn its full
@@ -509,7 +514,13 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 // (nil on every failure path) *before* the deferred cleanup runs, which would
 // hide the handle exactly when it is needed.
 func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remoteAddr net.Addr) (_ quic.EarlyConnection, resp *http.Response, err error) {
-	var established quic.EarlyConnection
+	var (
+		estMu       sync.Mutex
+		established quic.EarlyConnection
+		aborted     bool
+		dialCancel  context.CancelFunc
+		dialWG      sync.WaitGroup
+	)
 	// A connection established by a failed attempt must not outlive it: the
 	// caller owns only pktConn, so an orphan would keep its run loop writing to
 	// a socket that is about to be closed (destroyed with a raw "use of closed
@@ -517,19 +528,64 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 	// timeout). This happens on every happy-eyeballs race, where the losing
 	// attempt is torn down as soon as the winner returns.
 	defer func() {
-		if err != nil && established != nil {
-			established.CloseWithError(closeErrCodeProtocolError, "")
+		if err != nil {
+			estMu.Lock()
+			aborted = true
+			cancel := dialCancel
+			estMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			// Wait for any in-flight Dial callback to exit before returning, so
+			// the caller never closes pktConn while quic.DialEarly is still
+			// using it or racing on `established`.
+			dialWG.Wait()
+			estMu.Lock()
+			qc := established
+			established = nil
+			estMu.Unlock()
+			if qc != nil {
+				qc.CloseWithError(closeErrCodeProtocolError, "")
+			}
 		}
 	}()
 	rt := &http3.Transport{
 		TLSClientConfig: &c.config.TLSConfig,
 		QUICConfig:      c.dialQUICConfig(remoteAddr),
 		Dial: func(dialCtx context.Context, _ string, tlsCfg *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
-			qc, err := quic.DialEarly(dialCtx, pktConn, remoteAddr, tlsCfg, cfg)
-			if err != nil {
-				return nil, err
+			estMu.Lock()
+			if aborted {
+				estMu.Unlock()
+				return nil, context.Canceled
 			}
+			dctx, cancel := context.WithCancel(dialCtx)
+			dialCancel = cancel
+			dialWG.Add(1)
+			estMu.Unlock()
+			defer func() {
+				estMu.Lock()
+				dialCancel = nil
+				estMu.Unlock()
+				cancel()
+				dialWG.Done()
+			}()
+
+			qc, derr := quic.DialEarly(dctx, pktConn, remoteAddr, tlsCfg, cfg)
+			if derr != nil {
+				return nil, derr
+			}
+			estMu.Lock()
+			if aborted {
+				estMu.Unlock()
+				qc.CloseWithError(closeErrCodeProtocolError, "")
+				return nil, context.Canceled
+			}
+			prev := established
 			established = qc
+			estMu.Unlock()
+			if prev != nil {
+				prev.CloseWithError(closeErrCodeProtocolError, "")
+			}
 			return qc, nil
 		},
 	}
@@ -553,7 +609,10 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 		resp.Body.Close()
 		return nil, nil, oops.Errorf("authentication error, HTTP status code: %v", resp.StatusCode)
 	}
-	return established, resp, nil
+	estMu.Lock()
+	qc := established
+	estMu.Unlock()
+	return qc, resp, nil
 }
 
 // dialQUICConfig returns a per-attempt quic.Config clone with a fresh initial
@@ -619,6 +678,9 @@ func (c *Client) Disconnect() error {
 	}
 	c.close()
 	c.mu.Unlock()
+	if c.config.NextDialer != nil {
+		return c.config.NextDialer.Disconnect()
+	}
 	return nil
 }
 

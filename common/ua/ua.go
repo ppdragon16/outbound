@@ -47,7 +47,7 @@ const (
 // returns the wire-visible major version, plus a dotted form used by the
 // Safari/iOS UA strings.
 func normalizeVersion(version string) (major string, dotted string) {
-	if version == "" {
+	if version == "" || version == "0" {
 		return "", ""
 	}
 	if i := strings.IndexByte(version, '_'); i >= 0 {
@@ -86,7 +86,7 @@ func UserAgent(id *utls.ClientHelloID) string {
 	}
 	version, dotted := normalizeVersion(id.Version)
 	if version == "" {
-		version, dotted = defaultChromeVersion, defaultChromeVersion
+		version, dotted = defaultChromeVersion, defaultChromeVersion+".0"
 	}
 	switch strings.ToLower(id.Client) {
 	case "chrome":
@@ -109,7 +109,7 @@ func UserAgent(id *utls.ClientHelloID) string {
 	default:
 		// Randomized and custom fingerprints have no faithful UA; use the
 		// most common browser on the wire rather than the Go default.
-		return fmt.Sprintf(chromeUAFormat, version)
+		return fmt.Sprintf(chromeUAFormat, defaultChromeVersion)
 	}
 }
 
@@ -166,10 +166,10 @@ func secChUa(id *utls.ClientHelloID) string {
 	version := ""
 	if id != nil {
 		switch strings.ToLower(id.Client) {
-		case "qq", "360":
-			version = defaultChromeVersion
-		default:
+		case "chrome", "edge":
 			version, _ = normalizeVersion(id.Version)
+		default:
+			version = defaultChromeVersion
 		}
 	}
 	if version == "" {

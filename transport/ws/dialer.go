@@ -132,11 +132,16 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	ws.header.Set("Host", s.Hostname)
 	// Keep the WebSocket handshake consistent with the impersonated TLS
 	// fingerprint: a Chrome ClientHello paired with the Go default UA is
-	// linkable across layers.
-	if id, err := transportTls.NameToUtlsClientHelloID(option.UtlsImitate); err == nil && id != nil {
-		ua.ApplyTo(ws.header, id)
-		ws.utlsEnabled = true
-		ws.utlsID = *id
+	// linkable across layers. Respect explicit tls_implementation="tls" so
+	// callers opting into stdlib TLS are not silently switched to uTLS.
+	if option.TlsImplementation != "tls" {
+		if id, err := transportTls.NameToUtlsClientHelloID(option.UtlsImitate); err == nil && id != nil {
+			ua.ApplyTo(ws.header, id)
+			ws.utlsEnabled = true
+			ws.utlsID = *id
+		} else {
+			ua.ApplyTo(ws.header, nil)
+		}
 	} else {
 		ua.ApplyTo(ws.header, nil)
 	}

@@ -71,7 +71,6 @@ type assemblerClientSession struct {
 	assembler  *assemblerClient
 	tripper    Tripper
 	readBuffer bytes.Buffer
-	sendBuffer bytes.Buffer
 	writerChan chan []byte
 	readerChan chan []byte
 	ctx        context.Context
@@ -123,12 +122,10 @@ func (s *assemblerClientSession) keepRunning() {
 }
 
 func (s *assemblerClientSession) runOnce() {
-	sendBuffer := &s.sendBuffer
-	if sendBuffer.Cap() > 2*int(s.assembler.config.MaxWriteSize) {
-		*sendBuffer = bytes.Buffer{}
-	} else {
-		sendBuffer.Reset()
-	}
+	// Allocate a fresh sendBuffer per HTTP round trip because net/http may
+	// still read the request body concurrently after context cancellation or
+	// timeout returns from RoundTrip.
+	sendBuffer := bytes.NewBuffer(nil)
 	if s.currentWriteWait != 0 {
 		waitTimer := time.NewTimer(time.Millisecond * time.Duration(s.currentWriteWait))
 		defer waitTimer.Stop()
