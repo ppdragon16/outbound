@@ -1,6 +1,6 @@
 module github.com/daeuniverse/outbound
 
-go 1.26.11
+go 1.27.5
 
 require (
 	github.com/daeuniverse/quic-go v0.0.0-20250210145620-2083199a7851
