@@ -489,6 +489,9 @@ func (m *udpSessionManager) feed(datagram []byte) {
 
 // NewUDP creates a new UDP session.
 func (m *udpSessionManager) NewUDP() (net.PacketConn, error) {
+	if m.IsClosed() {
+		return nil, net.ErrClosed
+	}
 	id := m.nextID.Add(1)
 
 	ctx, cancel := context.WithCancel(m.ctx)

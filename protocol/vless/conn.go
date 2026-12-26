@@ -66,9 +66,22 @@ func (c *Conn) Unwrap() net.Conn {
 	return c.Conn
 }
 
+func (c *Conn) stopFlushTimer() {
+	if c.hasFlushTimer.Load() {
+		c.timerMu.Lock()
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+			c.flushTimer = nil
+			c.hasFlushTimer.Store(false)
+		}
+		c.timerMu.Unlock()
+	}
+}
+
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the tunnel as a transport FIN.
 func (c *Conn) CloseWrite() error {
+	c.stopFlushTimer()
 	if cw, ok := c.Conn.(netproxy.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
@@ -79,15 +92,7 @@ func (c *Conn) CloseWrite() error {
 // without waiting on writeMutex (which Write holds across blocking I/O).
 func (c *Conn) Close() error {
 	c.closed.Store(true)
-	if c.hasFlushTimer.Load() {
-		c.timerMu.Lock()
-		if c.flushTimer != nil {
-			c.flushTimer.Stop()
-			c.flushTimer = nil
-			c.hasFlushTimer.Store(false)
-		}
-		c.timerMu.Unlock()
-	}
+	c.stopFlushTimer()
 	return c.Conn.Close()
 }
 

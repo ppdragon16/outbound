@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"time"
@@ -93,23 +92,10 @@ func main() {
 		n, err := tc.Read(buf)
 		total += n
 		if err != nil {
-			var nerr net.Error
-			if ok := isTemporary(err, &nerr); ok {
-				continue
-			}
 			fmt.Printf("FAIL read after %d bytes: %v\n", total, err)
 			os.Exit(1)
 		}
 	}
 	fmt.Printf("OK: received %d bytes in %v (%.1f KB/s)\n", total, time.Since(start).Round(time.Millisecond),
 		float64(total)/1024/time.Since(start).Seconds())
-}
-
-func isTemporary(err error, out *net.Error) bool {
-	ne, ok := err.(net.Error)
-	if ok && ne.Timeout() {
-		*out = ne
-		return true
-	}
-	return false
 }

@@ -152,6 +152,13 @@ func (c *gunConn) Read(p []byte) (n int, err error) {
 	if c.ctx.Err() != nil {
 		return 0, io.EOF
 	}
+	// Re-read ctxRead after acquiring muReading so a SetReadDeadline that
+	// raced while waiting for the lock is observed before returning buffered
+	// data or entering the select loop.
+	ctxRead = c.readCtx()
+	if ctxRead.Err() != nil {
+		return 0, os.ErrDeadlineExceeded
+	}
 	if c.buf != nil {
 		n = copy(p, c.buf[c.offset:])
 		c.offset += n
@@ -213,6 +220,7 @@ func (c *gunConn) Write(p []byte) (n int, err error) {
 	if c.ctx.Err() != nil {
 		return 0, io.EOF
 	}
+	ctxWrite = c.writeCtx()
 	if ctxWrite.Err() != nil {
 		return 0, os.ErrDeadlineExceeded
 	}

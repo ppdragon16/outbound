@@ -330,18 +330,9 @@ func stopAndDrain(t *time.Timer) {
 }
 
 func (pc *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	var ap netip.AddrPort
-	switch a := addr.(type) {
-	case *net.UDPAddr:
-		ap = a.AddrPort()
-	case *net.TCPAddr:
-		ap = a.AddrPort()
-	default:
-		udp, err := net.ResolveUDPAddr("udp", addr.String())
-		if err != nil {
-			return 0, fmt.Errorf("masque: target must be a UDP address, got %T", addr)
-		}
-		ap = udp.AddrPort()
+	ap, err := protocol.ToAddrPort(addr)
+	if err != nil {
+		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: %w", err))
 	}
 	return pc.WriteToAddrPort(p, ap)
 }

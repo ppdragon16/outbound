@@ -65,6 +65,16 @@ func (s *Mux) Disconnect() error {
 	return nil
 }
 
+func (s *Mux) Alive() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return false
+	}
+	return s.StatelessDialer.Alive()
+}
+
 func (s *Mux) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp", "udp":

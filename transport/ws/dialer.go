@@ -110,6 +110,9 @@ func NewWs(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	wsPath, wsQuery, _ := strings.Cut(s.Path, "?")
 	wsUrl := url.URL{
 		Scheme:   s.Scheme,
@@ -159,7 +162,7 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		}
 	}
 	ws.tlsClientConfig.NextProtos = ws.alpn
-	if option.TlsFragment {
+	if ws.wssScheme && option.TlsFragment {
 		ws.tlsFragmentation = true
 		minLen, maxLen, err := transportTls.ParseFragmentRange(option.TlsFragmentLength)
 		if err != nil {

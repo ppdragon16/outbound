@@ -42,6 +42,9 @@ type TLSConfig struct {
 
 // NewTls returns a Tls infra.
 func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	t := &Tls{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,

@@ -253,26 +253,22 @@ func ParseSip003Opts(opts string) Sip003Opts {
 	var sip003Opts Sip003Opts
 	fields := strings.Split(opts, ";")
 	for i := range fields {
-		a := strings.Split(fields[i], "=")
-		if len(a) == 1 {
-			// to avoid panic
-			a = append(a, "")
-		}
-		switch a[0] {
+		k, v, _ := strings.Cut(fields[i], "=")
+		switch k {
 		case "tls":
 			sip003Opts.Tls = "tls"
 		case "obfs", "mode":
-			sip003Opts.Obfs = a[1]
+			sip003Opts.Obfs = v
 		case "obfs-path", "obfs-uri", "path":
-			if !strings.HasPrefix(a[1], "/") {
+			if !strings.HasPrefix(v, "/") {
 				// A plugin path without a leading slash must get one prepended:
 				// appending turned "ws" into "ws/" and then reached the plugin
 				// as a single-segment path.
-				a[1] = "/" + a[1]
+				v = "/" + v
 			}
-			sip003Opts.Path = a[1]
+			sip003Opts.Path = v
 		case "obfs-host", "host":
-			sip003Opts.Host = a[1]
+			sip003Opts.Host = v
 		}
 	}
 	return sip003Opts

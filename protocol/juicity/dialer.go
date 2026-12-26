@@ -116,8 +116,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 					DisablePathMTUDiscovery:        false,
 					EnableDatagrams:                false,
 					HandshakeIdleTimeout:           8 * time.Second,
-					CapabilityCallback: capabilityCallback,
-					Versions:           protocol.QuicVersions(header.Flags),
+					CapabilityCallback:             capabilityCallback,
+					Versions:                       protocol.QuicVersions(header.Flags),
 					// InitialCongestionControl is populated per dial attempt on
 					// a cloned quic.Config inside getQuicConn so happy-eyeballs
 					// candidates and reconnects never share one stateful sender.
@@ -155,7 +155,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 				if err != nil {
 					return nil, err
 				}
-				innerAddr, err := C.ResolveUDPAddr(net.JoinHostPort(mdata.Hostname, strconv.Itoa(int(mdata.Port))))
+				innerAddr, err := C.ResolveUDPAddrContext(ctx, net.JoinHostPort(mdata.Hostname, strconv.Itoa(int(mdata.Port))))
 				if err != nil {
 					return nil, err
 				}

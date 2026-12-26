@@ -89,11 +89,13 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 		return nil, fmt.Errorf("shadow-tls: %w", err)
 	}
 
-	_, authorized, serverRandom, handshakeHMAC := stream.Authorized()
+	authorized, serverRandom, handshakeHMAC := stream.Authorized()
 	if serverRandom == nil {
 		return nil, errors.New("shadow-tls: traffic hijacked, no ServerHello")
 	}
-	_ = authorized
+	if !authorized {
+		return nil, errors.New("shadow-tls: traffic hijacked, handshake not authorized")
+	}
 	hmacAdd := hmac.New(sha1.New, []byte(cfg.Password))
 	hmacReset(hmacAdd, serverRandom, 'C')
 	hmacVerify := hmac.New(sha1.New, []byte(cfg.Password))

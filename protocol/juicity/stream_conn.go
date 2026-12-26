@@ -190,6 +190,11 @@ func (c *Conn) CloseWrite() error {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
 
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
+
 	// As documented by the quic-go library, this doesn't actually close the entire stream.
 	// It prevents further writes, which in turn will result in an EOF signal being sent the other side of stream when
 	// reading.

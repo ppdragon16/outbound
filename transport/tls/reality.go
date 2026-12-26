@@ -348,10 +348,10 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		retry := 0
 		retryHybrid := false
 		hybridHello := x.pqHybrid.Load()
 	retryHandshake:
+		retry := 0
 		c, err = x.nextDialer.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)

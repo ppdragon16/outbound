@@ -1,6 +1,7 @@
 package vmess
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/binary"
@@ -20,6 +21,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 // ErrDatagramTooLarge reports a UDP datagram whose sealed frame would not fit
@@ -364,11 +366,17 @@ func (c *Conn) resolveDialTgtAddrPort() (netip.AddrPort, error) {
 	c.dialTgtMu.Lock()
 	defer c.dialTgtMu.Unlock()
 	if !c.dialTgtAddrPort.IsValid() {
-		tgt, err := common.ResolveUDPAddr(c.dialTgt)
-		if err != nil {
-			return netip.AddrPort{}, err
+		if ap, err := netip.ParseAddrPort(c.dialTgt); err == nil {
+			c.dialTgtAddrPort = unmapAddrPort(ap)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), protocol.DatapathResolveTimeout)
+			tgt, err := common.ResolveUDPAddrContext(ctx, c.dialTgt)
+			cancel()
+			if err != nil {
+				return netip.AddrPort{}, err
+			}
+			c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
 		}
-		c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
 	}
 	return c.dialTgtAddrPort, nil
 }

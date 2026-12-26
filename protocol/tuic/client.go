@@ -326,9 +326,10 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 		}
 		go func(stream quic.ReceiveStream) {
 			var assocId uint16
+			var hasAssoc bool
 			var err error
 			defer func() {
-				if err != nil && assocId != 0 {
+				if err != nil && hasAssoc {
 					if val, loaded := t.udpIncomingPacketsMap.LoadAndDelete(assocId); loaded {
 						val.(*Packets).Close()
 					}
@@ -358,6 +359,7 @@ func (t *clientImpl) handleUniStream(quicConn quic.Connection) (err error) {
 				}
 				if t.udp && t.UdpRelayMode == common.QUIC {
 					assocId = packet.ASSOC_ID
+					hasAssoc = true
 					if val, ok := t.udpIncomingPacketsMap.Load(assocId); ok {
 						packets := val.(*Packets)
 						packets.PushBack(packet)
@@ -604,7 +606,7 @@ func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *proto
 	}
 	incomingPackets := NewPackets(cap)
 	for {
-		connId = uint16(fastrand.Intn(0xFFFF))
+		connId = 1 + uint16(fastrand.Intn(0xFFFF))
 		_, loaded := t.udpIncomingPacketsMap.LoadOrStore(connId, incomingPackets)
 		if !loaded {
 			break

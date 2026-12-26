@@ -175,7 +175,7 @@ func (s *Smux) Disconnect() error {
 }
 
 func (s *Smux) Alive() bool {
-	return s.Dialer.Alive()
+	return !s.closed.Load() && s.Dialer != nil && s.Dialer.Alive()
 }
 
 func (s *Smux) maxDialing() int {
@@ -517,6 +517,9 @@ func (s *Smux) replenish() {
 		if s.countSpareLocked() < s.MinSpare {
 			ps.spare = true
 			s.sessions = append(s.sessions, ps)
+			if s.dialCond != nil {
+				s.dialCond.Broadcast()
+			}
 			s.mu.Unlock()
 		} else {
 			// Pool filled while we were dialing — drop the redundant session.
