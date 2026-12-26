@@ -102,7 +102,7 @@ func (s *HTTP) URL() url.URL {
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}
-	if s.Username != "" {
+	if s.Username != "" || s.Password != "" {
 		if s.Password != "" {
 			u.User = url.UserPassword(s.Username, s.Password)
 		} else {

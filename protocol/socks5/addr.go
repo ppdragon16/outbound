@@ -48,25 +48,15 @@ func WriteAddr(addr string, buf bufferWriter) error {
 	return WriteAddrInfo(addressInfo, buf)
 }
 
-// WriteAddrInfo writes address information to buffer
+// WriteAddrInfo writes address information to buffer.
 func WriteAddrInfo(addr *AddressInfo, buf bufferWriter) error {
-	buf.WriteByte(byte(addr.Type))
-	switch addr.Type {
-	case AddressTypeIPv4, AddressTypeIPv6:
-		buf.Write(addr.IP.AsSlice())
-		binary.Write(buf, binary.BigEndian, addr.Port)
-	case AddressTypeDomain:
-		lenDN := len(addr.Hostname)
-		if lenDN > 255 {
-			return fmt.Errorf("domain name too long: %d bytes", lenDN)
-		}
-		buf.WriteByte(uint8(lenDN))
-		buf.WriteString(addr.Hostname)
-		binary.Write(buf, binary.BigEndian, addr.Port)
-	default:
-		return fmt.Errorf("unsupported address type: %v", addr.Type)
+	var tmp [260]byte
+	n, err := WriteAddrInfoInplace(addr, tmp[:])
+	if err != nil {
+		return err
 	}
-	return nil
+	_, err = buf.Write(tmp[:n])
+	return err
 }
 
 // WriteAddrInfoInplace writes address information to the given slice.

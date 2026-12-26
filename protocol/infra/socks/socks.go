@@ -225,9 +225,18 @@ func AppendParseAddr(s string, buf []byte) ([]byte, error) {
 	if err != nil {
 		return buf, err
 	}
+	if host == "" {
+		return buf, fmt.Errorf("empty host in address %q", s)
+	}
+	// Parse port before mutating buf so an error leaves buf untouched.
+	portnum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return buf, err
+	}
 
 	// Parse ip addr.
 	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
 		if addr.Is4() {
 			buf = append(buf, ATypIP4)
 			ip4 := addr.As4()
@@ -246,11 +255,6 @@ func AppendParseAddr(s string, buf []byte) ([]byte, error) {
 		buf = append(buf, host...)
 	}
 
-	// Parse port.
-	portnum, err := strconv.ParseUint(port, 10, 16)
-	if err != nil {
-		return buf, err
-	}
 	// Append port (BigEndian).
 	buf = append(buf, byte(portnum>>8), byte(portnum))
 

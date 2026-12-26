@@ -369,6 +369,9 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 			if ew != nil {
 				return n, ew
 			}
+			if nw != len(buf) {
+				return n, io.ErrShortWrite
+			}
 		} else if ew := s.waitRead(); ew != nil {
 			if ew == io.EOF {
 				return n, nil
@@ -422,6 +425,12 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 					s.tryHalfCloseCleanup()
 				}
 				return n, ew
+			}
+			if nw != len(buf) {
+				if empty {
+					s.tryHalfCloseCleanup()
+				}
+				return n, io.ErrShortWrite
 			}
 
 			// send window update

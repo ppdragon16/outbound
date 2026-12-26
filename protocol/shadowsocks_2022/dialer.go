@@ -51,13 +51,17 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		return nil, fmt.Errorf("shadowsocks 2022: multi-PSK EIH requires an AES cipher")
 	}
 	uPSK := pskList[len(pskList)-1]
-	blockCipherEncrypt, err := conf.NewBlockCipher(pskList[0]) // iPSK0/uPSK
-	if err != nil {
-		return nil, err
-	}
-	blockCipherDecrypt, err := conf.NewBlockCipher(uPSK) // uPSK
-	if err != nil {
-		return nil, err
+	var blockCipherEncrypt, blockCipherDecrypt cipher.Block
+	if conf.NewBlockCipher != nil {
+		var err error
+		blockCipherEncrypt, err = conf.NewBlockCipher(pskList[0]) // iPSK0/uPSK
+		if err != nil {
+			return nil, err
+		}
+		blockCipherDecrypt, err = conf.NewBlockCipher(uPSK) // uPSK
+		if err != nil {
+			return nil, err
+		}
 	}
 	sg, err := shadowsocks.NewRandomSaltGenerator(conf.SaltLen)
 	if err != nil {

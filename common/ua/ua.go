@@ -120,7 +120,7 @@ func isChromiumFamily(id *utls.ClientHelloID) bool {
 		return true
 	}
 	switch strings.ToLower(id.Client) {
-	case "firefox", "safari", "ios":
+	case "firefox", "safari", "ios", "android":
 		return false
 	default:
 		return true
@@ -165,7 +165,12 @@ func clientOf(id *utls.ClientHelloID) string {
 func secChUa(id *utls.ClientHelloID) string {
 	version := ""
 	if id != nil {
-		version, _ = normalizeVersion(id.Version)
+		switch strings.ToLower(id.Client) {
+		case "qq", "360":
+			version = defaultChromeVersion
+		default:
+			version, _ = normalizeVersion(id.Version)
+		}
 	}
 	if version == "" {
 		version = defaultChromeVersion

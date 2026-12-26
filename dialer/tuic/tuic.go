@@ -64,6 +64,9 @@ func NewTuic(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	d := parentDialer
 	var err error
 	var flags protocol.Flags

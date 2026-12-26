@@ -467,7 +467,7 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 			return 0, err
 		}
 	default: // native
-		if len(p) > q.maxUdpRelayPacketSize {
+		if len(p)+PacketOverHead > q.maxUdpRelayPacketSize {
 			fragSize := q.maxUdpRelayPacketSize - PacketOverHead
 			if fragSize > 0 {
 				q.growScratch(PacketOverHead + fragSize)

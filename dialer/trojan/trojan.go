@@ -52,6 +52,9 @@ func NewTrojan(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	var err error
 	if s.Type != "grpc" { // grpc contains tls
 		var alpn string

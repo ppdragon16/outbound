@@ -384,6 +384,10 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				dropHybridKeyShare(uConn.UConn)
 				hello = uConn.HandshakeState.Hello
 			}
+			if len(hello.Raw) < 39+32 {
+				_ = uConn.Close()
+				return nil, fmt.Errorf("REALITY: ClientHello too short (%d bytes)", len(hello.Raw))
+			}
 			hello.SessionId = make([]byte, 32)
 			copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
 			hello.SessionId[0] = Reality_Version_x
@@ -498,9 +502,12 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 						body []byte
 					)
 					if first {
-						req, _ = http.NewRequest("GET", firstURL, nil)
+						req, err = http.NewRequest("GET", firstURL, nil)
 					} else {
-						req, _ = http.NewRequest("GET", string(prefix)+spiderNextPath(paths), nil)
+						req, err = http.NewRequest("GET", string(prefix)+spiderNextPath(paths), nil)
+					}
+					if err != nil {
+						return
 					}
 					// Keep the spider request consistent with the impersonated
 					// fingerprint: a Chrome ClientHello with a non-browser UA
@@ -519,7 +526,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 							break
 						}
 						req.Header.Set("Referer", req.URL.String())
-						body, err = io.ReadAll(resp.Body)
+						body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 						_ = resp.Body.Close()
 						if err != nil {
 							break

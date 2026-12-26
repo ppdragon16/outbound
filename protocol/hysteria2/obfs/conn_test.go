@@ -156,3 +156,55 @@ func TestWrapPacketConnForwardsHop(t *testing.T) {
 type noHopPacketConn struct {
 	net.PacketConn
 }
+
+type hopLikeNonSyscallConn struct {
+	net.PacketConn
+	readBufSet  int
+	writeBufSet int
+}
+
+func (c *hopLikeNonSyscallConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	return c.PacketConn.(*net.UDPConn).ReadFromUDPAddrPort(p)
+}
+func (c *hopLikeNonSyscallConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (int, error) {
+	return c.PacketConn.(*net.UDPConn).WriteToUDPAddrPort(p, ap)
+}
+func (c *hopLikeNonSyscallConn) SetReadBuffer(n int) error  { c.readBufSet = n; return nil }
+func (c *hopLikeNonSyscallConn) SetWriteBuffer(n int) error { c.writeBufSet = n; return nil }
+
+func TestWrapPacketConnNonSyscallKeepsAddrPortAndBufferSizing(t *testing.T) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	inner0, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner0.Close()
+
+	inner := &hopLikeNonSyscallConn{PacketConn: inner0}
+	wrapped, err := WrapPacketConnSalamander(inner, []byte("test-psk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opc, ok := wrapped.(interface {
+		ReadFromAddrPort([]byte) (int, netip.AddrPort, error)
+		WriteToAddrPort([]byte, netip.AddrPort) (int, error)
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	})
+	if !ok {
+		t.Fatalf("non-SyscallConn wrapper %T lost AddrPort/buffer sizing", wrapped)
+	}
+	_ = opc.SetReadBuffer(1 << 20)
+	_ = opc.SetWriteBuffer(2 << 20)
+	if inner.readBufSet != 1<<20 || inner.writeBufSet != 2<<20 {
+		t.Fatalf("buffer sizing not forwarded: read=%d write=%d", inner.readBufSet, inner.writeBufSet)
+	}
+	payload := []byte("hop-salamander")
+	if _, err := opc.WriteToAddrPort(payload, peer.LocalAddr().(*net.UDPAddr).AddrPort()); err != nil {
+		t.Fatal(err)
+	}
+}

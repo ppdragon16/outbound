@@ -184,7 +184,6 @@ func (st *stream) closeRemote() {
 }
 
 func (st *stream) terminate() {
-	st.clearReadTimer()
 	st.readMu.Lock()
 	if st.readErr == nil {
 		st.readErr = net.ErrClosed
@@ -193,6 +192,7 @@ func (st *stream) terminate() {
 	st.drainQueue()
 	st.readCond.Broadcast()
 	st.readMu.Unlock()
+	st.clearReadTimer()
 }
 
 func (st *stream) clearReadTimer() {

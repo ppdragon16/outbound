@@ -90,7 +90,7 @@ func (s *Socks) ExportToURL() string {
 	var user *url.Userinfo
 	if s.Password != "" {
 		user = url.UserPassword(s.Username, s.Password)
-	} else {
+	} else if s.Username != "" {
 		user = url.User(s.Username)
 	}
 	u := url.URL{

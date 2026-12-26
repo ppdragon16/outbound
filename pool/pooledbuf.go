@@ -124,6 +124,7 @@ func (b *PooledBuffer) ReadFromN(r io.Reader, n int) error {
 		return nil
 	}
 	m := b.grow(needs + minRead)
+	b.buf = b.buf[:m]
 	remaining := needs
 	c := cap(b.buf)
 	copied := 0
@@ -132,6 +133,10 @@ func (b *PooledBuffer) ReadFromN(r io.Reader, n int) error {
 		if nn > 0 {
 			copied += nn
 			remaining -= nn
+		}
+		if remaining <= 0 {
+			b.buf = b.buf[:m+copied]
+			return nil
 		}
 		if err != nil {
 			b.buf = b.buf[:m+copied]

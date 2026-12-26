@@ -52,6 +52,9 @@ func NewShadowsocksFromLink(link string) (dialer.Dialer, *dialer.Property, error
 }
 
 func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	var err error
 	switch s.Plugin.Name {
 	case "simple-obfs":
@@ -157,14 +160,25 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		if err != nil {
 			return nil, false
 		}
-		username := u.User.String()
-		username, _ = common.Base64UrlDecode(username)
-		arr := strings.SplitN(username, ":", 2)
-		if len(arr) != 2 {
+		if u.User == nil {
 			return nil, false
 		}
-		cipher := arr[0]
-		password := arr[1]
+		var cipher, password string
+		if pwd, hasPwd := u.User.Password(); hasPwd {
+			cipher = u.User.Username()
+			password = pwd
+		} else {
+			user := u.User.Username()
+			decoded, derr := common.Base64UrlDecode(user)
+			if derr != nil {
+				decoded, _ = common.Base64StdDecode(user)
+			}
+			var okCut bool
+			cipher, password, okCut = strings.Cut(decoded, ":")
+			if !okCut {
+				return nil, false
+			}
+		}
 		var sip003 Sip003
 		plugin := u.Query().Get("plugin")
 		if len(plugin) > 0 {
@@ -307,9 +321,14 @@ func (s *Shadowsocks) ExportToURL() string {
 		Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Fragment: s.Name,
 	}
+	q := url.Values{}
 	if s.Plugin.Name != "" {
-		q := u.Query()
 		q.Set("plugin", s.Plugin.String())
+	}
+	if s.Multiplex {
+		q.Set("multiplex", "1")
+	}
+	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}
 	return u.String()

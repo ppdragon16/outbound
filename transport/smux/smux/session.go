@@ -150,6 +150,7 @@ type Session struct {
 	chShaperPending  chan struct{}
 	chShaperConsumed chan struct{}
 	shaperDone       chan struct{}
+	sendDone         chan struct{}
 }
 
 func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
@@ -173,6 +174,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		chShaperPending:    make(chan struct{}, 1),
 		chShaperConsumed:   make(chan struct{}, 1),
 		shaperDone:         make(chan struct{}),
+		sendDone:           make(chan struct{}),
 		sq:                 NewShaperQueue(),
 		die:                make(chan struct{}),
 	}
@@ -232,13 +234,17 @@ func (s *Session) OpenStream() (*Stream, error) {
 	s.streamLock.Unlock()
 
 	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
+		var recycled int
 		s.streamLock.Lock()
 		if cur, ok := s.streams[sid]; ok && cur == stream {
 			delete(s.streams, sid)
 			stream.sessionClose()
-			_ = stream.recycleTokens()
+			recycled = stream.recycleTokens()
 		}
 		s.streamLock.Unlock()
+		if recycled > 0 {
+			s.returnTokens(recycled)
+		}
 		return nil, err
 	}
 
@@ -690,6 +696,21 @@ func (s *Session) notifyShaperConsumed() {
 	}
 }
 
+// drainShaper recycles any owned buffers left in s.shaper after shutdown.
+// Safe to call concurrently: each queued request is received at most once.
+func (s *Session) drainShaper() {
+	for {
+		select {
+		case req := <-s.shaper:
+			if req.ownedBuf != nil {
+				pool.PutBuffer(req.ownedBuf)
+			}
+		default:
+			return
+		}
+	}
+}
+
 // sendLoop sends frames over the underlying connection
 func (s *Session) sendLoop() {
 	var n int
@@ -729,17 +750,11 @@ func (s *Session) sendLoop() {
 				pool.PutBuffer(req.ownedBuf)
 			}
 		}
-		// Final sweep of s.shaper for any sender that raced shaperLoop's exit.
-		for {
-			select {
-			case req := <-s.shaper:
-				if req.ownedBuf != nil {
-					pool.PutBuffer(req.ownedBuf)
-				}
-			default:
-				return
-			}
-		}
+		// Close sendDone BEFORE the final sweep so any sender that races
+		// s.shaper <- req past shutdown either gets drained here or observes
+		// sendDone closed and drains s.shaper itself (Dekker ordering).
+		close(s.sendDone)
+		s.drainShaper()
 	}()
 
 EVENT_LOOP:
@@ -838,6 +853,7 @@ EVENT_LOOP:
 						frame[1] = request.frame.cmd
 						binary.LittleEndian.PutUint16(frame[2:], uint16(len(request.frame.data)))
 						binary.LittleEndian.PutUint32(frame[4:], request.frame.sid)
+						copy(frame[headerSize:], request.frame.data)
 					}
 					off += frameLen
 				}
@@ -917,6 +933,14 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	}
 	select {
 	case s.shaper <- req:
+		if s.IsClosed() {
+			select {
+			case <-s.sendDone:
+				s.drainShaper()
+				return 0, io.ErrClosedPipe
+			default:
+			}
+		}
 	case <-s.die:
 		if ownedBuf != nil {
 			pool.PutBuffer(ownedBuf)
@@ -1042,6 +1066,14 @@ func (s *Session) writeFrameWithDynamicDeadline(
 		}
 		select {
 		case s.shaper <- req:
+			if s.IsClosed() {
+				select {
+				case <-s.sendDone:
+					s.drainShaper()
+					return 0, false, io.ErrClosedPipe
+				default:
+				}
+			}
 			goto waitResult
 		case <-wakeup:
 			continue

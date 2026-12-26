@@ -69,9 +69,9 @@ func ForRxBytesPerSecWithRTT(rx uint64, rtt time.Duration) Windows {
 			MaxConn:       DefaultMaxConn,
 		}
 	}
-	bdp := int64(float64(rx) * rtt.Seconds())
-	maxStream := uint64(clamp(bdp, minMaxStream, DefaultMaxStream))
-	maxConn := uint64(clamp(2*bdp, minMaxConn, DefaultMaxConn))
+	bdp := float64(rx) * rtt.Seconds()
+	maxStream := uint64(min(max(bdp, float64(minMaxStream)), float64(DefaultMaxStream)))
+	maxConn := uint64(min(max(2*bdp, float64(minMaxConn)), float64(DefaultMaxConn)))
 	if maxConn < maxStream {
 		maxConn = maxStream
 	}
@@ -81,14 +81,4 @@ func ForRxBytesPerSecWithRTT(rx uint64, rtt time.Duration) Windows {
 		InitialConn:   min(DefaultInitialConn, maxConn),
 		MaxConn:       maxConn,
 	}
-}
-
-func clamp(v, lo, hi int64) int64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

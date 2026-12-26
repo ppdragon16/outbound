@@ -2,6 +2,7 @@ package pool
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 )
@@ -202,5 +203,27 @@ func TestPooledBufferWriteTo(t *testing.T) {
 	}
 	if b.Len() != 0 {
 		t.Fatalf("buffer not reset after WriteTo: Len = %d", b.Len())
+	}
+}
+
+type eofWithDataReader struct {
+	data []byte
+}
+
+func (r *eofWithDataReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, io.EOF
+}
+
+func TestPooledBufferReadFromNExactEOF(t *testing.T) {
+	b := NewPooledBuffer()
+	defer b.Reset()
+	r := &eofWithDataReader{data: []byte("12345")}
+	if err := b.ReadFromN(r, 5); err != nil {
+		t.Fatalf("ReadFromN returned %v on exact-length EOF, want nil", err)
+	}
+	if string(b.Bytes()) != "12345" {
+		t.Fatalf("Bytes = %q, want %q", b.Bytes(), "12345")
 	}
 }

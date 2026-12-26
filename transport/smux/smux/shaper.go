@@ -39,10 +39,21 @@ type streamQueue struct {
 	dataOff int
 }
 
+func compactQueue(s []writeRequest, off int) ([]writeRequest, int) {
+	if off >= 64 && off*2 >= len(s) {
+		n := copy(s, s[off:])
+		clear(s[n:])
+		return s[:n], 0
+	}
+	return s, off
+}
+
 func (q *streamQueue) push(req writeRequest) {
 	if req.class == CLSCTRL {
+		q.ctrl, q.ctrlOff = compactQueue(q.ctrl, q.ctrlOff)
 		q.ctrl = append(q.ctrl, req)
 	} else {
+		q.data, q.dataOff = compactQueue(q.data, q.dataOff)
 		q.data = append(q.data, req)
 	}
 }
@@ -52,12 +63,20 @@ func (q *streamQueue) pop() (writeRequest, bool) {
 		req := q.ctrl[q.ctrlOff]
 		q.ctrl[q.ctrlOff] = writeRequest{}
 		q.ctrlOff++
+		if q.ctrlOff == len(q.ctrl) {
+			q.ctrl = q.ctrl[:0]
+			q.ctrlOff = 0
+		}
 		return req, true
 	}
 	if q.dataOff < len(q.data) {
 		req := q.data[q.dataOff]
 		q.data[q.dataOff] = writeRequest{}
 		q.dataOff++
+		if q.dataOff == len(q.data) {
+			q.data = q.data[:0]
+			q.dataOff = 0
+		}
 		return req, true
 	}
 	return writeRequest{}, false
@@ -153,8 +172,10 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 		if q.empty() {
 			delete(sq.streams, q.sid)
 			sq.rr[idx] = nil // tombstone
-			q.reset()
-			streamQueuePool.Put(q)
+			if cap(q.data) <= 256 && cap(q.ctrl) <= 64 {
+				q.reset()
+				streamQueuePool.Put(q)
+			}
 		}
 		return req, true
 	}

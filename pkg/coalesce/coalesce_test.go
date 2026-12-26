@@ -258,3 +258,18 @@ func (c *halfCloseConn) CloseWrite() error {
 	c.halfClosed = true
 	return nil
 }
+
+func (c *halfCloseConn) Close() error { return nil }
+
+func TestCoalesceWriteAfterCloseReturnsErrClosed(t *testing.T) {
+	co := New(&halfCloseConn{})
+	if err := co.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := co.Write([]byte("after-close")); err != net.ErrClosed {
+		t.Fatalf("Write after Close err = %v, want net.ErrClosed", err)
+	}
+	if co.Pending() != 0 {
+		t.Fatalf("Pending after rejected write = %d, want 0", co.Pending())
+	}
+}

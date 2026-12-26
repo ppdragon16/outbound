@@ -104,7 +104,7 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 			return v, false
 		}
 		pswd, _ := common.Base64UrlDecode(pre[5])
-		add, _ := common.Base64UrlDecode(pre[0])
+		add := strings.TrimSuffix(strings.TrimPrefix(pre[0], "["), "]")
 		remarks, _ := common.Base64UrlDecode(q.Get("remarks"))
 		protoparam, _ := common.Base64UrlDecode(q.Get("protoparam"))
 		obfsparam, _ := common.Base64UrlDecode(q.Get("obfsparam"))

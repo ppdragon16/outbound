@@ -395,11 +395,11 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 		s.mu.Unlock()
 		return
 	}
-	if s.findSession(ps) < 0 {
+	if s.findSession(ps) < 0 || ps.IsStreamIDFull() {
 		// Taken out of the pool earlier (an OpenStream error, or pruned by the
-		// getSession scan) but its residual streams were still draining. They are
-		// now gone, so close it instead of recycling a session that is no longer
-		// in the pool.
+		// getSession scan) or its stream IDs are exhausted. Residual streams are
+		// now gone, so remove and close it instead of recycling it.
+		s.removeSessionLocked(ps)
 		s.mu.Unlock()
 		ps.Close()
 		return
@@ -564,9 +564,14 @@ func (s *Smux) removeSessionLocked(ps *pooledSession) {
 // the link stayed up) never triggers OnIdle, so nothing else would close it —
 // do it here when it is demonstrably empty.
 func (s *Smux) failOpenStream(ps *pooledSession) {
-	s.removeSession(ps)
-	s.releaseReservation(ps)
-	if ps.NumStreams() == 0 {
+	s.mu.Lock()
+	s.removeSessionLocked(ps)
+	if ps.reserved > 0 {
+		ps.reserved--
+	}
+	shouldClose := ps.reserved == 0 && ps.NumStreams() == 0
+	s.mu.Unlock()
+	if shouldClose {
 		ps.Close()
 	}
 }

@@ -67,25 +67,40 @@ func (c *Client) TLSServerName() string {
 	return c.config.TLSConfig.ServerName
 }
 
-// openStream wraps the stream with QStream, which handles Close() properly
+// openStreamWithAddrs opens a QUIC stream and captures the underlying
+// connection's local/remote addresses atomically with the stream open,
+// avoiding races if c.conn is replaced or closed before DialConn finishes.
+func (c *Client) openStreamWithAddrs(ctx context.Context) (*utils.QStream, net.Addr, net.Addr, error) {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
+		return nil, nil, nil, net.ErrClosed
+	}
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return &utils.QStream{Stream: stream}, conn.LocalAddr(), conn.RemoteAddr(), nil
+}
+
+// OpenStream wraps the stream with QStream, which handles Close() properly.
 func (c *Client) OpenStream(ctx context.Context) (*utils.QStream, error) {
+	stream, _, _, err := c.openStreamWithAddrs(ctx)
+	return stream, err
+}
+
+func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.Time) (net.Conn, error) {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
 	if conn == nil {
 		return nil, net.ErrClosed
 	}
-	if conn == nil {
-		return nil, net.ErrClosed
-	}
-	stream, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &utils.QStream{Stream: stream}, nil
+	return c.dialConn(stream, addr, dialDeadline, conn.LocalAddr(), conn.RemoteAddr())
 }
 
-func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.Time) (net.Conn, error) {
+func (c *Client) dialConn(stream *utils.QStream, addr string, dialDeadline time.Time, localAddr, remoteAddr net.Addr) (net.Conn, error) {
 	if !dialDeadline.IsZero() {
 		_ = stream.SetDeadline(dialDeadline)
 	}
@@ -93,12 +108,6 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 	err := protocol.WriteTCPRequest(stream, addr)
 	if err != nil {
 		return nil, err
-	}
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-	if conn == nil {
-		return nil, net.ErrClosed
 	}
 	if c.config.FastOpen {
 		// Don't wait for the response when fast open is enabled.
@@ -108,8 +117,8 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 		// deadlines.
 		return &tcpConn{
 			Orig:             stream,
-			PseudoLocalAddr:  conn.LocalAddr(),
-			PseudoRemoteAddr: conn.RemoteAddr(),
+			PseudoLocalAddr:  localAddr,
+			PseudoRemoteAddr: remoteAddr,
 			Established:      false,
 			dialDeadline:     dialDeadline,
 		}, nil
@@ -127,8 +136,8 @@ func (c *Client) DialConn(stream *utils.QStream, addr string, dialDeadline time.
 	}
 	return &tcpConn{
 		Orig:             stream,
-		PseudoLocalAddr:  conn.LocalAddr(),
-		PseudoRemoteAddr: conn.RemoteAddr(),
+		PseudoLocalAddr:  localAddr,
+		PseudoRemoteAddr: remoteAddr,
 		Established:      true,
 	}, nil
 }
@@ -149,11 +158,11 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	dialDeadline, _ := ctx.Deadline()
 	switch network {
 	case "tcp":
-		stream, err := c.OpenStream(ctx)
+		stream, localAddr, remoteAddr, err := c.openStreamWithAddrs(ctx)
 		if err != nil {
 			return nil, err
 		}
-		conn, err := c.DialConn(stream, address, dialDeadline)
+		conn, err := c.dialConn(stream, address, dialDeadline, localAddr, remoteAddr)
 		if err != nil {
 			stream.Close()
 			return nil, err

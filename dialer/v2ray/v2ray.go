@@ -26,6 +26,8 @@ import (
 	"github.com/daeuniverse/outbound/transport/ws"
 )
 
+var vmessLegacyRe = regexp.MustCompile(`.*:(.+)@(.+):(\d+)`)
+
 func init() {
 	dialer.FromLinkRegister("vmess", NewV2Ray)
 	dialer.FromLinkRegister("vless", NewV2Ray)
@@ -95,6 +97,9 @@ func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	d := nextDialer
 	var err error
 	switch s.Protocol {
@@ -350,7 +355,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		Ps:            u.Fragment,
 		Add:           u.Hostname(),
 		Port:          FlexibleString(u.Port()),
-		ID:            u.User.String(),
+		ID:            u.User.Username(),
 		Net:           u.Query().Get("type"),
 		Type:          u.Query().Get("headerType"),
 		Host:          u.Query().Get("host"),
@@ -398,7 +403,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 	if data.TLS == "" {
 		data.TLS = "none"
 	}
-	if data.Type == "mkcp" || data.Type == "kcp" {
+	if strings.EqualFold(data.Net, "mkcp") || strings.EqualFold(data.Net, "kcp") {
 		data.Path = u.Query().Get("seed")
 	}
 	return data, nil
@@ -406,10 +411,14 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 
 func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 	var info V2Ray
+	body, hasPrefix := strings.CutPrefix(vmess, "vmess://")
+	if !hasPrefix {
+		return nil, fmt.Errorf("%w: unrecognized vmess address", dialer.InvalidParameterErr)
+	}
 	// perform base64 decoding and unmarshal to VmessInfo
-	raw, err := common.Base64StdDecode(vmess[8:])
+	raw, err := common.Base64StdDecode(body)
 	if err != nil {
-		raw, err = common.Base64UrlDecode(vmess[8:])
+		raw, err = common.Base64UrlDecode(body)
 	}
 	if err != nil {
 		// not in json format, try to resolve as vmess://BASE64(Security:ID@Add:Port)?remarks=Ps&obfsParam=Host&Path=Path&obfs=Net&tls=TLS
@@ -418,13 +427,12 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 		if err != nil {
 			return
 		}
-		re := regexp.MustCompile(`.*:(.+)@(.+):(\d+)`)
-		s, _, _ := strings.Cut(vmess[8:], "?")
+		s, _, _ := strings.Cut(body, "?")
 		s, err = common.Base64StdDecode(s)
 		if err != nil {
 			s, _ = common.Base64UrlDecode(s)
 		}
-		subMatch := re.FindStringSubmatch(s)
+		subMatch := vmessLegacyRe.FindStringSubmatch(s)
 		if subMatch == nil {
 			err = fmt.Errorf("unrecognized vmess address")
 			return
@@ -513,7 +521,7 @@ func (s *V2Ray) ExportToURL() string {
 		var query = make(url.Values)
 		common.SetValue(&query, "type", s.Net)
 		common.SetValue(&query, "security", s.TLS)
-		switch s.Net {
+		switch strings.ToLower(s.Net) {
 		case "websocket", "ws", "http", "h2", "httpupgrade":
 			common.SetValue(&query, "path", s.Path)
 			common.SetValue(&query, "host", s.Host)

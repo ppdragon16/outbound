@@ -58,6 +58,9 @@ func NewJuicity(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	d := parentDialer
 	var err error
 	tlsConfig := &utls.Config{

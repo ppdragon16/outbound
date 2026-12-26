@@ -191,7 +191,7 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // The returned addr must be valid on success — quic-go treats an invalid one
 // as "fast path unsupported" and re-reads the socket via ReadFrom, silently
 // dropping the packet.
-func (c *obfsPacketConnUDP) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
+func (c *obfsPacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
 	apc, ok := c.Conn.(interface {
 		ReadFromAddrPort([]byte) (int, netip.AddrPort, error)
 	})
@@ -262,7 +262,7 @@ func (c *obfsPacketConn) writeBuffer(n int) []byte {
 
 // WriteToAddrPort forwards the AddrPort-flavored write through the obfuscation
 // layer so wrapper-wrapped conns satisfy the full PacketConnAddrPort shape.
-func (c *obfsPacketConnUDP) WriteToAddrPort(p []byte, addr netip.AddrPort) (n int, err error) {
+func (c *obfsPacketConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (n int, err error) {
 	if apc, ok := c.Conn.(interface {
 		WriteToAddrPort([]byte, netip.AddrPort) (int, error)
 	}); ok {
@@ -315,15 +315,21 @@ func (c *obfsPacketConn) SetWriteDeadline(t time.Time) error {
 	return c.Conn.SetWriteDeadline(t)
 }
 
+func (c *obfsPacketConn) SetReadBuffer(bytes int) error {
+	if sc, ok := c.Conn.(interface{ SetReadBuffer(int) error }); ok {
+		return sc.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (c *obfsPacketConn) SetWriteBuffer(bytes int) error {
+	if sc, ok := c.Conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return sc.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
 // UDP-specific methods below
-
-func (c *obfsPacketConnUDP) SetReadBuffer(bytes int) error {
-	return c.UDPConn.SetReadBuffer(bytes)
-}
-
-func (c *obfsPacketConnUDP) SetWriteBuffer(bytes int) error {
-	return c.UDPConn.SetWriteBuffer(bytes)
-}
 
 func (c *obfsPacketConnUDP) SyscallConn() (syscall.RawConn, error) {
 	return c.UDPConn.SyscallConn()

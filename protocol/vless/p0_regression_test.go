@@ -233,3 +233,29 @@ func TestConnWriteToTCPHeaderErrorPersists(t *testing.T) {
 		t.Fatal("WriteTo must not delegate to c.Conn when VLESS header parsing fails")
 	}
 }
+
+func TestConnWriteToUDPDomainAddrAndClosed(t *testing.T) {
+	inner := &memConn{r: bytes.NewBuffer(nil), w: bytes.NewBuffer(nil)}
+	c, err := NewConn(inner, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     53,
+			},
+			Network: "udp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	n, err := c.WriteTo([]byte("hello"), netproxy.NewAddr("udp", "dns.google:53"))
+	if err != nil || n != 5 {
+		t.Fatalf("WriteTo(domain) = (%d, %v), want (5, nil)", n, err)
+	}
+	_ = c.Close()
+	if _, err := c.WriteTo([]byte("after"), netproxy.NewAddr("udp", "dns.google:53")); err != net.ErrClosed {
+		t.Fatalf("WriteTo after Close err = %v, want net.ErrClosed", err)
+	}
+}

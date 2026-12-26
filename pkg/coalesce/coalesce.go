@@ -43,6 +43,7 @@ type Conn struct {
 	mu        sync.Mutex
 	buf       []byte
 	lastBurst int
+	closed    bool
 
 	pending atomic.Int32
 	wdNano  atomic.Int64 // write deadline as unix nanoseconds; 0 = none
@@ -64,6 +65,10 @@ func New(c net.Conn) *Conn {
 // requires.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
 	need := len(c.buf) + len(p)
 	if need > cap(c.buf) {
 		allocSize := need
@@ -201,6 +206,7 @@ func (c *Conn) Close() error {
 	// buffer from going to the pool while a writer still holds it.
 	err := c.Conn.Close()
 	c.mu.Lock()
+	c.closed = true
 	c.release()
 	c.mu.Unlock()
 	return err

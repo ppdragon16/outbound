@@ -56,6 +56,9 @@ func NewHysteria2(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
 	var flags protocol.Flags
 	if s.QuicV2 {
 		flags |= protocol.Flags_Quic_PreferV2
@@ -211,11 +214,12 @@ func (s *Hysteria2) ExportToURL() string {
 	t := url.URL{
 		Scheme:   "hysteria2",
 		Host:     s.Server,
-		User:     url.User(s.User),
 		Fragment: s.Name,
 	}
 	if s.Password != "" {
 		t.User = url.UserPassword(s.User, s.Password)
+	} else if s.User != "" {
+		t.User = url.User(s.User)
 	}
 	q := t.Query()
 	if s.Insecure {
