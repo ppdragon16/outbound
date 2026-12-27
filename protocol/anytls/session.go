@@ -43,20 +43,18 @@ type session struct {
 	activeStreams atomic.Int32
 	streamLock    sync.RWMutex
 
-	padding     *atomic.Pointer[paddingFactory]
+	padding     atomic.Pointer[paddingFactory]
 	sendPadding bool
 	pktCounter  atomic.Uint32
 
-	seq             uint64
-	sid             atomic.Uint32
-	closed          atomic.Bool
-	writeBroken     atomic.Bool
-	writeErr        error // guarded by connLock; first write/flush error that set writeBroken
-	closeStreamChan chan uint32
-	doneCh          chan struct{}
-
-	heartbeatInterval time.Duration
-	idleSince         time.Time
+	seq         uint64
+	sid         atomic.Uint32
+	closed      atomic.Bool
+	writeBroken atomic.Bool
+	writeErr    error // guarded by connLock; first write/flush error that set writeBroken
+	onIdle      func(*session)
+	onClose     func(*session)
+	idleSince   time.Time
 
 	// dialLatency is the TCP+TLS handshake duration measured when this
 	// session was created. Used to prefer faster sessions during pool
@@ -64,18 +62,15 @@ type session struct {
 	dialLatency time.Duration
 }
 
+var heartRequestFrame = [headerOverHeadSize]byte{cmdHeartRequest}
+
 func newSession(conn net.Conn, seq uint64) *session {
-	padding := &atomic.Pointer[paddingFactory]{}
-	padding.Store(DefaultPaddingFactory.Load())
 	s := &session{
-		conn:            conn,
-		streams:         map[uint32]*stream{},
-		padding:         padding,
-		seq:             seq,
-		closeStreamChan: make(chan uint32, 1),
-		doneCh:          make(chan struct{}),
-		sendPadding:     true,
+		conn:        conn,
+		seq:         seq,
+		sendPadding: true,
 	}
+	s.padding.Store(DefaultPaddingFactory.Load())
 	return s
 }
 
@@ -105,13 +100,16 @@ func (s *session) newStreamAddr(tgtAddr []byte) (*stream, error) {
 	// Register the stream before emitting SYN+PSH so an immediate peer reply
 	// (e.g. cmdSYNACK/cmdPSH/cmdFIN) processed by run() cannot race ahead of
 	// registration and be silently dropped.
-	stream := newStream(s, sid)
+	st := newStream(s, sid)
 	s.streamLock.Lock()
 	if s.closed.Load() {
 		s.streamLock.Unlock()
 		return nil, net.ErrClosed
 	}
-	s.streams[sid] = stream
+	if s.streams == nil {
+		s.streams = make(map[uint32]*stream)
+	}
+	s.streams[sid] = st
 	s.activeStreams.Add(1)
 	s.streamLock.Unlock()
 
@@ -120,7 +118,7 @@ func (s *session) newStreamAddr(tgtAddr []byte) (*stream, error) {
 		return nil, err
 	}
 
-	return stream, nil
+	return st, nil
 }
 
 // writeInitialStreamFrames batches cmdSettings (once, for whichever stream
@@ -210,12 +208,8 @@ func (s *session) removeStream(sid uint32) {
 	if s.closed.Load() {
 		return
 	}
-	// Never hold streamLock across this send: manageSession acquires d.mu
-	// while consuming closeStreamChan, and Close() unblocks us via doneCh
-	// without closing closeStreamChan.
-	select {
-	case s.closeStreamChan <- sid:
-	case <-s.doneCh:
+	if remaining == 0 && s.onIdle != nil {
+		s.onIdle(s)
 	}
 }
 
@@ -338,47 +332,43 @@ func (s *session) run() error {
 // is still alive. It returns nil if the write succeeds.
 func (s *session) Probe() error {
 	// The probe write carries its OWN deadline and overrides whatever write
-	// deadline is on the conn. It must never CLEAR one: the heartbeat fires
-	// every tick, often while a checked-out session's relay is mid-transport
-	// — clearing the READ deadline disarmed the relay reader's idle timeout
-	// (the production goroutine leak), and clearing the WRITE deadline
-	// turned a queued writer's bounded timeout into an infinite block.
-	// Overriding with a fresh future deadline keeps every in-flight write
-	// bounded; the deadline lingers afterwards until the next write's own
-	// deadline overrides it (writeConnWithDeadline no longer defer-clears).
-	frame := newFrame(cmdHeartRequest, 0)
-	_, err := writeFrameWithDeadline(s, frame, time.Now().Add(frameWriteTimeout))
+	// deadline is on the conn. writeConnWithDeadline restores the caller's
+	// tracked write deadline before releasing connLock.
+	_, err := s.writeConnWithDeadline(heartRequestFrame[:], time.Now().Add(frameWriteTimeout))
 	return err
 }
 
-// startHeartbeat launches a periodic heartbeat goroutine that sends
-// cmdHeartRequest frames to keep the session alive and detect dead
-// connections early.
-func (s *session) startHeartbeat() {
-	if s.heartbeatInterval <= 0 {
-		return
+// probeIfIdle sends a heartbeat frame only if the session is not currently
+// holding connLock for an active write. A busy writer already proves liveness
+// and avoids blocking the shared Dialer heartbeatLoop on data-plane I/O.
+func (s *session) probeIfIdle() error {
+	if s.closed.Load() {
+		return net.ErrClosed
 	}
-	go func() {
-		ticker := time.NewTicker(s.heartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.doneCh:
-				return
-			case <-ticker.C:
-				if s.Closed() {
-					return
-				}
-				// No timeout special-case: Probe carries its own deadline, so
-				// a timeout is a genuinely stalled connection (or one whose
-				// conn died under us) — not a stale-deadline artifact to wipe.
-				if err := s.Probe(); err != nil {
-					s.Close()
-					return
-				}
-			}
-		}
+	if !s.connLock.TryLock() {
+		return nil
+	}
+	defer s.connLock.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	deadline := time.Now().Add(frameWriteTimeout)
+	s.writeDeadlineMu.Lock()
+	s.activeWriteDeadline = deadline
+	if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		s.activeWriteDeadline = time.Time{}
+		s.writeDeadlineMu.Unlock()
+		return err
+	}
+	s.writeDeadlineMu.Unlock()
+	defer func() {
+		s.writeDeadlineMu.Lock()
+		s.activeWriteDeadline = time.Time{}
+		_ = s.conn.SetWriteDeadline(s.userWriteDeadline)
+		s.writeDeadlineMu.Unlock()
 	}()
+	_, err := s.writeConnAndFlushLocked(heartRequestFrame[:])
+	return err
 }
 
 // ActiveStreams returns the number of currently open streams on this session.
@@ -388,16 +378,16 @@ func (s *session) ActiveStreams() int {
 
 func (s *session) Close() error {
 	if s.closed.CompareAndSwap(false, true) {
-		// Unblock any manageSession / removeStream goroutines before taking
-		// streamLock so teardown cannot deadlock.
-		close(s.doneCh)
 		s.streamLock.Lock()
 		for i := range s.streams {
 			s.streams[i].terminate()
 		}
-		s.streams = make(map[uint32]*stream)
+		clear(s.streams)
 		s.activeStreams.Store(0)
 		s.streamLock.Unlock()
+		if s.onClose != nil {
+			s.onClose(s)
+		}
 		// No coalescer Flush here: the underlying path may be dead, and a
 		// deadline-less Flush would block the raw socket Write until the
 		// TCP retransmission timeout (~15min) — this is teardown, not

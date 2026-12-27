@@ -60,6 +60,7 @@ func TestSessionRunSYNACKErrorDoesNotBlockOnStreamWriteMu(t *testing.T) {
 	sess := newSession(c1, 1)
 	st := newStream(sess, 1)
 	sess.streamLock.Lock()
+	sess.streams = make(map[uint32]*stream)
 	sess.streams[1] = st
 	sess.streamLock.Unlock()
 

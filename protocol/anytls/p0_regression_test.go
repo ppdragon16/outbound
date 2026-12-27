@@ -51,11 +51,13 @@ func TestDisconnectAndCleanupNoDeadlockWithRemoveStream(t *testing.T) {
 			for seq := uint64(1); seq <= 8; seq++ {
 				s := newSession(nopConn{}, seq)
 				s.idleSince = time.Now().Add(-time.Minute)
+				s.onIdle = d.returnSessionToPool
+				s.onClose = d.onSessionClose
+				s.streams = make(map[uint32]*stream)
 				d.mu.Lock()
 				d.sessions[seq] = s
 				d.idleSessions[seq] = s
 				d.mu.Unlock()
-				go d.manageSession(s, seq)
 
 				// Register multiple streams and concurrently remove them.
 				for sid := uint32(1); sid <= 4; sid++ {

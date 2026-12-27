@@ -41,6 +41,7 @@ type Dialer struct {
 	idleSessionCheckInterval time.Duration
 	idleSessionTimeout       time.Duration
 	minIdleSession           int
+	maxIdleSession           int
 
 	// sessionAsConn switches TCP dialing to the session-as-conn fast path
 	// (session.newDirectConn): the checked-out session is handed to the
@@ -137,6 +138,9 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	}
 
 	go d.idleCleanupLoop()
+	if d.heartbeatInterval > 0 {
+		go d.heartbeatLoop()
+	}
 
 	return d, nil
 }
@@ -312,45 +316,29 @@ func (d *Dialer) getSession(ctx context.Context) (*session, error) {
 }
 
 // createSession dials a new TCP+TLS connection to the proxy, performs the
-// anytls key exchange, and starts the session's background goroutines.
-// In session-as-conn mode the dispatch loop (run) is not started: the
-// checked-out session's TCP stream is consumed inline by sessionConn.Read.
+// anytls key exchange, and starts the dispatch loop when not in
+// session-as-conn mode.
 func (d *Dialer) createSession(ctx context.Context) (*session, error) {
 	s, err := d.dialNewSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	d.startSession(s, !d.sessionAsConn)
+	s.onIdle = d.returnSessionToPool
+	if !d.sessionAsConn {
+		go s.run()
+	}
 	return s, nil
 }
 
 // createSessionWithRun is createSession with the dispatch loop forced on,
 // for the dedicated UDP session in session-as-conn mode. That session never
-// returns to the idle pool: its stream-close notifications are drained, so
-// closing one packetStream does not hand a run()-backed session to the
-// session-as-conn pool.
+// returns to the idle pool (onIdle stays nil).
 func (d *Dialer) createSessionWithRun(ctx context.Context) (*session, error) {
 	s, err := d.dialNewSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		for {
-			select {
-			case <-s.closeStreamChan:
-			case <-s.doneCh:
-				// The session is dead. manageSession would drop it from
-				// d.sessions here; do the same so a replaced UDP session does
-				// not linger in the map.
-				d.mu.Lock()
-				delete(d.sessions, s.seq)
-				d.mu.Unlock()
-				return
-			}
-		}
-	}()
 	go s.run()
-	s.startHeartbeat()
 	return s, nil
 }
 
@@ -414,7 +402,7 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	seq := d.sessionCounter.Add(1)
 	s := newSession(tlsConn, seq)
 	s.flusher = co
-	s.heartbeatInterval = d.heartbeatInterval
+	s.onClose = d.onSessionClose
 	s.idleSince = time.Now()
 	s.dialLatency = time.Since(start)
 	// Report the new session's handshake time (TCP connect + TLS handshake +
@@ -433,28 +421,26 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	return s, nil
 }
 
-// startSession launches the background goroutines. withRun=false leaves the
-// TCP stream unconsumed so a sessionConn can read it inline.
-func (d *Dialer) startSession(s *session, withRun bool) {
-	go d.manageSession(s, s.seq)
-	if withRun {
-		go s.run()
+func (d *Dialer) maxIdleSessionsLocked() int {
+	if d.minIdleSession <= 0 {
+		return 0
 	}
-	s.startHeartbeat()
+	if d.maxIdleSession > 0 {
+		return max(d.maxIdleSession, d.minIdleSession)
+	}
+	return d.minIdleSession * 2
 }
 
 // maybeReplenish triggers async session creation when the idle pool drops
 // below half of minIdleSession. Only one replenisher runs at a time;
 // subsequent calls while a replenisher is already running are no-ops.
 func (d *Dialer) maybeReplenish() {
-	if d.minIdleSession <= 0 {
-		return
-	}
 	d.mu.Lock()
+	minIdle := d.minIdleSession
 	idleCount := len(d.idleSessions)
 	d.mu.Unlock()
 
-	if idleCount >= d.minIdleSession/2 {
+	if minIdle <= 0 || idleCount >= minIdle/2 {
 		return
 	}
 	if d.replenishing.CompareAndSwap(false, true) {
@@ -475,9 +461,10 @@ func (d *Dialer) replenish() {
 
 		d.mu.Lock()
 		idleCount := len(d.idleSessions)
+		minIdle := d.minIdleSession
 		d.mu.Unlock()
 
-		if idleCount >= d.minIdleSession {
+		if minIdle <= 0 || idleCount >= minIdle {
 			return
 		}
 
@@ -490,54 +477,139 @@ func (d *Dialer) replenish() {
 			return
 		}
 
+		closeSelf := false
 		d.mu.Lock()
-		// If the dialer was disconnected between createSession and now,
-		// close the session instead of leaking it into a dead pool.
-		if d.ctx.Err() != nil {
-			d.mu.Unlock()
-			s.Close()
-			return
+		// If the dialer was disconnected, the session closed/removed, or the
+		// idle pool already hit its cap, close the extra session outside d.mu.
+		if d.ctx.Err() != nil || s.closed.Load() {
+			closeSelf = true
+		} else if _, exists := d.sessions[s.seq]; !exists {
+			closeSelf = true
+		} else if maxIdle := d.maxIdleSessionsLocked(); maxIdle <= 0 || len(d.idleSessions) >= maxIdle {
+			closeSelf = true
+		} else {
+			s.idleSince = time.Now()
+			d.idleSessions[s.seq] = s
 		}
-		s.idleSince = time.Now()
-		d.idleSessions[s.seq] = s
 		d.mu.Unlock()
+		if closeSelf {
+			_ = s.Close()
+			if d.ctx.Err() != nil {
+				return
+			}
+		}
 	}
 }
 
-// manageSession returns the session to the idle pool each time a stream
-// closes, and removes it from the pool when the session dies (signaled by
-// doneCh being closed). The loop correctly handles session reuse across
-// multiple streams without risking AB-BA deadlocks with removeStream/Disconnect.
-func (d *Dialer) manageSession(s *session, seq uint64) {
+func (d *Dialer) onSessionClose(s *session) {
+	d.mu.Lock()
+	delete(d.idleSessions, s.seq)
+	delete(d.sessions, s.seq)
+	d.mu.Unlock()
+}
+
+// returnSessionToPool returns an idle session to d.idleSessions when its last
+// stream closes, enforcing the idle pool cap (evicting the slowest idle session
+// when full) so burst spikes do not retain excess TLS sessions and FDs.
+func (d *Dialer) returnSessionToPool(s *session) {
+	if s.closed.Load() || s.writeBroken.Load() {
+		_ = s.Close()
+		return
+	}
+	if s.ActiveStreams() > 0 {
+		return
+	}
+
+	var closeSelf bool
+	var evicted *session
+
+	d.mu.Lock()
+	if d.ctx.Err() != nil || s.closed.Load() || s.writeBroken.Load() {
+		delete(d.idleSessions, s.seq)
+		closeSelf = true
+	} else if _, exists := d.sessions[s.seq]; !exists {
+		delete(d.idleSessions, s.seq)
+		closeSelf = true
+	} else if s.ActiveStreams() > 0 {
+		// Another stream opened concurrently; leave active.
+	} else if maxIdle := d.maxIdleSessionsLocked(); maxIdle <= 0 {
+		delete(d.idleSessions, s.seq)
+		closeSelf = true
+	} else if _, alreadyIdle := d.idleSessions[s.seq]; alreadyIdle {
+		s.idleSince = time.Now()
+	} else if len(d.idleSessions) >= maxIdle {
+		var worst *session
+		var worstSeq uint64
+		for seq, cur := range d.idleSessions {
+			if cur.closed.Load() {
+				delete(d.idleSessions, seq)
+				continue
+			}
+			if cur.ActiveStreams() > 0 {
+				continue
+			}
+			if worst == nil || cur.dialLatency > worst.dialLatency {
+				worst = cur
+				worstSeq = seq
+			}
+		}
+		if len(d.idleSessions) < maxIdle {
+			s.idleSince = time.Now()
+			d.idleSessions[s.seq] = s
+		} else if worst != nil && s.dialLatency < worst.dialLatency {
+			delete(d.idleSessions, worstSeq)
+			evicted = worst
+			s.idleSince = time.Now()
+			d.idleSessions[s.seq] = s
+		} else {
+			closeSelf = true
+		}
+	} else {
+		s.idleSince = time.Now()
+		d.idleSessions[s.seq] = s
+	}
+	d.mu.Unlock()
+
+	if closeSelf {
+		_ = s.Close()
+	}
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+}
+
+// heartbeatLoop runs a single periodic heartbeat ticker per Dialer, probing
+// idle sessions without spawning one goroutine + ticker per session.
+func (d *Dialer) heartbeatLoop() {
+	ticker := time.NewTicker(d.heartbeatInterval)
+	defer ticker.Stop()
+	var snapshot []*session
 	for {
 		select {
-		case <-s.closeStreamChan:
-			if s.closed.Load() || s.writeBroken.Load() {
-				s.Close()
-				goto dead
-			}
-			if d.minIdleSession <= 0 {
-				// Idle pool disabled: close the session as soon as it goes
-				// idle instead of pooling it.
-				s.Close()
-				goto dead
-			}
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
 			d.mu.Lock()
-			if d.ctx.Err() == nil && !s.closed.Load() && !s.writeBroken.Load() {
-				s.idleSince = time.Now()
-				d.idleSessions[seq] = s
+			for _, s := range d.sessions {
+				snapshot = append(snapshot, s)
 			}
 			d.mu.Unlock()
-		case <-s.doneCh:
-			goto dead
+			for _, s := range snapshot {
+				if d.ctx.Err() != nil {
+					clear(snapshot)
+					return
+				}
+				if s.Closed() {
+					continue
+				}
+				if err := s.probeIfIdle(); err != nil {
+					_ = s.Close()
+				}
+			}
+			clear(snapshot)
+			snapshot = snapshot[:0]
 		}
 	}
-dead:
-	// doneCh was closed → session is dead, clean up.
-	d.mu.Lock()
-	delete(d.idleSessions, seq)
-	delete(d.sessions, seq)
-	d.mu.Unlock()
 }
 
 // idleCleanupLoop periodically scans the idle session pool and closes

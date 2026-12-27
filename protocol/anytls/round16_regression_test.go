@@ -42,6 +42,7 @@ func TestSessionWriteBrokenRejectsSubsequentWritesAndClosesMultiplexed(t *testin
 	// Attach a multiplexed stream so activeStreams > 0 triggers teardown.
 	st := newStream(s, 1)
 	s.streamLock.Lock()
+	s.streams = make(map[uint32]*stream)
 	s.streams[1] = st
 	s.activeStreams.Store(1)
 	s.streamLock.Unlock()
