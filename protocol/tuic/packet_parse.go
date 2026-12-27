@@ -34,8 +34,11 @@ func readPacketFromMessageZeroCopy(msg []byte, releaseFn func([]byte)) (*Packet,
 	size := binary.BigEndian.Uint16(msg[off:])
 	off += 2
 
-	addr, n, err := readAddressFromSlice(msg[off:])
+	p := getPacket()
+	n, err := readAddressIntoSlice(msg[off:], &p.ADDR)
 	if err != nil {
+		p.ADDR.reset()
+		packetPool.Put(p)
 		return nil, err
 	}
 	off += n
@@ -43,9 +46,8 @@ func readPacketFromMessageZeroCopy(msg []byte, releaseFn func([]byte)) (*Packet,
 	var data []byte
 	if size > 0 {
 		if len(msg[off:]) < int(size) {
-			// Release the pooled Address before returning the error.
-			addr.reset()
-			addressPool.Put(addr)
+			p.ADDR.reset()
+			packetPool.Put(p)
 			return nil, fmt.Errorf("tuic: data truncated: need %d have %d", size, len(msg[off:]))
 		}
 		if releaseFn != nil {
@@ -56,14 +58,12 @@ func readPacketFromMessageZeroCopy(msg []byte, releaseFn func([]byte)) (*Packet,
 		}
 	}
 
-	p := getPacket()
 	p.CommandHead = CommandHead{VER: ver, TYPE: PacketType}
 	p.ASSOC_ID = assocId
 	p.PKT_ID = pktId
 	p.FRAG_TOTAL = fragTotal
 	p.FRAG_ID = fragId
 	p.SIZE = size
-	p.ADDR = addr
 	p.DATA = data
 	if releaseFn != nil {
 		p.dataFromPool = false
@@ -77,26 +77,23 @@ func readPacketFromMessageZeroCopy(msg []byte, releaseFn func([]byte)) (*Packet,
 	return p, nil
 }
 
-// readAddressFromSlice parses an Address directly from a byte slice,
-// returning the Address, the number of bytes consumed, and any error.
+// readAddressIntoSlice parses an Address directly from a byte slice into a.
 // Avoids the BufferedReader interface and io.ReadFull overhead.
-// The returned *Address is obtained from addressPool.
-func readAddressFromSlice(msg []byte) (*Address, int, error) {
+func readAddressIntoSlice(msg []byte, a *Address) (int, error) {
 	if len(msg) < 1 {
-		return nil, 0, fmt.Errorf("tuic: address type byte missing")
+		return 0, fmt.Errorf("tuic: address type byte missing")
 	}
 	typ := msg[0]
 	off := 1
 
-	a := getAddress()
 	a.TYPE = typ
 
 	switch typ {
 	case AtypIPv4:
 		const addrLen = net.IPv4len
 		if len(msg[off:]) < addrLen+2 {
-			addressPool.Put(a)
-			return nil, 0, fmt.Errorf("tuic: ipv4 address too short")
+			a.reset()
+			return 0, fmt.Errorf("tuic: ipv4 address too short")
 		}
 		copy(a.buf[:], msg[off:off+addrLen])
 		a.ADDR = a.buf[:addrLen]
@@ -104,21 +101,21 @@ func readAddressFromSlice(msg []byte) (*Address, int, error) {
 	case AtypIPv6:
 		const addrLen = net.IPv6len
 		if len(msg[off:]) < addrLen+2 {
-			addressPool.Put(a)
-			return nil, 0, fmt.Errorf("tuic: ipv6 address too short")
+			a.reset()
+			return 0, fmt.Errorf("tuic: ipv6 address too short")
 		}
 		copy(a.buf[:], msg[off:off+addrLen])
 		a.ADDR = a.buf[:addrLen]
 		off += addrLen
 	case AtypDomainName:
 		if len(msg[off:]) < 1 {
-			addressPool.Put(a)
-			return nil, 0, fmt.Errorf("tuic: domain length byte missing")
+			a.reset()
+			return 0, fmt.Errorf("tuic: domain length byte missing")
 		}
 		addrLen := int(msg[off])
 		if len(msg[off:]) < 1+addrLen+2 {
-			addressPool.Put(a)
-			return nil, 0, fmt.Errorf("tuic: domain address too short")
+			a.reset()
+			return 0, fmt.Errorf("tuic: domain address too short")
 		}
 		a.ADDR = make([]byte, 1+addrLen)
 		a.ADDR[0] = byte(addrLen)
@@ -126,16 +123,16 @@ func readAddressFromSlice(msg []byte) (*Address, int, error) {
 		off += 1 + addrLen
 	case AtypNone:
 		// Address type None: no ADDR, no PORT (used on non-first fragments).
-		return a, off, nil
+		return off, nil
 	default:
-		addressPool.Put(a)
-		return nil, 0, fmt.Errorf("tuic: unknown address type: %#x", typ)
+		a.reset()
+		return 0, fmt.Errorf("tuic: unknown address type: %#x", typ)
 	}
 	if len(msg[off:]) < 2 {
-		addressPool.Put(a)
-		return nil, 0, fmt.Errorf("tuic: address port missing")
+		a.reset()
+		return 0, fmt.Errorf("tuic: address port missing")
 	}
 	a.PORT = binary.BigEndian.Uint16(msg[off:])
 	off += 2
-	return a, off, nil
+	return off, nil
 }

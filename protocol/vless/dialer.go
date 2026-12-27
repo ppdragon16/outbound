@@ -10,6 +10,7 @@ import (
 	"github.com/daeuniverse/outbound/protocol/vless/encryption"
 	"github.com/daeuniverse/outbound/protocol/vless/vision"
 	"github.com/daeuniverse/outbound/protocol/vmess"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -27,6 +28,7 @@ type Dialer struct {
 	xudp         bool
 	tcpMux       bool
 	key          []byte
+	addonsBytes  []byte
 	encClient    *encryption.ClientInstance
 }
 
@@ -69,6 +71,14 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 	}
 
+	var addonsBytes []byte
+	if flowStr != "" {
+		addonsBytes, err = proto.Marshal(&Addons{Flow: flowStr})
+		if err != nil {
+			return nil, fmt.Errorf("marshal vless addons: %w", err)
+		}
+	}
+
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
@@ -78,6 +88,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		xudp:         flowStr == XRV,
 		tcpMux:       header.Flags&protocol.Flags_VLess_TcpMux != 0,
 		key:          id,
+		addonsBytes:  addonsBytes,
 		encClient:    encClient,
 	}, nil
 }
@@ -114,14 +125,14 @@ func (d *Dialer) dialVLESS(ctx context.Context, network, addr string, mux bool) 
 	}
 	conn = encConn
 
-	vConn, err := NewConnContext(ctx, conn, Metadata{
+	vConn, err := newConnContextWithAddons(ctx, conn, Metadata{
 		Metadata: vmess.Metadata{
 			Metadata: mdata,
 			Network:  network,
 		},
 		Flow: d.flow,
 		Mux:  mux,
-	}, d.key)
+	}, d.key, d.addonsBytes)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

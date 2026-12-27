@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
@@ -17,10 +19,36 @@ import (
 
 type PacketConn struct {
 	net.Conn
-	readMu sync.Mutex
+	readMu     sync.Mutex
+	udpReader  *iout.AdaptiveReader
+	readClosed atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
 	// Embedded header buffer avoids stack-array escape through io.ReadFull.
 	// Max Header: ATYP(1) + IPv6(16) + Port(2) + Len(2) + CRLF(2) = 23 bytes.
 	headerStack [32]byte
+}
+
+func (c *PacketConn) getUDPReaderLocked() *iout.AdaptiveReader {
+	if c.udpReader == nil {
+		c.udpReader = iout.NewAdaptiveReader(c.Conn)
+	}
+	return c.udpReader
+}
+
+func (c *PacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.readClosed.Store(true)
+		c.closeErr = c.Conn.Close()
+		if c.readMu.TryLock() {
+			if c.udpReader != nil {
+				c.udpReader.Release()
+				c.udpReader = nil
+			}
+			c.readMu.Unlock()
+		}
+	})
+	return c.closeErr
 }
 
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
@@ -48,10 +76,17 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 
 func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		if c.readClosed.Load() && c.udpReader != nil {
+			c.udpReader.Release()
+			c.udpReader = nil
+		}
+		c.readMu.Unlock()
+	}()
+	r := c.getUDPReaderLocked()
 	// Minimum header length is 11 bytes (IPv4: ATYP(1) + IPv4(4) + Port(2) + Len(2) + CRLF(2)).
 	// Read 11 bytes in a single io.ReadFull; IPv6 reads the remaining 12 bytes.
-	if _, err := io.ReadFull(c.Conn, c.headerStack[:11]); err != nil {
+	if _, err := io.ReadFull(r, c.headerStack[:11]); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 
@@ -62,7 +97,7 @@ func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		addrLen = 4
 	case byte(socks5.AddressTypeIPv6):
 		addrLen = 16
-		if _, err := io.ReadFull(c.Conn, c.headerStack[11:23]); err != nil {
+		if _, err := io.ReadFull(r, c.headerStack[11:23]); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
 	default:
@@ -92,12 +127,12 @@ func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 		// Drain the payload so the stream stays aligned for the next
 		// datagram, then report the drop through the datagram-dropped
 		// contract instead of leaving the connection unreadable.
-		if _, discardErr := io.CopyN(io.Discard, c.Conn, int64(payloadLen)); discardErr != nil {
+		if _, discardErr := io.CopyN(io.Discard, r, int64(payloadLen)); discardErr != nil {
 			return 0, ap, discardErr
 		}
 		return 0, ap, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
-	n, err := io.ReadFull(c.Conn, b[:payloadLen])
+	n, err := io.ReadFull(r, b[:payloadLen])
 	return n, ap, err
 }
 

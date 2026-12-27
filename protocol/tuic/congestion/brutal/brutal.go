@@ -235,7 +235,7 @@ func (b *BrutalSender) TimeUntilSend(bytesInFlight congestion.ByteCount) time.Ti
 func (b *BrutalSender) HasPacingBudget(now time.Time) bool {
 	b.refreshRateAt(now)
 	b.hasPacerNow = true
-	ok := b.pacer.Budget(now) >= b.maxDatagramSize
+	ok := b.pacer.HasBudget(now, b.maxDatagramSize)
 	b.hasPacerNow = false
 	return ok
 }

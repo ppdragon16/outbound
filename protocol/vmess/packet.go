@@ -70,16 +70,10 @@ func (c *Conn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
 			return 0, netproxy.DatagramDropped(errors.New("vmess: invalid UDP destination address"))
 		}
 		ap = netip.AddrPortFrom(addr, ap.Port())
+		var prefixBuf [24]byte
 		packetAddrLen := AddrPortToPacketAddrLength(ap)
-		buf := pool.GetBuffer(packetAddrLen + len(p))
-		defer pool.PutBuffer(buf)
-
-		PutPacketAddrFromAddrPort(buf, ap)
-		copy(buf[packetAddrLen:], p)
-		if _, err := c.write(buf); err != nil {
-			return 0, err
-		}
-		return len(p), nil
+		PutPacketAddrFromAddrPort(prefixBuf[:packetAddrLen], ap)
+		return c.writePacketWithPrefix(prefixBuf[:packetAddrLen], p)
 	}
 
 	return c.write(p)

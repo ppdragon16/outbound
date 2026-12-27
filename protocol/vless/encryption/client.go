@@ -89,8 +89,24 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 
 	ivAndRealysLength := 16 + i.RelaysLength
 	pfsKeyExchangeLength := 18 + 1184 + 32 + 16
-	paddingLength, paddingLens, paddingGaps := CreatPadding(i.PaddingLens, i.PaddingGaps)
-	clientHello := make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+	use0RTT := false
+	if i.Seconds > 0 {
+		i.RWLock.RLock()
+		use0RTT = time.Now().Before(i.Expire)
+		i.RWLock.RUnlock()
+	}
+	var (
+		clientHello   []byte
+		paddingLength int
+		paddingLens   []int
+		paddingGaps   []time.Duration
+	)
+	if use0RTT {
+		clientHello = make([]byte, ivAndRealysLength+18+32)
+	} else {
+		paddingLength, paddingLens, paddingGaps = CreatPadding(i.PaddingLens, i.PaddingGaps)
+		clientHello = make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+	}
 
 	iv := clientHello[:16]
 	crand.Read(iv)
@@ -145,6 +161,13 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 			return c, nil
 		}
 		i.RWLock.RUnlock()
+	}
+	if use0RTT {
+		// Ticket expired between the early check and the seal; grow for full 1-RTT.
+		paddingLength, paddingLens, paddingGaps = CreatPadding(i.PaddingLens, i.PaddingGaps)
+		fullHello := make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+		copy(fullHello[:ivAndRealysLength], clientHello[:ivAndRealysLength])
+		clientHello = fullHello
 	}
 
 	pfsKeyExchange := clientHello[ivAndRealysLength : ivAndRealysLength+pfsKeyExchangeLength]

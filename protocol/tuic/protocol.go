@@ -126,15 +126,6 @@ func getPacket() *Packet {
 	return p
 }
 
-var addressPool = sync.Pool{
-	New: func() any { return &Address{} },
-}
-
-// getAddress retrieves an *Address from the pool.
-func getAddress() *Address {
-	return addressPool.Get().(*Address)
-}
-
 type Packet struct {
 	CommandHead
 	ASSOC_ID   uint16
@@ -142,7 +133,7 @@ type Packet struct {
 	FRAG_TOTAL uint8
 	FRAG_ID    uint8
 	SIZE       uint16
-	ADDR       *Address
+	ADDR       Address
 	DATA       []byte
 
 	dataFromPool bool
@@ -173,7 +164,7 @@ func (p *Packet) releaseData() {
 	p.DATA = nil
 }
 
-// Release returns the Packet's DATA, Address, and the Packet itself to their
+// Release returns the Packet's DATA and the Packet itself to their
 // respective pools. It is safe to call multiple times (idempotent).
 func (p *Packet) Release() {
 	if p == nil || p.released {
@@ -181,11 +172,7 @@ func (p *Packet) Release() {
 	}
 	p.released = true
 	p.releaseData()
-	if p.ADDR != nil {
-		p.ADDR.reset()
-		addressPool.Put(p.ADDR)
-		p.ADDR = nil
-	}
+	p.ADDR.reset()
 	p.CommandHead = CommandHead{}
 	packetPool.Put(p)
 }
@@ -204,8 +191,10 @@ func ReadPacketWithHead(head *CommandHead, reader BufferedReader) (c *Packet, er
 	fragID := hdr[5]
 	size := binary.BigEndian.Uint16(hdr[6:8])
 
-	addr, err := ReadAddress(reader)
-	if err != nil {
+	p := getPacket()
+	if err = readAddressInto(reader, &p.ADDR); err != nil {
+		p.ADDR.reset()
+		packetPool.Put(p)
 		return nil, err
 	}
 
@@ -214,22 +203,18 @@ func ReadPacketWithHead(head *CommandHead, reader BufferedReader) (c *Packet, er
 		data = pool.GetBuffer(int(size))
 		if _, err = io.ReadFull(reader, data); err != nil {
 			pool.PutBuffer(data)
-			if addr != nil {
-				addr.reset()
-				addressPool.Put(addr)
-			}
+			p.ADDR.reset()
+			packetPool.Put(p)
 			return nil, err
 		}
 	}
 
-	p := getPacket()
 	p.CommandHead = *head
 	p.ASSOC_ID = assocID
 	p.PKT_ID = pktID
 	p.FRAG_TOTAL = fragTotal
 	p.FRAG_ID = fragID
 	p.SIZE = size
-	p.ADDR = addr
 	p.DATA = data
 	p.dataFromPool = size > 0
 	p.datagramBuf = nil
@@ -286,57 +271,57 @@ func (a *Address) reset() {
 }
 
 func ReadAddress(reader BufferedReader) (c *Address, err error) {
-	a := getAddress()
+	a := new(Address)
+	if err = readAddressInto(reader, a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func readAddressInto(reader BufferedReader, a *Address) (err error) {
 	a.TYPE, err = reader.ReadByte()
 	if err != nil {
-		addressPool.Put(a)
-		return nil, err
+		return err
 	}
 	switch a.TYPE {
 	case AtypIPv4:
 		a.ADDR = a.buf[:net.IPv4len]
 		if _, err = io.ReadFull(reader, a.ADDR); err != nil {
 			a.reset()
-			addressPool.Put(a)
-			return nil, err
+			return err
 		}
 	case AtypIPv6:
 		a.ADDR = a.buf[:net.IPv6len]
 		if _, err = io.ReadFull(reader, a.ADDR); err != nil {
 			a.reset()
-			addressPool.Put(a)
-			return nil, err
+			return err
 		}
 	case AtypDomainName:
 		var addrLen byte
 		addrLen, err = reader.ReadByte()
 		if err != nil {
 			a.reset()
-			addressPool.Put(a)
-			return nil, err
+			return err
 		}
 		a.ADDR = make([]byte, int(addrLen)+1)
 		a.ADDR[0] = addrLen
 		if _, err = io.ReadFull(reader, a.ADDR[1:]); err != nil {
 			a.reset()
-			addressPool.Put(a)
-			return nil, err
+			return err
 		}
 	case AtypNone:
-		return a, nil
+		return nil
 	default:
 		a.reset()
-		addressPool.Put(a)
-		return nil, fmt.Errorf("tuic: unknown address type: %#x", a.TYPE)
+		return fmt.Errorf("tuic: unknown address type: %#x", a.TYPE)
 	}
 	var portBuf [2]byte
 	if _, err = io.ReadFull(reader, portBuf[:]); err != nil {
 		a.reset()
-		addressPool.Put(a)
-		return nil, err
+		return err
 	}
 	a.PORT = binary.BigEndian.Uint16(portBuf[:])
-	return a, nil
+	return nil
 }
 
 const (

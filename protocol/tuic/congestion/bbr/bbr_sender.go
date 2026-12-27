@@ -269,7 +269,7 @@ func (b *bbrSender) TimeUntilSend(bytesInFlight congestion.ByteCount) time.Time 
 
 // HasPacingBudget implements the SendAlgorithm interface.
 func (b *bbrSender) HasPacingBudget(now time.Time) bool {
-	return b.pacer.Budget(now) >= b.maxDatagramSize
+	return b.pacer.HasBudget(now, b.maxDatagramSize)
 }
 
 // OnPacketSent implements the SendAlgorithm interface.

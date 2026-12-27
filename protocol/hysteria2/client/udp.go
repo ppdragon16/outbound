@@ -217,14 +217,77 @@ func (u *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	return u.WriteToAddrPort(b, ap)
 }
 
+type datagramPrefixSender interface {
+	SendDatagramWithPrefix(prefix, p []byte) error
+}
+
+func (u *udpConn) sendMessage(msg protocol.UDPMessage) error {
+	if ps, ok := u.conn.(datagramPrefixSender); ok {
+		var hdr [80]byte
+		if hdrLen := msg.SerializeHeader(hdr[:]); hdrLen > 0 {
+			err := ps.SendDatagramWithPrefix(hdr[:hdrLen], msg.Data)
+			if errors.Is(err, quic.ErrDatagramQueueFullTimeout) {
+				u.retireStalledConnection()
+			}
+			return err
+		}
+	}
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	if u.ctx.Err() != nil {
+		return io.ErrClosedPipe
+	}
+	if len(u.writeScratch) < protocol.MaxUDPSize {
+		if u.writeScratch != nil {
+			pool.PutBuffer(u.writeScratch)
+		}
+		u.writeScratch = pool.GetBuffer(protocol.MaxUDPSize)
+	}
+	return u.WritePacket(u.writeScratch, msg)
+}
+
+func (u *udpConn) sendFragmented(msg protocol.UDPMessage, maxLen int) error {
+	hdrLen := msg.HeaderSize()
+	if maxLen <= hdrLen {
+		return netproxy.DatagramDropped(oops.Wrapf(errors.New("datagram max size smaller than header"), "failed to fragment datagram"))
+	}
+	chunkMax := maxLen - hdrLen
+	data := msg.Data
+	fragCount := (len(data) + chunkMax - 1) / chunkMax
+	if fragCount > 255 {
+		return netproxy.DatagramDropped(oops.Wrapf(errors.New("too many fragments"), "failed to fragment datagram"))
+	}
+	msg.FragCount = uint8(fragCount)
+	for i := range fragCount {
+		start := i * chunkMax
+		end := min(start+chunkMax, len(data))
+		fMsg := msg
+		fMsg.FragID = uint8(i)
+		fMsg.Data = data[start:end]
+		err := u.sendMessage(fMsg)
+		if err != nil {
+			if i == 0 {
+				if errTooLarge2, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok && int(errTooLarge2.MaxDataLen) < maxLen {
+					retryMsg := msg
+					retryMsg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+					return u.sendFragmented(retryMsg, int(errTooLarge2.MaxDataLen))
+				}
+			}
+			if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+				return netproxy.DatagramDropped(oops.Wrapf(err, "failed to send fragment"))
+			}
+			return oops.Wrapf(err, "failed to send fragment")
+		}
+	}
+	return nil
+}
+
 func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error) {
 	addr := ap.Addr().Unmap()
 	if !addr.IsValid() {
 		return 0, netproxy.DatagramDropped(errors.New("hysteria2: invalid UDP destination address"))
 	}
 	ap = netip.AddrPortFrom(addr, ap.Port())
-	// Try no frag first. msg is a stack value: the whole serialize/fragment
-	// chain takes UDPMessage by value (read-only), so it never escapes.
 	msg := protocol.UDPMessage{
 		SessionID: u.ID,
 		PacketID:  0,
@@ -232,6 +295,23 @@ func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 		FragCount: 1,
 		AddrPort:  ap,
 		Data:      b,
+	}
+	if _, ok := u.conn.(datagramPrefixSender); ok {
+		if u.ctx.Err() != nil {
+			return 0, io.ErrClosedPipe
+		}
+		err = u.sendMessage(msg)
+		if errTooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+			msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+			if ferr := u.sendFragmented(msg, int(errTooLarge.MaxDataLen)); ferr != nil {
+				return 0, ferr
+			}
+			return len(b), nil
+		}
+		if err != nil {
+			return 0, oops.Wrapf(err, "failed to SendDatagram")
+		}
+		return len(b), nil
 	}
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()

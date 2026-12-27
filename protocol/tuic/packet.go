@@ -318,7 +318,7 @@ func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrP
 					return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
 				}
 				var ok bool
-				if ap, ok = tuicAddrToAddrPort(packet.ADDR); !ok {
+				if ap, ok = tuicAddrToAddrPort(&packet.ADDR); !ok {
 					packet.Release()
 					return 0, netip.AddrPort{}, netproxy.DatagramDropped(errors.New("tuic: invalid UDP source address"))
 				}
@@ -479,6 +479,20 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 					q.growScratch(PacketOverHead + newFragSize)
 					err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, newFragSize)
 				}
+				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
+					err = netproxy.DatagramDropped(err)
+				}
+			}
+			if err != nil {
+				return 0, err
+			}
+		} else if ps, ok := q.quicConn.(datagramPrefixSender); ok {
+			var hdrBuf [32]byte
+			hdr := writePacketHeaderInto(hdrBuf[:], q.connId, pktId, 1, 0, uint16(len(p)), ap)
+			err = ps.SendDatagramWithPrefix(hdr, p)
+			if tooLarge, ok := err.(*quic.DatagramTooLargeError); ok {
+				fragSize := int(tooLarge.MaxDataLen) - PacketOverHead
+				err = fragWriteNativeInto(q.quicConn, nil, q.connId, pktId, ap, p, fragSize)
 				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
 					err = netproxy.DatagramDropped(err)
 				}

@@ -53,7 +53,9 @@ type Conn struct {
 	writeInitErr    error
 	metadata        Metadata
 	cmdKey          []byte
+	authIDBlock     cipher.Block
 	dialTgt         string
+	dialTgtResolved atomic.Bool
 	dialTgtMu       sync.Mutex
 	dialTgtAddrPort netip.AddrPort // lazy resolve, guarded by dialTgtMu
 
@@ -91,14 +93,19 @@ type Conn struct {
 }
 
 func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c *Conn, err error) {
+	return newConnWithAuthBlock(conn, metadata, dialTgt, cmdKey, nil)
+}
+
+func newConnWithAuthBlock(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte, authIDBlock cipher.Block) (c *Conn, err error) {
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
 	key := make([]byte, len(cmdKey))
 	copy(key, cmdKey)
 	c = &Conn{
-		Conn:     conn,
-		metadata: metadata,
-		cmdKey:   key,
-		dialTgt:  dialTgt,
+		Conn:        conn,
+		metadata:    metadata,
+		cmdKey:      key,
+		authIDBlock: authIDBlock,
+		dialTgt:     dialTgt,
 	}
 	if metadata.IsClient {
 		if err = c.WriteReqHeader(); err != nil {
@@ -300,6 +307,48 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	return n, nil
 }
 
+// writePacketWithPrefix seals prefix+p into one pooled buffer and writes it in
+// a single WriteFull call (eliminating the extra PacketAddr staging buffer).
+func (c *Conn) writePacketWithPrefix(prefix, p []byte) (int, error) {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	if c.writeBroken {
+		return 0, c.writeErr
+	}
+	if c.metadata.IsClient {
+		if err := c.WriteReqHeader(); err != nil {
+			return 0, err
+		}
+	}
+	plainLen := len(prefix) + len(p)
+	overhead := c.writeBodyCipher.Overhead()
+	maxPad := int(c.writePaddingGenerator.MaxPaddingLen())
+	if plainLen+overhead+maxPad > math.MaxUint16 {
+		return 0, fmt.Errorf("%w (%d bytes sealed): %w",
+			ErrDatagramTooLarge, plainLen, netproxy.DatagramDropped(io.ErrShortBuffer))
+	}
+	sizeSize := int(c.writeChunkSizeParser.SizeBytes())
+	encryptedSize := plainLen + overhead
+	paddingSize := int(c.writePaddingGenerator.NextPaddingLen())
+	totalLen := sizeSize + encryptedSize + paddingSize
+	buf := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(buf)
+
+	copy(buf[sizeSize:], prefix)
+	copy(buf[sizeSize+len(prefix):], p)
+	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), buf[:totalLen])
+	c.writeBodyCipher.Seal(buf[sizeSize:sizeSize], c.writeNonce.next(), buf[sizeSize:sizeSize+plainLen], nil)
+	if paddingSize > 0 {
+		fastrand.Read(buf[totalLen-paddingSize : totalLen])
+	}
+	if _, err := iout.WriteFull(c.Conn, buf[:totalLen]); err != nil {
+		c.writeBroken = true
+		c.writeErr = err
+		return 0, err
+	}
+	return len(p), nil
+}
+
 // writePacket simply seal every buffer of mb and write.
 func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 	// A UDP datagram rides in a single chunk whose length field is 16 bits
@@ -356,7 +405,7 @@ func (c *Conn) WriteReqHeader() (err error) {
 		}
 
 		var header []byte
-		if header, err = EncryptReqHeaderFromPool(instructionData, c.cmdKey); err != nil {
+		if header, err = encryptReqHeaderFromPoolWithBlock(instructionData, c.cmdKey, c.authIDBlock); err != nil {
 			return
 		}
 		defer pool.PutBuffer(header)
@@ -375,6 +424,9 @@ func (c *Conn) WriteReqHeader() (err error) {
 }
 
 func (c *Conn) resolveDialTgtAddrPort() (netip.AddrPort, error) {
+	if c.dialTgtResolved.Load() {
+		return c.dialTgtAddrPort, nil
+	}
 	c.dialTgtMu.Lock()
 	defer c.dialTgtMu.Unlock()
 	if !c.dialTgtAddrPort.IsValid() {
@@ -389,6 +441,7 @@ func (c *Conn) resolveDialTgtAddrPort() (netip.AddrPort, error) {
 			}
 			c.dialTgtAddrPort = unmapAddrPort(tgt.AddrPort())
 		}
+		c.dialTgtResolved.Store(true)
 	}
 	return c.dialTgtAddrPort, nil
 }

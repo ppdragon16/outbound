@@ -91,9 +91,9 @@ func TestReadFromAcceptsDatagramWithFullRangeBuffer(t *testing.T) {
 func TestReadFromDrainsOversizedPayload(t *testing.T) {
 	payload := []byte("0123456789")
 	addr := netip.MustParseAddrPort("203.0.113.10:53")
-	framed := append(frameVisionUDPDatagram(t, addr, payload), "NEXT"...)
+	framed := append(frameVisionUDPDatagram(t, addr, payload), frameVisionUDPDatagram(t, addr, []byte("NEXT"))...)
 
-	pc, underlay := newVisionPacketConn(framed)
+	pc, _ := newVisionPacketConn(framed)
 	n, _, err := pc.ReadFrom(make([]byte, 4))
 	if !errors.Is(err, io.ErrShortBuffer) {
 		t.Fatalf("ReadFrom err = %v, want io.ErrShortBuffer", err)
@@ -108,10 +108,14 @@ func TestReadFromDrainsOversizedPayload(t *testing.T) {
 		t.Fatalf("n = %d, want 0", n)
 	}
 	rest := make([]byte, 4)
-	if _, err := io.ReadFull(underlay, rest); err != nil {
-		t.Fatalf("remaining stream: %v", err)
+	n2, gotAddr, err := pc.ReadFrom(rest)
+	if err != nil {
+		t.Fatalf("second ReadFrom: %v", err)
 	}
-	if string(rest) != "NEXT" {
-		t.Fatalf("remaining = %q, want NEXT: the oversized frame was not drained", rest)
+	if string(rest[:n2]) != "NEXT" {
+		t.Fatalf("second payload = %q, want NEXT: the oversized frame was not drained", rest[:n2])
+	}
+	if gotAddr.String() != addr.String() {
+		t.Fatalf("second addr = %v, want %v", gotAddr, addr)
 	}
 }

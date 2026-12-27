@@ -270,7 +270,7 @@ func (b *bbr3Sender) TimeUntilSend(bytesInFlight congestion.ByteCount) time.Time
 }
 
 func (b *bbr3Sender) HasPacingBudget(now time.Time) bool {
-	return b.pacer.Budget(now) >= b.mss
+	return b.pacer.HasBudget(now, b.mss)
 }
 
 // OnPacketSent implements per-transmit steps (draft §5.2.2 OnTransmit →
@@ -1322,7 +1322,7 @@ func (b *bbr3Sender) boundCwndForModel() {
 // pacer must track C.pacing_rate itself (§5.6.2).
 func (b *bbr3Sender) bandwidthForPacer() congestion.ByteCount {
 	b.ensureInitialPacingRate()
-	bps := congestion.ByteCount(float64(b.pacingRate) / float64(BytesPerSecond))
+	bps := congestion.ByteCount(b.pacingRate >> 3)
 	if bps < minBps {
 		// Never return zero: HasPacingBudget=false with TimeUntilSend in the
 		// past would wedge the quic-go send loop (same guard as v1).

@@ -13,6 +13,64 @@ import (
 	"github.com/daeuniverse/quic-go"
 )
 
+type datagramPrefixSender interface {
+	SendDatagramWithPrefix(prefix, p []byte) error
+}
+
+// writePacketHeaderInto serializes the TUIC packet header (without payload)
+// into buf (must be at least PacketOverHead bytes) and returns the header slice.
+func writePacketHeaderInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, payloadLen uint16, addr netip.AddrPort) []byte {
+	var addrType byte
+	var ip4 [4]byte
+	var ip6 [16]byte
+	var addrRaw []byte
+	ip := addr.Addr().Unmap()
+	if ip.Is4() {
+		addrType = AtypIPv4
+		ip4 = ip.As4()
+		addrRaw = ip4[:]
+	} else {
+		addrType = AtypIPv6
+		ip6 = ip.As16()
+		addrRaw = ip6[:]
+	}
+	off := 0
+	buf[off] = Ver5
+	off++
+	buf[off] = byte(PacketType)
+	off++
+	binary.BigEndian.PutUint16(buf[off:], connId)
+	off += 2
+	binary.BigEndian.PutUint16(buf[off:], pktId)
+	off += 2
+	buf[off] = fragTotal
+	off++
+	buf[off] = fragId
+	off++
+	binary.BigEndian.PutUint16(buf[off:], payloadLen)
+	off += 2
+	buf[off] = addrType
+	off++
+	copy(buf[off:], addrRaw)
+	off += len(addrRaw)
+	binary.BigEndian.PutUint16(buf[off:], addr.Port())
+	off += 2
+	return buf[:off]
+}
+
+// writePacketHeaderAddrNoneInto writes an ATYP_NONE header (11 bytes).
+func writePacketHeaderAddrNoneInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, payloadLen uint16) []byte {
+	buf[0] = Ver5
+	buf[1] = byte(PacketType)
+	binary.BigEndian.PutUint16(buf[2:], connId)
+	binary.BigEndian.PutUint16(buf[4:], pktId)
+	buf[6] = fragTotal
+	buf[7] = fragId
+	binary.BigEndian.PutUint16(buf[8:], payloadLen)
+	buf[10] = AtypNone
+	return buf[:11]
+}
+
 // buildPacketBuf builds a complete tuic packet (header + payload) into a pooled []byte.
 // Wire format:
 //
@@ -125,7 +183,8 @@ func fragWriteNativeInto(quicConn quic.Connection, scratch []byte, connId, pktId
 	if numFrags > 255 {
 		return netproxy.DatagramDropped(&quic.DatagramTooLargeError{MaxDataLen: int64(fragSize)})
 	}
-	useScratch := len(scratch) >= PacketOverHead+fragSize
+	ps, hasPrefixSender := quicConn.(datagramPrefixSender)
+	useScratch := !hasPrefixSender && len(scratch) >= PacketOverHead+fragSize
 	off := 0
 	fragID := uint8(0)
 	fragCount := uint8(numFrags)
@@ -134,23 +193,35 @@ func fragWriteNativeInto(quicConn quic.Connection, scratch []byte, connId, pktId
 		chunk := fullPayload[off : off+payloadSize]
 		off += payloadSize
 
-		var buf []byte
-		if useScratch {
+		var err error
+		if hasPrefixSender {
+			var hdrBuf [32]byte
+			var hdr []byte
 			if fragID == 0 {
-				buf = writePacketBufInto(scratch, connId, pktId, fragCount, fragID, chunk, addr)
+				hdr = writePacketHeaderInto(hdrBuf[:], connId, pktId, fragCount, fragID, uint16(len(chunk)), addr)
 			} else {
-				buf = writePacketBufAddrNoneInto(scratch, connId, pktId, fragCount, fragID, chunk)
+				hdr = writePacketHeaderAddrNoneInto(hdrBuf[:], connId, pktId, fragCount, fragID, uint16(len(chunk)))
 			}
-		} else if fragID == 0 {
-			// First fragment: includes full address.
-			buf = buildPacketBuf(connId, pktId, fragCount, fragID, chunk, addr)
+			err = ps.SendDatagramWithPrefix(hdr, chunk)
 		} else {
-			// Subsequent fragments: address type is NONE.
-			buf = buildPacketBufAddrNone(connId, pktId, fragCount, fragID, chunk)
-		}
-		err := quicConn.SendDatagram(buf)
-		if !useScratch {
-			pool.PutBuffer(buf)
+			var buf []byte
+			if useScratch {
+				if fragID == 0 {
+					buf = writePacketBufInto(scratch, connId, pktId, fragCount, fragID, chunk, addr)
+				} else {
+					buf = writePacketBufAddrNoneInto(scratch, connId, pktId, fragCount, fragID, chunk)
+				}
+			} else if fragID == 0 {
+				// First fragment: includes full address.
+				buf = buildPacketBuf(connId, pktId, fragCount, fragID, chunk, addr)
+			} else {
+				// Subsequent fragments: address type is NONE.
+				buf = buildPacketBufAddrNone(connId, pktId, fragCount, fragID, chunk)
+			}
+			err = quicConn.SendDatagram(buf)
+			if !useScratch {
+				pool.PutBuffer(buf)
+			}
 		}
 		if err != nil {
 			return err
@@ -201,7 +272,7 @@ func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, a
 			m.Release()
 			return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(io.ErrShortBuffer)
 		}
-		ap, ok := tuicAddrToAddrPort(m.ADDR)
+		ap, ok := tuicAddrToAddrPort(&m.ADDR)
 		if !ok {
 			m.Release()
 			return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(errors.New("tuic: invalid UDP source address"))
@@ -239,7 +310,7 @@ func (d *deFragger) Feed(m *Packet, p []byte) (n int, addrPort netip.AddrPort, a
 			for _, frag := range d.frags {
 				totalLen += len(frag.DATA)
 			}
-			ap, addrOK := tuicAddrToAddrPort(d.frags[0].ADDR)
+			ap, addrOK := tuicAddrToAddrPort(&d.frags[0].ADDR)
 			if totalLen > len(p) {
 				d.releaseAll()
 				return 0, netip.AddrPort{}, true, netproxy.DatagramDropped(io.ErrShortBuffer)

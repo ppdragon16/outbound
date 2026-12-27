@@ -11,6 +11,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"hash/fnv"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/outbound/pkg/fastrand"
@@ -102,6 +103,79 @@ func (h *hMacCreator) Create() hash.Hash {
 	return hmac.New(h.parent.Create, h.value)
 }
 
+var kdfSHA256Pool = sync.Pool{
+	New: func() any { return sha256.New() },
+}
+
+func evalKDF(h hash.Hash, layers [][]byte, out *[32]byte, p1, p2 []byte) {
+	if len(layers) == 0 {
+		h.Reset()
+		if len(p1) > 0 {
+			_, _ = h.Write(p1)
+		}
+		if len(p2) > 0 {
+			_, _ = h.Write(p2)
+		}
+		h.Sum(out[:0])
+		return
+	}
+	salt := layers[len(layers)-1]
+	rest := layers[:len(layers)-1]
+	var k [64]byte
+	if len(salt) > 64 {
+		var tmp [32]byte
+		evalKDF(h, rest, &tmp, salt, nil)
+		copy(k[:], tmp[:])
+	} else {
+		copy(k[:], salt)
+	}
+	var ipad, opad [64]byte
+	for i := range 64 {
+		ipad[i] = k[i] ^ 0x36
+		opad[i] = k[i] ^ 0x5c
+	}
+	var inner [32]byte
+	if len(rest) == 0 {
+		h.Reset()
+		_, _ = h.Write(ipad[:])
+		if len(p1) > 0 {
+			_, _ = h.Write(p1)
+		}
+		if len(p2) > 0 {
+			_, _ = h.Write(p2)
+		}
+		h.Sum(inner[:0])
+		h.Reset()
+		_, _ = h.Write(opad[:])
+		_, _ = h.Write(inner[:])
+		h.Sum(out[:0])
+		return
+	}
+	// General nested HMAC: outer's Write(ipad) + Write(p1) + Write(p2) feeds rest.
+	var msgBuf [256]byte
+	msg := msgBuf[:0]
+	msg = append(msg, ipad[:]...)
+	msg = append(msg, p1...)
+	msg = append(msg, p2...)
+	evalKDF(h, rest, &inner, msg, nil)
+	evalKDF(h, rest, out, opad[:], inner[:])
+}
+
+func kdfInto(out *[32]byte, key []byte, path ...[]byte) {
+	var layersBuf [8][]byte
+	var layers [][]byte
+	if 1+len(path) <= len(layersBuf) {
+		layers = layersBuf[:1+len(path)]
+	} else {
+		layers = make([][]byte, 1+len(path))
+	}
+	layers[0] = []byte(KDFSaltConstVMessAEADKDF)
+	copy(layers[1:], path)
+	h := kdfSHA256Pool.Get().(hash.Hash)
+	evalKDF(h, layers, out, key, nil)
+	kdfSHA256Pool.Put(h)
+}
+
 func KDF(key []byte, path ...[]byte) []byte {
 	hmacCreator := &hMacCreator{value: []byte(KDFSaltConstVMessAEADKDF)}
 	for _, v := range path {
@@ -113,11 +187,19 @@ func KDF(key []byte, path ...[]byte) []byte {
 }
 
 func PutEAuthID(dst []byte, cmdKey []byte) []byte {
+	return PutEAuthIDWithBlock(dst, cmdKey, nil)
+}
+
+func PutEAuthIDWithBlock(dst []byte, cmdKey []byte, authIDBlock cipher.Block) []byte {
 	binary.BigEndian.PutUint64(dst[:8], uint64(time.Now().Unix()))
 	fastrand.Read(dst[8:12])
 	binary.BigEndian.PutUint32(dst[12:], crc32.ChecksumIEEE(dst[:12]))
-	blk, _ := aes.NewCipher(KDF(cmdKey, []byte(KDFSaltConstAuthIDEncryptionKey))[:16])
-	blk.Encrypt(dst[:16], dst[:16])
+	if authIDBlock == nil {
+		var key [32]byte
+		kdfInto(&key, cmdKey, []byte(KDFSaltConstAuthIDEncryptionKey))
+		authIDBlock, _ = aes.NewCipher(key[:16])
+	}
+	authIDBlock.Encrypt(dst[:16], dst[:16])
 	return dst[:16]
 }
 
@@ -148,25 +230,34 @@ func ReqInstructionDataFromPool(metadata Metadata) []byte {
 }
 
 func EncryptReqHeaderFromPool(instruction []byte, cmdKey []byte) ([]byte, error) {
+	return encryptReqHeaderFromPoolWithBlock(instruction, cmdKey, nil)
+}
+
+func encryptReqHeaderFromPoolWithBlock(instruction []byte, cmdKey []byte, authIDBlock cipher.Block) ([]byte, error) {
 	buf := pool.GetBuffer(58 + len(instruction)) // EAuthID(16) + length(2) + tag(16) + nonce(8) + len(instruction) + tag(16)
-	eAuthID := PutEAuthID(buf, cmdKey)
+	eAuthID := PutEAuthIDWithBlock(buf, cmdKey, authIDBlock)
 	connectionNonce := buf[34:42] // 16+2+16
 	fastrand.Read(connectionNonce)
 
-	gcm, err := NewAesGcm(KDF(cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADKey), eAuthID, connectionNonce)[:16])
+	var derived [32]byte
+	kdfInto(&derived, cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADKey), eAuthID, connectionNonce)
+	gcm, err := NewAesGcm(derived[:16])
 	if err != nil {
 		pool.PutBuffer(buf)
 		return nil, err
 	}
 	binary.BigEndian.PutUint16(buf[16:18], uint16(len(instruction)))
-	gcm.Seal(buf[16:16], KDF(cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADIV), eAuthID, connectionNonce)[:12], buf[16:18], eAuthID)
+	kdfInto(&derived, cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADIV), eAuthID, connectionNonce)
+	gcm.Seal(buf[16:16], derived[:12], buf[16:18], eAuthID)
 
-	gcm, err = NewAesGcm(KDF(cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADKey), eAuthID, connectionNonce)[:16])
+	kdfInto(&derived, cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADKey), eAuthID, connectionNonce)
+	gcm, err = NewAesGcm(derived[:16])
 	if err != nil {
 		pool.PutBuffer(buf)
 		return nil, err
 	}
-	gcm.Seal(buf[42:42], KDF(cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), eAuthID, connectionNonce)[:12], instruction, eAuthID)
+	kdfInto(&derived, cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), eAuthID, connectionNonce)
+	gcm.Seal(buf[42:42], derived[:12], instruction, eAuthID)
 
 	return buf, nil
 }

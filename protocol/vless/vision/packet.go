@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -20,8 +21,34 @@ type PacketConn struct {
 	*Conn
 	readMu      sync.Mutex
 	readScratch [32]byte // embedded to avoid per-packet stack-array escape through io.ReadFull (6B header + up to 26B inline addr)
+	udpReader   *iout.AdaptiveReader
+	readClosed  atomic.Bool
+	closeOnce   sync.Once
+	closeErr    error
 	network     string
 	addr        string
+}
+
+func (c *PacketConn) getUDPReaderLocked() *iout.AdaptiveReader {
+	if c.udpReader == nil {
+		c.udpReader = iout.NewAdaptiveReader(c.Conn)
+	}
+	return c.udpReader
+}
+
+func (c *PacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.readClosed.Store(true)
+		c.closeErr = c.Conn.Close()
+		if c.readMu.TryLock() {
+			if c.udpReader != nil {
+				c.udpReader.Release()
+				c.udpReader = nil
+			}
+			c.readMu.Unlock()
+		}
+	})
+	return c.closeErr
 }
 
 type stringAddr string
@@ -69,7 +96,14 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // +-------------------+-------------------+
 func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		if c.readClosed.Load() && c.udpReader != nil {
+			c.udpReader.Release()
+			c.udpReader = nil
+		}
+		c.readMu.Unlock()
+	}()
+	r := c.getUDPReaderLocked()
 	// Loop rather than recurse: a stream of KeepAlive or option-less frames
 	// would otherwise grow the stack unboundedly.
 	frameLengthBytes := c.readScratch[:2]
@@ -78,7 +112,7 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 		addr = netip.AddrPort{}
 
 		// Read frame length (2 bytes)
-		if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
+		if _, err = io.ReadFull(r, frameLengthBytes); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
 		frameLength := binary.BigEndian.Uint16(frameLengthBytes)
@@ -87,7 +121,7 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 		}
 
 		// Read frame header (4 bytes)
-		if _, err = io.ReadFull(c.Conn, frameHeaderBytes); err != nil {
+		if _, err = io.ReadFull(r, frameHeaderBytes); err != nil {
 			return 0, netip.AddrPort{}, err
 		}
 
@@ -106,7 +140,7 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 					addrData = pool.GetBuffer(addrLen)
 					pooled = true
 				}
-				if _, err = io.ReadFull(c.Conn, addrData); err != nil {
+				if _, err = io.ReadFull(r, addrData); err != nil {
 					if pooled {
 						pool.PutBuffer(addrData)
 					}
@@ -127,17 +161,17 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 			// OptionData padding so framing stays aligned and padding is never
 			// returned as a UDP datagram.
 			if frameLength > 4 {
-				if _, err = io.CopyN(io.Discard, c.Conn, int64(frameLength-4)); err != nil {
+				if _, err = io.CopyN(io.Discard, r, int64(frameLength-4)); err != nil {
 					return 0, netip.AddrPort{}, err
 				}
 			}
 			if frameHeaderBytes[3]&1 == 1 {
-				if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
+				if _, err = io.ReadFull(r, frameLengthBytes); err != nil {
 					return 0, netip.AddrPort{}, err
 				}
 				padLen := binary.BigEndian.Uint16(frameLengthBytes)
 				if padLen > 0 {
-					if _, err = io.CopyN(io.Discard, c.Conn, int64(padLen)); err != nil {
+					if _, err = io.CopyN(io.Discard, r, int64(padLen)); err != nil {
 						return 0, netip.AddrPort{}, err
 					}
 				}
@@ -153,7 +187,7 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 	}
 
 	// Read length and payload
-	if _, err = io.ReadFull(c.Conn, frameLengthBytes); err != nil {
+	if _, err = io.ReadFull(r, frameLengthBytes); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 	length := binary.BigEndian.Uint16(frameLengthBytes)
@@ -166,13 +200,13 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 		// Drain the frame so the stream stays aligned for the next
 		// datagram, then report the drop as a short buffer instead of
 		// leaving the connection unreadable.
-		if _, discardErr := io.CopyN(io.Discard, c.Conn, int64(length)); discardErr != nil {
+		if _, discardErr := io.CopyN(io.Discard, r, int64(length)); discardErr != nil {
 			return 0, netip.AddrPort{}, discardErr
 		}
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 
-	n, err = io.ReadFull(c.Conn, p[:length])
+	n, err = io.ReadFull(r, p[:length])
 	return n, addr, err
 }
 

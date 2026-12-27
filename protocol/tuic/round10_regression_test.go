@@ -42,7 +42,7 @@ func TestTuicPacketConnDeadlinesNonDestructiveAndRejectsDomainOrShortBuf(t *test
 	// 2. Domain address with 3-byte name (+1B len = 4B) must NOT masquerade as IPv4.
 	domPkt := getPacket()
 	domPkt.FRAG_TOTAL = 1
-	domPkt.ADDR = &Address{TYPE: AtypDomainName, ADDR: []byte{3, 'a', '.', 'b'}, PORT: 53}
+	domPkt.ADDR = Address{TYPE: AtypDomainName, ADDR: []byte{3, 'a', '.', 'b'}, PORT: 53}
 	domPkt.DATA = pool.GetBuffer(3)
 	copy(domPkt.DATA, "abc")
 	domPkt.dataFromPool = true
@@ -57,7 +57,7 @@ func TestTuicPacketConnDeadlinesNonDestructiveAndRejectsDomainOrShortBuf(t *test
 	// 3. Oversized datagram returns DatagramDropped(io.ErrShortBuffer) instead of truncating.
 	bigPkt := getPacket()
 	bigPkt.FRAG_TOTAL = 1
-	bigPkt.ADDR = &Address{TYPE: AtypIPv4, ADDR: []byte{1, 1, 1, 1}, PORT: 53}
+	bigPkt.ADDR = Address{TYPE: AtypIPv4, ADDR: []byte{1, 1, 1, 1}, PORT: 53}
 	bigPkt.DATA = pool.GetBuffer(16)
 	copy(bigPkt.DATA, "0123456789abcdef")
 	bigPkt.dataFromPool = true
@@ -71,7 +71,7 @@ func TestTuicPacketConnDeadlinesNonDestructiveAndRejectsDomainOrShortBuf(t *test
 	// 4. Subsequent valid datagram still succeeds after timeout + drops.
 	okPkt := getPacket()
 	okPkt.FRAG_TOTAL = 1
-	okPkt.ADDR = &Address{TYPE: AtypIPv4, ADDR: []byte{8, 8, 8, 8}, PORT: 53}
+	okPkt.ADDR = Address{TYPE: AtypIPv4, ADDR: []byte{8, 8, 8, 8}, PORT: 53}
 	okPkt.DATA = pool.GetBuffer(4)
 	copy(okPkt.DATA, "pong")
 	okPkt.dataFromPool = true

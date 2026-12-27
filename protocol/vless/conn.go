@@ -57,6 +57,8 @@ type Conn struct {
 	addonsBytes []byte
 	readLenBuf  [2]byte
 	respHdrBuf  [2]byte
+	udpReader   *iout.AdaptiveReader
+	readClosed  atomic.Bool
 }
 
 // Unwrap returns the underlying net.Conn, allowing transport layers
@@ -91,8 +93,24 @@ func (c *Conn) CloseWrite() error {
 // without waiting on writeMutex (which Write holds across blocking I/O).
 func (c *Conn) Close() error {
 	c.closed.Store(true)
+	c.readClosed.Store(true)
 	c.stopFlushTimer()
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	if c.readMutex.TryLock() {
+		if c.udpReader != nil {
+			c.udpReader.Release()
+			c.udpReader = nil
+		}
+		c.readMutex.Unlock()
+	}
+	return err
+}
+
+func (c *Conn) getUDPReaderLocked() *iout.AdaptiveReader {
+	if c.udpReader == nil {
+		c.udpReader = iout.NewAdaptiveReader(c.Conn)
+	}
+	return c.udpReader
 }
 
 func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err error) {
@@ -100,6 +118,10 @@ func NewConn(conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err erro
 }
 
 func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKey []byte) (c *Conn, err error) {
+	return newConnContextWithAddons(ctx, conn, metadata, cmdKey, nil)
+}
+
+func newConnContextWithAddons(ctx context.Context, conn net.Conn, metadata Metadata, cmdKey []byte, premarshaledAddons []byte) (c *Conn, err error) {
 
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
 	key := make([]byte, len(cmdKey))
@@ -110,18 +132,26 @@ func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKe
 		cmdKey:   key,
 	}
 	if metadata.Network == "udp" && metadata.Flow != XRV {
-		proxyAddrIp, err := common.ResolveUDPAddrContext(ctx, net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
-		if err != nil {
-			return nil, err
+		if c.metadata.CachedAddr.IsValid() {
+			c.cachedProxyAddrIpIP = netip.AddrPortFrom(c.metadata.CachedAddr, c.metadata.Port)
+		} else {
+			proxyAddrIp, err := common.ResolveUDPAddrContext(ctx, net.JoinHostPort(c.metadata.Hostname, strconv.Itoa(int(c.metadata.Port))))
+			if err != nil {
+				return nil, err
+			}
+			c.cachedProxyAddrIpIP = proxyAddrIp.AddrPort()
 		}
-		c.cachedProxyAddrIpIP = proxyAddrIp.AddrPort()
 	}
 	if metadata.Flow != "" {
-		c.addonsBytes, err = proto.Marshal(&Addons{
-			Flow: metadata.Flow,
-		})
-		if err != nil {
-			return nil, err
+		if len(premarshaledAddons) > 0 {
+			c.addonsBytes = premarshaledAddons
+		} else {
+			c.addonsBytes, err = proto.Marshal(&Addons{
+				Flow: metadata.Flow,
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if metadata.Network == "tcp" && metadata.IsClient {
@@ -295,25 +325,36 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 }
 
 func (c *Conn) readUDPLocked(p []byte) (n int, err error) {
-	if err = c.ensureReadHeaderLocked(); err != nil {
+	defer func() {
+		if c.readClosed.Load() && c.udpReader != nil {
+			c.udpReader.Release()
+			c.udpReader = nil
+		}
+	}()
+	r := c.getUDPReaderLocked()
+	if err = c.ensureReadHeaderFromLocked(r); err != nil {
 		return 0, err
 	}
-	if _, err = io.ReadFull(c.Conn, c.readLenBuf[:]); err != nil {
+	if _, err = io.ReadFull(r, c.readLenBuf[:]); err != nil {
 		return 0, err
 	}
 	length := int(binary.BigEndian.Uint16(c.readLenBuf[:]))
 	if len(p) < length {
 		// Drain the oversized datagram so its tail cannot be mistaken for
 		// the next packet.
-		if _, discardErr := io.CopyN(io.Discard, c.Conn, int64(length)); discardErr != nil {
+		if _, discardErr := io.CopyN(io.Discard, r, int64(length)); discardErr != nil {
 			return 0, discardErr
 		}
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
-	return io.ReadFull(c.Conn, p[:length])
+	return io.ReadFull(r, p[:length])
 }
 
 func (c *Conn) ensureReadHeaderLocked() error {
+	return c.ensureReadHeaderFromLocked(c.Conn)
+}
+
+func (c *Conn) ensureReadHeaderFromLocked(r io.Reader) error {
 	if c.readInitialized {
 		return nil
 	}
@@ -323,7 +364,7 @@ func (c *Conn) ensureReadHeaderLocked() error {
 	var err error
 	var consumed int
 	if c.metadata.IsClient {
-		consumed, err = c.readRespHeaderCount()
+		consumed, err = c.readRespHeaderCountFrom(r)
 	} else {
 		consumed, err = c.readReqHeaderCount()
 	}
@@ -455,16 +496,16 @@ func (c *Conn) readReqHeaderCount() (consumed int, err error) {
 	return consumed, nil
 }
 
-func (c *Conn) readRespHeaderCount() (consumed int, err error) {
+func (c *Conn) readRespHeaderCountFrom(r io.Reader) (consumed int, err error) {
 	buf := c.respHdrBuf[:]
-	if consumed, err = io.ReadFull(c.Conn, buf); err != nil {
+	if consumed, err = io.ReadFull(r, buf); err != nil {
 		return consumed, err
 	}
 	if buf[0] != 0 {
 		return consumed, fmt.Errorf("version %v is not supprted", buf[0])
 	}
 	if buf[1] > 0 {
-		if _, err = io.CopyN(io.Discard, c.Conn, int64(buf[1])); err != nil {
+		if _, err = io.CopyN(io.Discard, r, int64(buf[1])); err != nil {
 			return consumed, err
 		}
 	}

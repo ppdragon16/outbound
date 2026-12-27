@@ -2,6 +2,8 @@ package vmess
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"fmt"
 	"net"
 
@@ -21,6 +23,7 @@ type Dialer struct {
 	proxyAddress      string
 	metadata          protocol.Metadata
 	key               []byte
+	authIDBlock       cipher.Block
 	featurePacketAddr bool
 }
 
@@ -43,13 +46,19 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 	}
 
+	cmdKey := NewID(id).CmdKey()
+	var authKey [32]byte
+	kdfInto(&authKey, cmdKey, []byte(KDFSaltConstAuthIDEncryptionKey))
+	authIDBlock, _ := aes.NewCipher(authKey[:16])
+
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
 		},
 		proxyAddress:      header.ProxyAddress,
 		metadata:          metadata,
-		key:               NewID(id).CmdKey(),
+		key:               cmdKey,
+		authIDBlock:       authIDBlock,
 		featurePacketAddr: header.Flags&protocol.Flags_VMess_UsePacketAddr > 0,
 	}, nil
 }
@@ -71,10 +80,10 @@ func (d *Dialer) dialVMess(ctx context.Context, network, addr string) (*Conn, er
 		return nil, fmt.Errorf("dial proxy: %w", err)
 	}
 
-	vConn, err := NewConn(conn, Metadata{
+	vConn, err := newConnWithAuthBlock(conn, Metadata{
 		Metadata: mdata,
 		Network:  network,
-	}, addr, d.key)
+	}, addr, d.key, d.authIDBlock)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

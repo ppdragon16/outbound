@@ -190,6 +190,25 @@ func (m UDPMessage) Size() int {
 	return m.HeaderSize() + len(m.Data)
 }
 
+// SerializeHeader encodes the UDPMessage header (without Data) into buf and
+// returns the header length, or -1 if buf is too small.
+func (m UDPMessage) SerializeHeader(buf []byte) int {
+	var addrScratch [64]byte
+	addrBytes := m.AddrPort.AppendTo(addrScratch[:0])
+	lAddr := len(addrBytes)
+	hdrLen := 8 + int(quicvarint.Len(uint64(lAddr))) + lAddr
+	if len(buf) < hdrLen {
+		return -1
+	}
+	binary.BigEndian.PutUint32(buf, m.SessionID)
+	binary.BigEndian.PutUint16(buf[4:], m.PacketID)
+	buf[6] = m.FragID
+	buf[7] = m.FragCount
+	i := varintPut(buf[8:], uint64(lAddr))
+	i += copy(buf[8+i:], addrBytes)
+	return 8 + i
+}
+
 func (m UDPMessage) Serialize(buf []byte) int {
 	var addrScratch [64]byte
 	addrBytes := m.AddrPort.AppendTo(addrScratch[:0])

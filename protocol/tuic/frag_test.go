@@ -12,7 +12,7 @@ func newTestPacket(id, fragTotal, fragID uint8, data string) *Packet {
 	p.PKT_ID = 1
 	p.FRAG_TOTAL = fragTotal
 	p.FRAG_ID = fragID
-	p.ADDR = &Address{TYPE: socks5AddressTypeIPv4, ADDR: []byte{127, 0, 0, 1}, PORT: 9}
+	p.ADDR = Address{TYPE: socks5AddressTypeIPv4, ADDR: []byte{127, 0, 0, 1}, PORT: 9}
 	p.DATA = pool.GetBuffer(len(data))
 	copy(p.DATA, data)
 	p.dataFromPool = true

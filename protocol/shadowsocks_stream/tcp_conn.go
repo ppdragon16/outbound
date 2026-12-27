@@ -103,11 +103,14 @@ func (c *TcpConn) Write(b []byte) (n int, err error) {
 		ivLen = len(iv)
 	}
 	// Always encrypt into a separate pooled buffer so the caller's slice b is
-	// never mutated in-place (io.Writer contract).
-	buf := pool.GetBuffer(ivLen + len(b))
+	// never mutated in-place (io.Writer contract). Cap pooled staging at 64 KiB.
+	const maxChunkBuf = 64 << 10
+	buf := pool.GetBuffer(min(ivLen+len(b), maxChunkBuf))
 	defer pool.PutBuffer(buf)
+	off := 0
 	if firstWrite {
 		copy(buf, iv)
+		off = ivLen
 
 		// For SSR obfs.
 		if innerConn, ok := c.Conn.(interface {
@@ -121,16 +124,25 @@ func (c *TcpConn) Write(b []byte) (n int, err error) {
 			innerConn.SetAddrLen(lenToWrite)
 		}
 	}
-	c.cipher.Encrypt(buf[ivLen:], b)
-	// On the first write the IV rides at the front of this frame, so the
-	// stream stays uncommitted until every byte is out: a short write must
-	// not let the next Write prepend a second IV.
-	if _, err = iout.WriteFull(c.Conn, buf); err != nil {
-		c.writeBroken = true
-		return 0, err
-	}
-	if firstWrite {
-		c.init = true
+	written := 0
+	for {
+		chunk := min(len(b)-written, len(buf)-off)
+		if chunk > 0 {
+			c.cipher.Encrypt(buf[off:off+chunk], b[written:written+chunk])
+		}
+		if _, err = iout.WriteFull(c.Conn, buf[:off+chunk]); err != nil {
+			c.writeBroken = true
+			return written, err
+		}
+		if firstWrite {
+			c.init = true
+			firstWrite = false
+			off = 0
+		}
+		written += chunk
+		if written >= len(b) {
+			break
+		}
 	}
 	return lenToWrite, nil
 }
