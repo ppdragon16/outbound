@@ -315,9 +315,34 @@ func (c *Conn) writePacketWithPrefix(prefix, p []byte) (int, error) {
 	if c.writeBroken {
 		return 0, c.writeErr
 	}
+	var encRespHeader []byte
+	var initErr error
 	if c.metadata.IsClient {
 		if err := c.WriteReqHeader(); err != nil {
 			return 0, err
+		}
+	} else {
+		c.initWrite.Do(func() {
+			defer func() { c.writeInitErr = initErr }()
+			header := RespHeaderFromPool(c.responseAuth)
+			defer pool.PutBuffer(header)
+			encRespHeader, initErr = c.EncryptRespHeaderFromPool(header)
+			if initErr != nil {
+				return
+			}
+			if c.writeBodyCipher, initErr = c.NewAEAD(c.responseBodyKey[:]); initErr != nil {
+				return
+			}
+			c.initWriteChunkCodec(c.responseBodyIV[:])
+		})
+		if len(encRespHeader) != 0 {
+			defer pool.PutBuffer(encRespHeader)
+		}
+		if initErr == nil {
+			initErr = c.writeInitErr
+		}
+		if initErr != nil {
+			return 0, initErr
 		}
 	}
 	plainLen := len(prefix) + len(p)
@@ -330,14 +355,15 @@ func (c *Conn) writePacketWithPrefix(prefix, p []byte) (int, error) {
 	sizeSize := int(c.writeChunkSizeParser.SizeBytes())
 	encryptedSize := plainLen + overhead
 	paddingSize := int(c.writePaddingGenerator.NextPaddingLen())
-	totalLen := sizeSize + encryptedSize + paddingSize
+	totalLen := len(encRespHeader) + sizeSize + encryptedSize + paddingSize
 	buf := pool.GetBuffer(totalLen)
 	defer pool.PutBuffer(buf)
 
-	copy(buf[sizeSize:], prefix)
-	copy(buf[sizeSize+len(prefix):], p)
-	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), buf[:totalLen])
-	c.writeBodyCipher.Seal(buf[sizeSize:sizeSize], c.writeNonce.next(), buf[sizeSize:sizeSize+plainLen], nil)
+	hdrLen := copy(buf, encRespHeader)
+	copy(buf[hdrLen+sizeSize:], prefix)
+	copy(buf[hdrLen+sizeSize+len(prefix):], p)
+	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), buf[hdrLen:totalLen])
+	c.writeBodyCipher.Seal(buf[hdrLen+sizeSize:hdrLen+sizeSize], c.writeNonce.next(), buf[hdrLen+sizeSize:hdrLen+sizeSize+plainLen], nil)
 	if paddingSize > 0 {
 		fastrand.Read(buf[totalLen-paddingSize : totalLen])
 	}

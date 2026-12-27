@@ -315,12 +315,20 @@ func (c *Conn) write(b []byte) (n int, err error) {
 
 func (c *Conn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
-
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		return c.readUDPLocked(b)
+		n, err = c.readUDPLocked(b)
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			if c.udpReader != nil {
+				c.udpReader.Release()
+				c.udpReader = nil
+			}
+			c.readMutex.Unlock()
+		}
+		return n, err
 	}
-
+	defer c.readMutex.Unlock()
 	return c.read(b)
 }
 

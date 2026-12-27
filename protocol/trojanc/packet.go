@@ -82,6 +82,14 @@ func (c *PacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 			c.udpReader = nil
 		}
 		c.readMu.Unlock()
+		if c.readClosed.Load() {
+			c.readMu.Lock()
+			if c.udpReader != nil {
+				c.udpReader.Release()
+				c.udpReader = nil
+			}
+			c.readMu.Unlock()
+		}
 	}()
 	r := c.getUDPReaderLocked()
 	// Minimum header length is 11 bytes (IPv4: ATYP(1) + IPv4(4) + Port(2) + Len(2) + CRLF(2)).

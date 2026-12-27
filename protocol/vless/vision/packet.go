@@ -102,6 +102,14 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 			c.udpReader = nil
 		}
 		c.readMu.Unlock()
+		if c.readClosed.Load() {
+			c.readMu.Lock()
+			if c.udpReader != nil {
+				c.udpReader.Release()
+				c.udpReader = nil
+			}
+			c.readMu.Unlock()
+		}
 	}()
 	r := c.getUDPReaderLocked()
 	// Loop rather than recurse: a stream of KeepAlive or option-less frames

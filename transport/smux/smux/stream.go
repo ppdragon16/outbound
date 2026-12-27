@@ -484,11 +484,15 @@ type smuxDeadline struct {
 	mu     sync.Mutex
 	ch     chan struct{}
 	timer  *time.Timer
+	closed bool
 }
 
 func (d *smuxDeadline) set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
@@ -537,6 +541,8 @@ func (d *smuxDeadline) wait() (<-chan struct{}, bool) {
 
 func (d *smuxDeadline) close() {
 	d.mu.Lock()
+	d.closed = true
+	d.unixNs.Store(0)
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
