@@ -13,7 +13,6 @@ import (
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
-	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
@@ -147,12 +146,11 @@ func (to *TLSObfs) write(b []byte) (int, error) {
 		to.firstRequest = false
 		return len(b), nil
 	}
-	buf := pool.GetBuffer(5 + len(b))[:0]
-	buf = append(buf, 0x17, 0x03, 0x03)
-	buf = binary.BigEndian.AppendUint16(buf, uint16(len(b)))
-	buf = append(buf, b...)
-	written, err := iout.WriteFull(to.Conn, buf)
-	pool.PutBuffer(buf)
+	var hdr [5]byte
+	hdr[0], hdr[1], hdr[2] = 0x17, 0x03, 0x03
+	binary.BigEndian.PutUint16(hdr[3:5], uint16(len(b)))
+	bufs := net.Buffers{hdr[:], b}
+	written, err := bufs.WriteTo(to.Conn)
 	if err != nil {
 		if written > 0 {
 			to.writeBroken = true

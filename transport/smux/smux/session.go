@@ -145,12 +145,9 @@ type Session struct {
 	// active streams. It is invoked while streamLock is held.
 	OnIdle func()
 
-	shaper           chan writeRequest // a shaper for writing
-	sq               *shaperQueue
-	chShaperPending  chan struct{}
-	chShaperConsumed chan struct{}
-	shaperDone       chan struct{}
-	sendDone         chan struct{}
+	sq              *shaperQueue
+	chShaperPending chan struct{}
+	sendDone        chan struct{}
 }
 
 func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
@@ -167,19 +164,15 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		chAccepts:          make(chan *stream, defaultAcceptBacklog),
 		bucket:             int32(config.MaxReceiveBuffer),
 		bucketNotify:       make(chan struct{}, 1),
-		shaper:             make(chan writeRequest, maxShaperSize),
 		chSocketReadError:  make(chan struct{}),
 		chSocketWriteError: make(chan struct{}),
 		chProtoError:       make(chan struct{}),
 		chShaperPending:    make(chan struct{}, 1),
-		chShaperConsumed:   make(chan struct{}, 1),
-		shaperDone:         make(chan struct{}),
 		sendDone:           make(chan struct{}),
 		sq:                 NewShaperQueue(),
 		die:                make(chan struct{}),
 	}
 
-	go s.shaperLoop()
 	go s.recvLoop()
 	go s.sendLoop()
 	if !config.KeepAliveDisabled {
@@ -629,85 +622,11 @@ func (s *Session) keepalive() {
 	}
 }
 
-// shaperLoop implements a priority queue and bandwidth shaping for write requests.
-// Eg: Control messages are prioritized over data messages, and shaper tries
-// its best to keep fair bandwidth among streams.
-func (s *Session) shaperLoop() {
-	defer func() {
-		for {
-			select {
-			case r := <-s.shaper:
-				if r.ownedBuf != nil {
-					pool.PutBuffer(r.ownedBuf)
-				}
-			default:
-				close(s.shaperDone)
-				return
-			}
-		}
-	}()
-
-	chShaper := s.shaper
-
-	for {
-		if s.IsClosed() {
-			return
-		}
-		select {
-		case <-s.die:
-			return
-		case r := <-chShaper:
-			s.sq.Push(r)
-			// batch drain: collect more requests if available
-			for !s.IsClosed() && len(chShaper) > 0 && s.sq.Len() < maxShaperSize {
-				select {
-				case r := <-chShaper:
-					s.sq.Push(r)
-				default:
-				}
-			}
-			// notify sendLoop there are pending requests
-			s.notifyShaperPending()
-
-			if s.sq.Len() >= maxShaperSize {
-				// stop accepting new requests temporarily if shaper queue is full
-				chShaper = nil
-			}
-		case <-s.chShaperConsumed:
-			// re-enable shaper channel
-			chShaper = s.shaper
-		}
-	}
-}
-
 // notifyShaperPending notifies sendLoop that there are pending requests
 func (s *Session) notifyShaperPending() {
 	select {
 	case s.chShaperPending <- struct{}{}:
 	default:
-	}
-}
-
-// notifyShaperConsumed notifies when shaper queue is being consumed
-func (s *Session) notifyShaperConsumed() {
-	select {
-	case s.chShaperConsumed <- struct{}{}:
-	default:
-	}
-}
-
-// drainShaper recycles any owned buffers left in s.shaper after shutdown.
-// Safe to call concurrently: each queued request is received at most once.
-func (s *Session) drainShaper() {
-	for {
-		select {
-		case req := <-s.shaper:
-			if req.ownedBuf != nil {
-				pool.PutBuffer(req.ownedBuf)
-			}
-		default:
-			return
-		}
 	}
 }
 
@@ -737,24 +656,8 @@ func (s *Session) sendLoop() {
 		if hasCarry && carry.ownedBuf != nil {
 			pool.PutBuffer(carry.ownedBuf)
 		}
-		// Wait for shaperLoop to stop pushing into s.sq and drain s.shaper
-		// before draining s.sq so no request pushed concurrently with shutdown
-		// is left behind.
-		<-s.shaperDone
-		for {
-			req, ok := s.sq.Pop()
-			if !ok {
-				break
-			}
-			if req.ownedBuf != nil {
-				pool.PutBuffer(req.ownedBuf)
-			}
-		}
-		// Close sendDone BEFORE the final sweep so any sender that races
-		// s.shaper <- req past shutdown either gets drained here or observes
-		// sendDone closed and drains s.shaper itself (Dekker ordering).
+		s.sq.CloseAndDrain()
 		close(s.sendDone)
-		s.drainShaper()
 	}()
 
 EVENT_LOOP:
@@ -774,37 +677,10 @@ EVENT_LOOP:
 				// and TCP preserves order, so consecutive frames merge into ONE
 				// underlying write. Cap merged sum at <= 65536 bytes so the
 				// batch buffer stays inside the 64 KiB pool class.
-				batch = batch[:0]
-				total := 0
-				if hasCarry {
-					batch = append(batch, carry)
-					total += headerSize + len(carry.frame.data)
-					carry = writeRequest{}
-					hasCarry = false
-				}
-				for len(batch) < maxWriteBatchFrames && total < maxWriteBatchBytes {
-					request, ok := s.sq.Pop()
-					if !ok {
-						break
-					}
-					frameLen := headerSize + len(request.frame.data)
-					if len(batch) > 0 && total+frameLen > 65536 {
-						carry = request
-						hasCarry = true
-						break
-					}
-					batch = append(batch, request)
-					total += frameLen
-				}
+				var total int
+				batch, total = s.sq.PopBatch(batch[:0], maxWriteBatchFrames, maxWriteBatchBytes, &carry, &hasCarry)
 				if len(batch) == 0 {
-					// notify shaperLoop to accept new requests
-					s.notifyShaperConsumed()
 					continue EVENT_LOOP
-				}
-				if s.sq.Len() < maxShaperSize {
-					// Re-enable shaperLoop as soon as queue space opens up so
-					// writers never deadlock when a burst hits maxShaperSize.
-					s.notifyShaperConsumed()
 				}
 
 				if len(batch) == 1 {
@@ -931,34 +807,41 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 		result:   resultCh,
 		ownedBuf: ownedBuf,
 	}
-	select {
-	case s.shaper <- req:
-		if s.IsClosed() {
-			select {
-			case <-s.sendDone:
-				s.drainShaper()
-				return 0, io.ErrClosedPipe
-			default:
+	for {
+		pushed, closed, waitCh := s.sq.TryPush(req, maxShaperSize)
+		if pushed {
+			s.notifyShaperPending()
+			break
+		}
+		if closed {
+			if ownedBuf != nil {
+				pool.PutBuffer(ownedBuf)
 			}
+			resultChanPool.Put(resultCh)
+			return 0, io.ErrClosedPipe
 		}
-	case <-s.die:
-		if ownedBuf != nil {
-			pool.PutBuffer(ownedBuf)
+		select {
+		case <-waitCh:
+			continue
+		case <-s.die:
+			if ownedBuf != nil {
+				pool.PutBuffer(ownedBuf)
+			}
+			resultChanPool.Put(resultCh)
+			return 0, io.ErrClosedPipe
+		case <-s.chSocketWriteError:
+			if ownedBuf != nil {
+				pool.PutBuffer(ownedBuf)
+			}
+			resultChanPool.Put(resultCh)
+			return 0, s.socketWriteError.Load().(error)
+		case <-deadline:
+			if ownedBuf != nil {
+				pool.PutBuffer(ownedBuf)
+			}
+			resultChanPool.Put(resultCh)
+			return 0, ErrTimeout
 		}
-		resultChanPool.Put(resultCh)
-		return 0, io.ErrClosedPipe
-	case <-s.chSocketWriteError:
-		if ownedBuf != nil {
-			pool.PutBuffer(ownedBuf)
-		}
-		resultChanPool.Put(resultCh)
-		return 0, s.socketWriteError.Load().(error)
-	case <-deadline:
-		if ownedBuf != nil {
-			pool.PutBuffer(ownedBuf)
-		}
-		resultChanPool.Put(resultCh)
-		return 0, ErrTimeout
 	}
 
 	select {
@@ -1005,14 +888,14 @@ func armDynamicDeadline(deadlineAtom *atomic.Int64, timer *time.Timer) (<-chan t
 }
 
 // writeFrameWithDynamicDeadline writes a frame while dynamically observing
-// updates to deadlineAtom via wakeup (e.g. SetWriteDeadline called concurrently
+// updates to dl via wakeup (e.g. SetWriteDeadline called concurrently
 // while Write is blocked in the shaper or waiting for sendLoop) as well as
 // per-stream close signals. It returns enqueued=true iff the frame was handed
-// to s.shaper (and thus will still be transmitted by sendLoop even if waiting
+// to s.sq (and thus will still be transmitted by sendLoop even if waiting
 // for resultCh subsequently times out).
 func (s *Session) writeFrameWithDynamicDeadline(
 	f Frame,
-	deadlineAtom *atomic.Int64,
+	dl *smuxDeadline,
 	wakeup <-chan struct{},
 	writeClosed <-chan struct{},
 	streamDie <-chan struct{},
@@ -1029,8 +912,8 @@ func (s *Session) writeFrameWithDynamicDeadline(
 		return 0, false, io.ErrClosedPipe
 	default:
 	}
-	if deadlineAtom != nil {
-		if d := deadlineAtom.Load(); d != 0 && time.Until(time.Unix(0, d)) <= 0 {
+	if dl != nil {
+		if _, expired := dl.wait(); expired {
 			return 0, false, ErrTimeout
 		}
 	}
@@ -1053,32 +936,31 @@ func (s *Session) writeFrameWithDynamicDeadline(
 		ownedBuf: ownedBuf,
 	}
 
-	var timer *time.Timer
 	var phase1Err error
 
-	// Phase 1: enqueue into shaper.
+	// Phase 1: enqueue directly into shaperQueue.
 	for {
-		var deadlineCh <-chan time.Time
+		var deadlineCh <-chan struct{}
 		var expired bool
-		deadlineCh, timer, expired = armDynamicDeadline(deadlineAtom, timer)
+		if dl != nil {
+			deadlineCh, expired = dl.wait()
+		}
 		if expired {
 			phase1Err = ErrTimeout
 			goto abortPhase1
 		}
-		select {
-		case s.shaper <- req:
-			if s.IsClosed() {
-				select {
-				case <-s.sendDone:
-					s.drainShaper()
-					if timer != nil {
-						putTimer(timer)
-					}
-					return 0, false, io.ErrClosedPipe
-				default:
-				}
-			}
+		pushed, closed, waitCh := s.sq.TryPush(req, maxShaperSize)
+		if pushed {
+			s.notifyShaperPending()
 			goto waitResult
+		}
+		if closed {
+			phase1Err = io.ErrClosedPipe
+			goto abortPhase1
+		}
+		select {
+		case <-waitCh:
+			continue
 		case <-wakeup:
 			continue
 		case <-s.die:
@@ -1104,9 +986,6 @@ abortPhase1:
 		pool.PutBuffer(ownedBuf)
 	}
 	resultChanPool.Put(resultCh)
-	if timer != nil {
-		putTimer(timer)
-	}
 	return 0, false, phase1Err
 
 waitResult:
@@ -1115,55 +994,33 @@ waitResult:
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
-			if timer != nil {
-				putTimer(timer)
-			}
 			return result.n, true, result.err
 		default:
 		}
-		var deadlineCh <-chan time.Time
+		var deadlineCh <-chan struct{}
 		var expired bool
-		deadlineCh, timer, expired = armDynamicDeadline(deadlineAtom, timer)
+		if dl != nil {
+			deadlineCh, expired = dl.wait()
+		}
 		if expired {
 			// Cannot recycle channel here - sendLoop may still write to it.
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, ErrTimeout
 		}
 		select {
 		case result := <-resultCh:
 			resultChanPool.Put(resultCh)
-			if timer != nil {
-				putTimer(timer)
-			}
 			return result.n, true, result.err
 		case <-wakeup:
 			continue
 		case <-s.die:
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, io.ErrClosedPipe
 		case <-writeClosed:
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, io.ErrClosedPipe
 		case <-streamDie:
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, io.ErrClosedPipe
 		case <-s.chSocketWriteError:
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, s.socketWriteError.Load().(error)
 		case <-deadlineCh:
-			if timer != nil {
-				putTimer(timer)
-			}
 			return 0, true, ErrTimeout
 		}
 	}

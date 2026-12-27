@@ -159,7 +159,7 @@ type verifiedConn struct {
 	hmacIgnore  hash.Hash
 	pending     []byte
 	readBuffer  []byte
-	readHdr     [tlsHeaderSize]byte
+	readHdr     [tlsHMACHeaderSize]byte
 	readSum     [sha1.Size]byte
 	readTarget  int
 	readOffset  int
@@ -228,6 +228,89 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 	if len(c.pending) > 0 {
 		return c.readPending(p), nil
 	}
+	if c.readOffset == 0 && c.hmacIgnore == nil {
+		if c.reader == nil {
+			c.reader = iout.NewAdaptiveReader(c.Conn)
+		}
+		hn, err := io.ReadFull(c.reader, c.readHdr[:tlsHeaderSize])
+		if err != nil {
+			c.readOffset = hn
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return 0, err
+			}
+			c.releaseReadBufferLocked()
+			c.readOffset = 0
+			c.readTarget = 0
+			if !errors.Is(err, io.EOF) && !c.readClosed.Load() {
+				c.sendAlert()
+			}
+			return 0, err
+		}
+		c.readOffset = tlsHeaderSize
+		length := int(binary.BigEndian.Uint16(c.readHdr[3:tlsHeaderSize]))
+		payloadLen := length - hmacSize
+		if c.readHdr[0] == applicationData && c.readHdr[1] == 3 && c.readHdr[2] == 3 && payloadLen > 0 && len(p) >= payloadLen {
+			tn, terr := io.ReadFull(c.reader, c.readHdr[tlsHeaderSize:tlsHMACHeaderSize])
+			if terr != nil {
+				var netErr net.Error
+				if errors.As(terr, &netErr) && netErr.Timeout() {
+					c.readTarget = tlsHeaderSize + length
+					c.readBuffer = pool.GetBuffer(c.readTarget)
+					copy(c.readBuffer[:tlsHeaderSize+tn], c.readHdr[:tlsHeaderSize+tn])
+					c.readOffset = tlsHeaderSize + tn
+					return 0, terr
+				}
+				c.releaseReadBufferLocked()
+				c.readOffset = 0
+				c.readTarget = 0
+				if !errors.Is(terr, io.EOF) && !c.readClosed.Load() {
+					c.sendAlert()
+				}
+				return 0, terr
+			}
+			pn, perr := io.ReadFull(c.reader, p[:payloadLen])
+			if perr != nil {
+				var netErr net.Error
+				if errors.As(perr, &netErr) && netErr.Timeout() {
+					c.readTarget = tlsHeaderSize + length
+					c.readBuffer = pool.GetBuffer(c.readTarget)
+					copy(c.readBuffer[:tlsHMACHeaderSize], c.readHdr[:tlsHMACHeaderSize])
+					copy(c.readBuffer[tlsHMACHeaderSize:], p[:pn])
+					clear(p[:pn])
+					c.readOffset = tlsHMACHeaderSize + pn
+					return 0, perr
+				}
+				clear(p[:pn])
+				c.releaseReadBufferLocked()
+				c.readOffset = 0
+				c.readTarget = 0
+				if !errors.Is(perr, io.EOF) && !c.readClosed.Load() {
+					c.sendAlert()
+				}
+				return 0, perr
+			}
+			c.readOffset = 0
+			c.readTarget = 0
+			_, _ = c.hmacVerify.Write(p[:payloadLen])
+			hmacHash := c.hmacVerify.Sum(c.readSum[:0])[:hmacSize]
+			_, _ = c.hmacVerify.Write(hmacHash)
+			if !hmac.Equal(c.readHdr[tlsHeaderSize:tlsHMACHeaderSize], hmacHash) {
+				clear(p[:payloadLen])
+				c.sendAlert()
+				return 0, errors.New("shadow-tls: application data verification failed")
+			}
+			return payloadLen, nil
+		}
+		// Fall back to pooled readBuffer for non-appData, empty, or small caller slices.
+		c.readTarget = tlsHeaderSize + length
+		if c.readBuffer != nil {
+			pool.PutBuffer(c.readBuffer)
+			c.readBuffer = nil
+		}
+		c.readBuffer = pool.GetBuffer(c.readTarget)
+		copy(c.readBuffer[:tlsHeaderSize], c.readHdr[:tlsHeaderSize])
+	}
 	for {
 		frame, err := c.readRecord()
 		if err != nil {
@@ -294,7 +377,7 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 			c.readBuffer = nil
 		}
 		c.readBuffer = pool.GetBuffer(c.readTarget)
-		copy(c.readBuffer[:tlsHeaderSize], c.readHdr[:])
+		copy(c.readBuffer[:tlsHeaderSize], c.readHdr[:tlsHeaderSize])
 	}
 	if c.readOffset < c.readTarget {
 		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:c.readTarget])

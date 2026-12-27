@@ -65,10 +65,10 @@ type stream struct {
 	chWriteClosed   chan struct{}
 	writeClosedOnce sync.Once // Ensures chWriteClosed is closed only once
 
-	// read/write deadline (unixnano; 0 = disabled). Stored as int64 to avoid
-	// boxing a time.Time on every SetReadDeadline/SetWriteDeadline call.
-	readDeadline  atomic.Int64
-	writeDeadline atomic.Int64
+	// read/write deadlines backed by per-deadline channels (zero timer ops per
+	// Read/Write; zero-deadline fast path is a single atomic load).
+	readDeadline  smuxDeadline
+	writeDeadline smuxDeadline
 
 	// v2 stream fields(flow control)
 	numRead    uint32 // count num of bytes read
@@ -473,6 +473,78 @@ func putTimer(t *time.Timer) {
 	timerPool.Put(t)
 }
 
+var closedDeadlineCh = func() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+type smuxDeadline struct {
+	unixNs atomic.Int64
+	mu     sync.Mutex
+	ch     chan struct{}
+	timer  *time.Timer
+}
+
+func (d *smuxDeadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	if t.IsZero() {
+		d.unixNs.Store(0)
+		d.ch = nil
+		return
+	}
+	ns := common.DeadlineUnixNano(t)
+	d.unixNs.Store(ns)
+	dur := time.Until(t)
+	if dur <= 0 {
+		d.ch = nil
+		return
+	}
+	ch := make(chan struct{})
+	d.ch = ch
+	d.timer = time.AfterFunc(dur, func() {
+		d.mu.Lock()
+		if d.ch == ch {
+			close(ch)
+			d.ch = nil
+			d.timer = nil
+		}
+		d.mu.Unlock()
+	})
+}
+
+func (d *smuxDeadline) wait() (<-chan struct{}, bool) {
+	if d.unixNs.Load() == 0 {
+		return nil, false
+	}
+	d.mu.Lock()
+	ns := d.unixNs.Load()
+	ch := d.ch
+	d.mu.Unlock()
+	if ns == 0 {
+		return nil, false
+	}
+	if ch == nil {
+		return closedDeadlineCh, true
+	}
+	return ch, false
+}
+
+func (d *smuxDeadline) close() {
+	d.mu.Lock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.ch = nil
+	d.mu.Unlock()
+}
+
 // sendWindowUpdate sends a window update command to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
@@ -494,15 +566,9 @@ func (s *stream) BytesEnqueued() uint32 {
 
 // waitRead blocks until a read event occurs or a deadline is reached.
 func (s *stream) waitRead() error {
-	var deadline <-chan time.Time
-	if d := s.readDeadline.Load(); d != 0 {
-		rem := time.Until(time.Unix(0, d))
-		if rem <= 0 {
-			return ErrTimeout
-		}
-		t := getTimer(rem)
-		defer putTimer(t)
-		deadline = t.C
+	deadline, expired := s.readDeadline.wait()
+	if expired {
+		return ErrTimeout
 	}
 
 	select {
@@ -616,11 +682,6 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 	sent := 0
 	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
 
-	var waitTimer *time.Timer
-	defer func() {
-		putTimer(waitTimer)
-	}()
-
 	for {
 		// per stream sliding window control
 		// [.... [consumed... numWritten] ... win... ]
@@ -677,21 +738,9 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 			return sent, nil
 		}
 
-		var deadline <-chan time.Time
-		if d := s.writeDeadline.Load(); d != 0 {
-			rem := time.Until(time.Unix(0, d))
-			if rem <= 0 {
-				return sent, ErrTimeout
-			}
-			if waitTimer == nil {
-				waitTimer = getTimer(rem)
-			} else {
-				stopTimer(waitTimer)
-				waitTimer.Reset(rem)
-			}
-			deadline = waitTimer.C
-		} else {
-			stopTimer(waitTimer)
+		deadline, expired := s.writeDeadline.wait()
+		if expired {
+			return sent, ErrTimeout
 		}
 
 		// If there is remaining data to be sent,
@@ -745,6 +794,8 @@ func (s *stream) Close() error {
 	var once bool
 	s.dieOnce.Do(func() {
 		close(s.die)
+		s.readDeadline.close()
+		s.writeDeadline.close()
 		once = true
 	})
 
@@ -806,7 +857,7 @@ func (s *stream) GetDieCh() <-chan struct{} {
 // net.Conn.SetReadDeadline.
 // A zero time value disables the deadline.
 func (s *stream) SetReadDeadline(t time.Time) error {
-	s.readDeadline.Store(common.DeadlineUnixNano(t))
+	s.readDeadline.set(t)
 	s.wakeupReader()
 	return nil
 }
@@ -815,7 +866,7 @@ func (s *stream) SetReadDeadline(t time.Time) error {
 // net.Conn.SetWriteDeadline.
 // A zero time value disables the deadline.
 func (s *stream) SetWriteDeadline(t time.Time) error {
-	s.writeDeadline.Store(common.DeadlineUnixNano(t))
+	s.writeDeadline.set(t)
 	s.wakeupWriter()
 	return nil
 }
@@ -834,7 +885,13 @@ func (s *stream) SetDeadline(t time.Time) error {
 }
 
 // session closes
-func (s *stream) sessionClose() { s.dieOnce.Do(func() { close(s.die) }) }
+func (s *stream) sessionClose() {
+	s.dieOnce.Do(func() {
+		close(s.die)
+		s.readDeadline.close()
+		s.writeDeadline.close()
+	})
+}
 
 // LocalAddr satisfies net.Conn interface
 func (s *stream) LocalAddr() net.Addr {
@@ -938,6 +995,8 @@ func (s *stream) tryHalfCloseCleanup() {
 
 	s.dieOnce.Do(func() {
 		close(s.die)
+		s.readDeadline.close()
+		s.writeDeadline.close()
 	})
 	s.sess.streamClosed(s.id)
 }

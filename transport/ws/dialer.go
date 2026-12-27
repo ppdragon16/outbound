@@ -185,7 +185,7 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 				return rawDial(ctx, addr)
 			},
 			TLSClientConfig: s.tlsClientConfig,
-			WriteBufferSize: 16 << 10,
+			WriteBufferSize: 32 << 10,
 			WriteBufferPool: wsWriteBufferPool,
 		}
 		// Take the wss TLS layer over with utls when a known fingerprint is

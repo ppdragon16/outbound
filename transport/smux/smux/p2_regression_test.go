@@ -200,8 +200,8 @@ func TestWriteNoDeadlineCloseNoCallerBufferRace(t *testing.T) {
 
 	close(conn.release)
 	select {
-	case <-cli.shaperDone:
+	case <-cli.sendDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("shaperLoop did not exit after Session.Close")
+		t.Fatal("sendLoop did not exit after Session.Close")
 	}
 }
