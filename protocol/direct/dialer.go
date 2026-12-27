@@ -186,6 +186,26 @@ func (d *directDialer) dialDomain(ctx context.Context, network, addr string) (ne
 // cached IPs when ips[0] (the previously winning IP) has not connected yet.
 const happyEyeballsDelay = 200 * time.Millisecond
 
+var happyEyeballsTimerPool sync.Pool
+
+func getHappyEyeballsTimer(d time.Duration) *time.Timer {
+	if t, ok := happyEyeballsTimerPool.Get().(*time.Timer); ok {
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func putHappyEyeballsTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	happyEyeballsTimerPool.Put(t)
+}
+
 // tryCachedIPs prefers entry.ips[0] (the last winning IP) to avoid spawning
 // redundant parallel connections and taking dnsCacheMu.Lock() on every dial.
 // If ips[0] fails or takes longer than happyEyeballsDelay, the remaining cached
@@ -211,10 +231,10 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 		primaryCh <- dialRes{conn: conn, addr: ips[0], err: err}
 	}()
 
-	timer := time.NewTimer(happyEyeballsDelay)
+	timer := getHappyEyeballsTimer(happyEyeballsDelay)
 	select {
 	case r := <-primaryCh:
-		timer.Stop()
+		putHappyEyeballsTimer(timer)
 		primaryCancel()
 		if r.err == nil {
 			// Primary won and TTL is already fresh: skip dnsCacheMu write lock.
@@ -223,9 +243,10 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 		// Primary failed fast: race remaining cached IPs.
 		return d.raceIPs(ctx, network, addr, ips[1:])
 	case <-timer.C:
+		putHappyEyeballsTimer(timer)
 		// Primary still in flight after stagger: race secondary IPs against it.
 	case <-ctx.Done():
-		timer.Stop()
+		putHappyEyeballsTimer(timer)
 		primaryCancel()
 		go func() {
 			if pr := <-primaryCh; pr.conn != nil {
