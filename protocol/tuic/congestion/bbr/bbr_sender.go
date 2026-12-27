@@ -464,9 +464,17 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 		}
 		b.sampler.RemoveAllObsoletePackets(now)
 	} else if len(ackedPackets) != 0 {
-		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
+		now := eventTime
+		if now.IsZero() {
+			now = b.clock.Now()
+		}
+		b.sampler.RemoveObsoletePackets(now, ackedPackets[len(ackedPackets)-1].PacketNumber-2)
 	} else if len(lostPackets) != 0 {
-		b.sampler.RemoveObsoletePackets(lostPackets[len(lostPackets)-1].PacketNumber + 1)
+		now := eventTime
+		if now.IsZero() {
+			now = b.clock.Now()
+		}
+		b.sampler.RemoveObsoletePackets(now, lostPackets[len(lostPackets)-1].PacketNumber+1)
 	}
 
 	if isRoundStart {

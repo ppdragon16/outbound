@@ -225,24 +225,48 @@ func TestBandwidthSamplerShrinkOnIdleAndLowUtil(t *testing.T) {
 		t.Fatalf("after zero-time drain: present=%d cap=%d, want 0, %d", present, zeroTimeCap, defaultConnectionStateMapQueueSize)
 	}
 
-	// Grow again, then keep 2 packets pinned while invoking RemoveUpTo repeatedly.
+	// Grow again, then keep 2 packets pinned and exercise the underutilized
+	// shrink cooldown (no thrash during brief troughs between bursts).
 	const base = congestion.PacketNumber(base3 + burst + 10)
 	for i := range burst {
 		bs.OnPacketSent(now.Add(8*time.Second+time.Duration(i)*time.Millisecond), base+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
 	}
-	bs.RemoveObsoletePackets(base + burst - 2)
+	bs.RemoveObsoletePackets(now.Add(9*time.Second), base+burst-2)
 	_, afterDrainCap := bs.ConnectionStateMapStats()
-	for range underutilizedShrinkOps {
-		bs.RemoveObsoletePackets(base + burst - 2)
+	for range 500 {
+		bs.RemoveObsoletePackets(now.Add(10*time.Second), base+burst-2)
 	}
+	if _, capDuringCooldown := bs.ConnectionStateMapStats(); capDuringCooldown != afterDrainCap {
+		t.Fatalf("underutilized ring shrank within cooldown: before=%d during=%d", afterDrainCap, capDuringCooldown)
+	}
+
+	// Past the 5s cooldown since last high util (~9.023s), the ring halves once and
+	// resets the cooldown so an immediate follow-up does not shrink again.
+	bs.RemoveObsoletePackets(now.Add(14*time.Second+100*time.Millisecond), base+burst-2)
 	present, afterLowUtilCap := bs.ConnectionStateMapStats()
 	if present != 2 {
 		t.Fatalf("expected 2 remaining packets, got %d", present)
 	}
 	if afterLowUtilCap >= afterDrainCap {
-		t.Fatalf("expected underutilized ring to shrink: before=%d after=%d", afterDrainCap, afterLowUtilCap)
+		t.Fatalf("expected underutilized ring to shrink after cooldown: before=%d after=%d", afterDrainCap, afterLowUtilCap)
+	}
+	bs.RemoveObsoletePackets(now.Add(15*time.Second+100*time.Millisecond), base+burst-2)
+	if _, afterImmediateFollowUp := bs.ConnectionStateMapStats(); afterImmediateFollowUp != afterLowUtilCap {
+		t.Fatalf("ring shrank again within reset cooldown: prev=%d after=%d", afterLowUtilCap, afterImmediateFollowUp)
 	}
 	if bs.connectionStateMap.GetEntry(base+burst-2) == nil || bs.connectionStateMap.GetEntry(base+burst-1) == nil {
 		t.Fatal("remaining tracked packets lost after underutilized shrink")
+	}
+
+	// Zero-time RemoveObsoletePackets shrinks after underutilizedShrinkOps calls.
+	beforeZeroCap := afterLowUtilCap
+	for range underutilizedShrinkOps {
+		bs.RemoveObsoletePackets(time.Time{}, base+burst-2)
+	}
+	if _, afterZeroCap := bs.ConnectionStateMapStats(); afterZeroCap >= beforeZeroCap {
+		t.Fatalf("expected zero-time RemoveObsoletePackets to shrink: before=%d after=%d", beforeZeroCap, afterZeroCap)
+	}
+	if bs.connectionStateMap.GetEntry(base+burst-2) == nil || bs.connectionStateMap.GetEntry(base+burst-1) == nil {
+		t.Fatal("remaining tracked packets lost after zero-time underutilized shrink")
 	}
 }

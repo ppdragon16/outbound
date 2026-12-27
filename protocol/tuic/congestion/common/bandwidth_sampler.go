@@ -372,8 +372,12 @@ func (b *BandwidthSampler) OnPacketSent(
 		bytesInFlight+bytes,
 		b,
 	))
-	if sentTimeNs != invalidRelTimeNs && b.connectionStateMap.entries.Len() > defaultConnectionStateMapQueueSize {
-		b.lastHighUtilNs = sentTimeNs
+	if sentTimeNs != invalidRelTimeNs {
+		ringCap := len(b.connectionStateMap.entries.ring)
+		ringLen := b.connectionStateMap.entries.Len()
+		if ringLen > defaultConnectionStateMapQueueSize || (ringCap > defaultConnectionStateMapQueueSize && ringLen*8 > ringCap) {
+			b.lastHighUtilNs = sentTimeNs
+		}
 	}
 }
 
@@ -461,8 +465,34 @@ func (b *BandwidthSampler) OnAppLimited() {
 	b.endOfAppLimitedPhase = b.lastSentPacket
 }
 
-func (b *BandwidthSampler) RemoveObsoletePackets(leastUnacked congestion.PacketNumber) {
+func (b *BandwidthSampler) RemoveObsoletePackets(now time.Time, leastUnacked congestion.PacketNumber) {
 	b.connectionStateMap.RemoveUpTo(leastUnacked)
+	if b.connectionStateMap.IsEmpty() || len(b.connectionStateMap.entries.ring) <= b.connectionStateMap.entries.minSize {
+		return
+	}
+	if now.IsZero() {
+		b.connectionStateMap.ShrinkIfUnderutilized(underutilizedShrinkOps)
+		return
+	}
+	nowNs := b.toRelNs(now)
+	if nowNs == invalidRelTimeNs {
+		return
+	}
+	if b.connectionStateMap.entries.Len()*8 > len(b.connectionStateMap.entries.ring) {
+		b.lastHighUtilNs = nowNs
+		b.connectionStateMap.entries.lowUtilCount = 0
+		return
+	}
+	if b.lastHighUtilNs == invalidRelTimeNs {
+		b.lastHighUtilNs = nowNs
+		return
+	}
+	if nowNs-b.lastHighUtilNs < idleShrinkCooldownNs {
+		return
+	}
+	if b.connectionStateMap.ShrinkIfUnderutilized(1) {
+		b.lastHighUtilNs = nowNs
+	}
 }
 
 // RemoveAllObsoletePackets drains all tracked packets when no

@@ -149,9 +149,12 @@ func (p *PacketNumberIndexedQueue[T]) clearup() {
 	}
 	if p.entries.Empty() {
 		p.firstPacket = InvalidPacketNumber
-	} else {
-		p.entries.ShrinkIfUnderutilized(underutilizedShrinkOps)
 	}
+}
+
+// ShrinkIfUnderutilized delegates to the underlying RingBuffer.
+func (p *PacketNumberIndexedQueue[T]) ShrinkIfUnderutilized(minOps int) bool {
+	return p.entries.ShrinkIfUnderutilized(minOps)
 }
 
 // ShrinkIfEmpty resets the underlying ring buffer to its initial capacity

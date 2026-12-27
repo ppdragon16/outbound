@@ -693,9 +693,9 @@ func (b *bbr3Sender) OnCongestionEventEx(
 	if b.bytesInFlight <= 0 {
 		b.sampler.RemoveAllObsoletePackets(now)
 	} else if len(ackedPackets) != 0 {
-		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
+		b.sampler.RemoveObsoletePackets(now, ackedPackets[len(ackedPackets)-1].PacketNumber-2)
 	} else if len(lostPackets) != 0 {
-		b.sampler.RemoveObsoletePackets(lostPackets[len(lostPackets)-1].PacketNumber + 1)
+		b.sampler.RemoveObsoletePackets(now, lostPackets[len(lostPackets)-1].PacketNumber+1)
 	}
 	// Clear sentCwndLimited after updateProbeBWCyclePhase has consumed it so
 	// cwnd-limited transmission since the previous ACK drives ProbeBW_UP /
