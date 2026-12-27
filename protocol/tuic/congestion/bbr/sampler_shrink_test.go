@@ -26,14 +26,29 @@ func TestBBRv1DrainsAndShrinksSamplerOnIdle(t *testing.T) {
 		t.Fatalf("after burst: present=%d cap=%d, want present=%d cap>=%d", present, peakCap, burst, burst)
 	}
 
-	// ACK all packets so bytesInFlight drops to 0.
+	// ACK all packets so bytesInFlight drops to 0. Within the idle cooldown the
+	// ring stays warm to avoid burst-time grow/shrink thrash.
 	s.OnCongestionEventEx(congestion.ByteCount(burst*1200), now.Add(20*time.Millisecond), acked, nil)
 
-	present, shrunkCap := s.sampler.ConnectionStateMapStats()
+	present, cooldownCap := s.sampler.ConnectionStateMapStats()
 	if present != 0 {
 		t.Fatalf("after draining all in-flight packets: present=%d, want 0", present)
 	}
+	if cooldownCap != peakCap {
+		t.Fatalf("expected sampler RingBuffer to stay warm within cooldown: peak=%d after=%d", peakCap, cooldownCap)
+	}
+
+	// An idle keepalive packet + ACK past the cooldown shrinks back to initial cap.
+	idlePN := congestion.PacketNumber(burst)
+	idleSend := now.Add(6 * time.Second)
+	s.OnPacketSent(idleSend, 1200, idlePN, 1200, true)
+	s.OnCongestionEventEx(1200, idleSend.Add(20*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: idlePN, BytesAcked: 1200}}, nil)
+
+	present, shrunkCap := s.sampler.ConnectionStateMapStats()
+	if present != 0 {
+		t.Fatalf("after cooldown idle ACK: present=%d, want 0", present)
+	}
 	if shrunkCap >= peakCap {
-		t.Fatalf("expected sampler RingBuffer to shrink on idle: peak=%d after=%d", peakCap, shrunkCap)
+		t.Fatalf("expected sampler RingBuffer to shrink after cooldown: peak=%d after=%d", peakCap, shrunkCap)
 	}
 }

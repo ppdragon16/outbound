@@ -11,6 +11,7 @@ const (
 	invalidRelTimeNs                   = int64(math.MinInt64)
 	defaultConnectionStateMapQueueSize = 256
 	defaultCandidatesBufferSize        = 256
+	idleShrinkCooldownNs               = int64(5 * time.Second)
 )
 
 type RoundTripCount uint64
@@ -258,6 +259,7 @@ type BandwidthSampler struct {
 	endOfAppLimitedPhase congestion.PacketNumber
 
 	connectionStateMap *PacketNumberIndexedQueue[ConnectionStateOnSentPacket]
+	lastHighUtilNs     int64
 
 	recentAckPoints recentAckPoints
 	a0Candidates    RingBuffer[ackPoint]
@@ -295,6 +297,7 @@ func NewBandwidthSampler(maxAckHeightTrackerWindowLength RoundTripCount) *Bandwi
 		endOfAppLimitedPhase:      InvalidPacketNumber,
 		lastAckedPacketSentTimeNs: invalidRelTimeNs,
 		lastAckedPacketAckTimeNs:  invalidRelTimeNs,
+		lastHighUtilNs:            invalidRelTimeNs,
 	}
 	b.recentAckPoints.Clear()
 	return b
@@ -350,7 +353,7 @@ func (b *BandwidthSampler) OnPacketSent(
 
 	sentTimeNs := b.toRelNs(sentTime)
 	if bytesInFlight == 0 {
-		b.RemoveAllObsoletePackets()
+		b.RemoveAllObsoletePackets(sentTime)
 		b.lastAckedPacketAckTimeNs = sentTimeNs
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
@@ -369,6 +372,9 @@ func (b *BandwidthSampler) OnPacketSent(
 		bytesInFlight+bytes,
 		b,
 	))
+	if sentTimeNs != invalidRelTimeNs && b.connectionStateMap.entries.Len() > defaultConnectionStateMapQueueSize {
+		b.lastHighUtilNs = sentTimeNs
+	}
 }
 
 func (b *BandwidthSampler) OnCongestionEvent(
@@ -460,11 +466,22 @@ func (b *BandwidthSampler) RemoveObsoletePackets(leastUnacked congestion.PacketN
 }
 
 // RemoveAllObsoletePackets drains all tracked packets when no
-// retransmittable bytes remain in flight, allowing the underlying
-// RingBuffer to shrink back to its initial capacity immediately.
-func (b *BandwidthSampler) RemoveAllObsoletePackets() {
+// retransmittable bytes remain in flight, shrinking the underlying RingBuffer
+// back to its initial capacity once it has been idle for idleShrinkCooldownNs
+// (or immediately when now is zero).
+func (b *BandwidthSampler) RemoveAllObsoletePackets(now time.Time) {
 	if !b.connectionStateMap.IsEmpty() {
 		b.connectionStateMap.RemoveUpTo(b.connectionStateMap.LastPacket() + 1)
+	}
+	if !b.connectionStateMap.IsEmpty() || len(b.connectionStateMap.entries.ring) <= b.connectionStateMap.entries.minSize {
+		return
+	}
+	nowNs := b.toRelNs(now)
+	if nowNs != invalidRelTimeNs && b.lastHighUtilNs != invalidRelTimeNs && nowNs-b.lastHighUtilNs < idleShrinkCooldownNs {
+		return
+	}
+	if b.connectionStateMap.ShrinkIfEmpty() {
+		b.lastHighUtilNs = invalidRelTimeNs
 	}
 }
 

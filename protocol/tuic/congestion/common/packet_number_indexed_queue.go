@@ -149,14 +149,15 @@ func (p *PacketNumberIndexedQueue[T]) clearup() {
 	}
 	if p.entries.Empty() {
 		p.firstPacket = InvalidPacketNumber
-		// Reclaim peak capacity once the tracked-packet count drops to zero. The
-		// ring only ever grows; without this the sampler holds its burst-time
-		// memory forever. ShrinkIfEmpty only acts when the queue is fully drained,
-		// so it cannot thrash against grow() during active congestion control.
-		p.entries.ShrinkIfEmpty()
 	} else {
 		p.entries.ShrinkIfUnderutilized(underutilizedShrinkOps)
 	}
+}
+
+// ShrinkIfEmpty resets the underlying ring buffer to its initial capacity
+// when the queue holds no entries. Returns true if the capacity changed.
+func (p *PacketNumberIndexedQueue[T]) ShrinkIfEmpty() bool {
+	return p.entries.ShrinkIfEmpty()
 }
 
 func (p *PacketNumberIndexedQueue[T]) getEntryWraper(packetNumber congestion.PacketNumber) *entryWrapper[T] {

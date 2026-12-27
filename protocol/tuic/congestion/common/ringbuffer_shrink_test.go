@@ -189,17 +189,46 @@ func TestBandwidthSamplerShrinkOnIdleAndLowUtil(t *testing.T) {
 		t.Fatalf("after burst: present=%d cap=%d, want present=%d cap>=%d", present, peakCap, burst, burst)
 	}
 
-	// RemoveAllObsoletePackets drains all tracked entries and shrinks immediately.
-	bs.RemoveAllObsoletePackets()
+	// Draining within the idle cooldown empties the queue without shrinking,
+	// preventing grow/shrink thrash between bursts.
+	bs.RemoveAllObsoletePackets(now.Add(20 * time.Millisecond))
+	present, cooldownCap := bs.ConnectionStateMapStats()
+	if present != 0 || cooldownCap != peakCap {
+		t.Fatalf("within cooldown: present=%d cap=%d, want 0, %d", present, cooldownCap, peakCap)
+	}
+
+	// A second burst within cooldown must reuse the existing ring without reallocating.
+	const base2 = congestion.PacketNumber(burst + 10)
+	for i := range burst {
+		bs.OnPacketSent(now.Add(50*time.Millisecond+time.Duration(i)*time.Microsecond), base2+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
+	}
+	present, burst2Cap := bs.ConnectionStateMapStats()
+	if present != burst || burst2Cap != peakCap {
+		t.Fatalf("after second burst: present=%d cap=%d, want %d, %d", present, burst2Cap, burst, peakCap)
+	}
+
+	// Draining past the idle cooldown shrinks back to the initial capacity.
+	bs.RemoveAllObsoletePackets(now.Add(6 * time.Second))
 	present, shrunkCap := bs.ConnectionStateMapStats()
 	if present != 0 || shrunkCap != defaultConnectionStateMapQueueSize {
-		t.Fatalf("after RemoveAllObsoletePackets: present=%d cap=%d, want 0, %d", present, shrunkCap, defaultConnectionStateMapQueueSize)
+		t.Fatalf("after cooldown: present=%d cap=%d, want 0, %d", present, shrunkCap, defaultConnectionStateMapQueueSize)
+	}
+
+	// Zero-time RemoveAllObsoletePackets shrinks unconditionally.
+	const base3 = congestion.PacketNumber(base2 + burst + 10)
+	for i := range burst {
+		bs.OnPacketSent(now.Add(7*time.Second+time.Duration(i)*time.Microsecond), base3+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
+	}
+	bs.RemoveAllObsoletePackets(time.Time{})
+	present, zeroTimeCap := bs.ConnectionStateMapStats()
+	if present != 0 || zeroTimeCap != defaultConnectionStateMapQueueSize {
+		t.Fatalf("after zero-time drain: present=%d cap=%d, want 0, %d", present, zeroTimeCap, defaultConnectionStateMapQueueSize)
 	}
 
 	// Grow again, then keep 2 packets pinned while invoking RemoveUpTo repeatedly.
-	const base = congestion.PacketNumber(burst + 10)
+	const base = congestion.PacketNumber(base3 + burst + 10)
 	for i := range burst {
-		bs.OnPacketSent(now.Add(time.Duration(i)*time.Millisecond), base+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
+		bs.OnPacketSent(now.Add(8*time.Second+time.Duration(i)*time.Millisecond), base+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
 	}
 	bs.RemoveObsoletePackets(base + burst - 2)
 	_, afterDrainCap := bs.ConnectionStateMapStats()

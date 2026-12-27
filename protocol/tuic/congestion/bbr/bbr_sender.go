@@ -458,7 +458,11 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
 	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
 	if b.bytesInFlight <= 0 {
-		b.sampler.RemoveAllObsoletePackets()
+		now := eventTime
+		if now.IsZero() {
+			now = b.clock.Now()
+		}
+		b.sampler.RemoveAllObsoletePackets(now)
 	} else if len(ackedPackets) != 0 {
 		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
 	} else if len(lostPackets) != 0 {
