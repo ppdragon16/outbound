@@ -313,32 +313,33 @@ func (c *Conn) write(b []byte) (n int, err error) {
 	return c.Conn.Write(b)
 }
 
+func (c *Conn) unlockUDPRead() {
+	if c.readClosed.Load() && c.udpReader != nil {
+		c.udpReader.Release()
+		c.udpReader = nil
+	}
+	c.readMutex.Unlock()
+	if c.readClosed.Load() {
+		c.readMutex.Lock()
+		if c.udpReader != nil {
+			c.udpReader.Release()
+			c.udpReader = nil
+		}
+		c.readMutex.Unlock()
+	}
+}
+
 func (c *Conn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
 	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
-		n, err = c.readUDPLocked(b)
-		c.readMutex.Unlock()
-		if c.readClosed.Load() {
-			c.readMutex.Lock()
-			if c.udpReader != nil {
-				c.udpReader.Release()
-				c.udpReader = nil
-			}
-			c.readMutex.Unlock()
-		}
-		return n, err
+		defer c.unlockUDPRead()
+		return c.readUDPLocked(b)
 	}
 	defer c.readMutex.Unlock()
 	return c.read(b)
 }
 
 func (c *Conn) readUDPLocked(p []byte) (n int, err error) {
-	defer func() {
-		if c.readClosed.Load() && c.udpReader != nil {
-			c.udpReader.Release()
-			c.udpReader = nil
-		}
-	}()
 	r := c.getUDPReaderLocked()
 	if err = c.ensureReadHeaderFromLocked(r); err != nil {
 		return 0, err

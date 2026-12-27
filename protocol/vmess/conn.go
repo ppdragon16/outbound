@@ -349,6 +349,13 @@ func (c *Conn) writePacketWithPrefix(prefix, p []byte) (int, error) {
 	overhead := c.writeBodyCipher.Overhead()
 	maxPad := int(c.writePaddingGenerator.MaxPaddingLen())
 	if plainLen+overhead+maxPad > math.MaxUint16 {
+		if len(encRespHeader) > 0 {
+			if _, werr := iout.WriteFull(c.Conn, encRespHeader); werr != nil {
+				c.writeBroken = true
+				c.writeErr = werr
+				return 0, werr
+			}
+		}
 		return 0, fmt.Errorf("%w (%d bytes sealed): %w",
 			ErrDatagramTooLarge, plainLen, netproxy.DatagramDropped(io.ErrShortBuffer))
 	}

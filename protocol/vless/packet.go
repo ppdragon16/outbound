@@ -15,7 +15,7 @@ func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 func (c *Conn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
 	c.readMutex.Lock()
-	defer c.readMutex.Unlock()
+	defer c.unlockUDPRead()
 	n, err = c.readUDPLocked(p)
 	if err != nil {
 		return 0, netip.AddrPort{}, err
