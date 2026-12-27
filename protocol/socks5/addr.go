@@ -39,22 +39,63 @@ type bufferWriter interface {
 }
 
 func WriteAddr(addr string, buf bufferWriter) error {
-	addressInfo, err := AddressFromString(addr)
+	info, err := parseAddressInfo(addr)
 	if err != nil {
 		return err
 	}
-	return WriteAddrInfo(addressInfo, buf)
+	return WriteAddrInfo(&info, buf)
 }
 
 // WriteAddrInfo writes address information to buffer.
 func WriteAddrInfo(addr *AddressInfo, buf bufferWriter) error {
-	var tmp [260]byte
-	n, err := WriteAddrInfoInplace(addr, tmp[:])
-	if err != nil {
+	switch addr.Type {
+	case AddressTypeIPv4:
+		if !addr.IP.Is4() {
+			return ErrInvalidAddress
+		}
+		ip4 := addr.IP.As4()
+		if err := buf.WriteByte(byte(AddressTypeIPv4)); err != nil {
+			return err
+		}
+		for _, b := range ip4 {
+			if err := buf.WriteByte(b); err != nil {
+				return err
+			}
+		}
+	case AddressTypeIPv6:
+		if !addr.IP.Is6() {
+			return ErrInvalidAddress
+		}
+		ip16 := addr.IP.As16()
+		if err := buf.WriteByte(byte(AddressTypeIPv6)); err != nil {
+			return err
+		}
+		for _, b := range ip16 {
+			if err := buf.WriteByte(b); err != nil {
+				return err
+			}
+		}
+	case AddressTypeDomain:
+		lenDN := len(addr.Hostname)
+		if lenDN > 255 {
+			return fmt.Errorf("domain name too long: %d bytes", lenDN)
+		}
+		if err := buf.WriteByte(byte(AddressTypeDomain)); err != nil {
+			return err
+		}
+		if err := buf.WriteByte(byte(lenDN)); err != nil {
+			return err
+		}
+		if _, err := buf.WriteString(addr.Hostname); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unsupported address type: %v", addr.Type)
+	}
+	if err := buf.WriteByte(byte(addr.Port >> 8)); err != nil {
 		return err
 	}
-	_, err = buf.Write(tmp[:n])
-	return err
+	return buf.WriteByte(byte(addr.Port))
 }
 
 // WriteAddrInfoInplace writes address information to the given slice.
@@ -111,31 +152,60 @@ func WriteAddrInfoInplace(addr *AddressInfo, buf []byte) (int, error) {
 	return curr + 2, nil
 }
 
-func AddressFromString(addr string) (*AddressInfo, error) {
+// couldBeIP reports whether s could be a valid IPv4 or IPv6 literal so callers
+// can skip netip.ParseAddr (and its boxed parseAddrError allocation) on normal
+// domain names.
+func couldBeIP(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == ':' {
+			return true
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAddressInfo(addr string) (AddressInfo, error) {
 	hostname, port_, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, err
+		return AddressInfo{}, err
 	}
 	port, err := strconv.ParseUint(port_, 10, 16)
 	if err != nil {
-		return nil, fmt.Errorf("invalid port: %v", port_)
+		return AddressInfo{}, fmt.Errorf("invalid port: %v", port_)
 	}
 
-	info := &AddressInfo{Port: uint16(port)}
-
-	ip, err := netip.ParseAddr(hostname)
-	if err != nil {
-		info.Type = AddressTypeDomain
-		info.Hostname = hostname
-	} else {
-		info.IP = ip
-		if ip.Is4() {
-			info.Type = AddressTypeIPv4
-		} else {
-			info.Type = AddressTypeIPv6
+	info := AddressInfo{Port: uint16(port)}
+	if couldBeIP(hostname) {
+		if ip, err := netip.ParseAddr(hostname); err == nil {
+			info.IP = ip
+			if ip.Is4() {
+				info.Type = AddressTypeIPv4
+			} else {
+				info.Type = AddressTypeIPv6
+			}
+			return info, nil
 		}
 	}
+	info.Type = AddressTypeDomain
+	info.Hostname = hostname
 	return info, nil
+}
+
+func AddressFromString(addr string) (*AddressInfo, error) {
+	info, err := parseAddressInfo(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &info, nil
 }
 
 // PutAddrPortLen encodes ATYP + IP + PORT + payload length into buf.
