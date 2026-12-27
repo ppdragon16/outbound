@@ -93,10 +93,14 @@ func (r *AdaptiveReader) Read(p []byte) (n int, err error) {
 	}
 
 	// Large reads bypass the buffer: one syscall straight into the caller's
-	// slice, no copy, and no growth evidence (nothing was "held back").
+	// slice and no copy. Only clear lastFillFull on a short read so alternating
+	// header + bulk-payload reads keep growing the buffer for the next header.
 	if len(p) >= len(r.buf) {
-		r.lastFillFull = false
-		return r.conn.Read(p)
+		n, err = r.conn.Read(p)
+		if n < len(r.buf) {
+			r.lastFillFull = false
+		}
+		return n, err
 	}
 
 	// Grow only on evidence: the previous fill hit the buffer's exact

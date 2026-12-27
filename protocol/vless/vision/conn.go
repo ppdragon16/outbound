@@ -214,6 +214,67 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 	return n, err
 }
 
+func (vc *Conn) writeMode() (filterAppData, toDirect, broken bool, writeErr error) {
+	vc.muWrite.Lock()
+	filterAppData = vc.writeFilterApplicationData
+	toDirect = vc.toWriteDirect
+	broken = vc.writeBroken
+	writeErr = vc.writeErr
+	vc.muWrite.Unlock()
+	return filterAppData, toDirect, broken, writeErr
+}
+
+// ReadFrom implements io.ReaderFrom so uploads can hit splice(2) once Vision
+// transitions out of application-data filtering.
+func (vc *Conn) ReadFrom(r io.Reader) (n int64, err error) {
+	filterAppData, toDirect, broken, writeErr := vc.writeMode()
+	if broken {
+		return 0, writeErr
+	}
+	if filterAppData {
+		b := pool.GetBuffer(32 << 10)
+		for {
+			nr, rerr := r.Read(b)
+			if nr > 0 {
+				nw, werr := vc.Write(b[:nr])
+				n += int64(nw)
+				if werr != nil {
+					pool.PutBuffer(b)
+					return n, werr
+				}
+				if nw != nr {
+					pool.PutBuffer(b)
+					return n, io.ErrShortWrite
+				}
+			}
+			if rerr != nil {
+				pool.PutBuffer(b)
+				if errors.Is(rerr, io.EOF) {
+					return n, nil
+				}
+				return n, rerr
+			}
+			filterAppData, toDirect, broken, writeErr = vc.writeMode()
+			if broken {
+				pool.PutBuffer(b)
+				return n, writeErr
+			}
+			if !filterAppData {
+				pool.PutBuffer(b)
+				break
+			}
+		}
+	}
+	if !toDirect {
+		_n, err := netproxy.CopyPooledOrSplice(vc.overlayConn, r)
+		n += _n
+		return n, err
+	}
+	_n, err := netproxy.CopyPooledOrSplice(vc.Conn, r)
+	n += _n
+	return n, err
+}
+
 func (vc *Conn) read(b []byte) (int, error) {
 	// Iterate, never recurse: a frame whose payload is empty (a padding-only
 	// continue frame, or the End command) used to call vc.read again, so a

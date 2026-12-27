@@ -364,9 +364,68 @@ func (c *tcpConn) WriteTo(w io.Writer) (int64, error) {
 	return netproxy.CopyPooledOrSplice(w, c.Conn.Conn)
 }
 
+// ReadFrom implements io.ReaderFrom: sends the one-time VLESS request header
+// with the first chunk and then delegates directly to c.Conn.Conn so Linux
+// splice(2) is preserved on uploads.
+func (c *tcpConn) ReadFrom(r io.Reader) (int64, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if !c.metadata.IsClient {
+		return netproxy.CopyPooledOrSplice(c.Conn.Conn, r)
+	}
+	c.writeMutex.Lock()
+	once := c.onceWrite
+	broken := c.writeBroken
+	werr := c.writeErr
+	c.writeMutex.Unlock()
+	if broken {
+		return 0, werr
+	}
+	if once {
+		return netproxy.CopyPooledOrSplice(c.Conn.Conn, r)
+	}
+	var total int64
+	buf := pool.GetBuffer(32 << 10)
+	defer pool.PutBuffer(buf)
+	for {
+		nr, rerr := r.Read(buf)
+		if nr > 0 {
+			nw, werr := c.Write(buf[:nr])
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil
+			}
+			return total, rerr
+		}
+		c.writeMutex.Lock()
+		once = c.onceWrite
+		broken = c.writeBroken
+		werr = c.writeErr
+		c.writeMutex.Unlock()
+		if broken {
+			return total, werr
+		}
+		if once {
+			break
+		}
+	}
+	n, err := netproxy.CopyPooledOrSplice(c.Conn.Conn, r)
+	return total + n, err
+}
+
 var (
 	_ net.Conn             = (*tcpConn)(nil)
 	_ io.WriterTo          = (*tcpConn)(nil)
+	_ io.ReaderFrom        = (*tcpConn)(nil)
 	_ netproxy.CloseWriter = (*tcpConn)(nil)
 )
 

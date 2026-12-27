@@ -24,6 +24,7 @@ import (
 	xtls "crypto/tls"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"golang.org/x/net/http2"
 )
@@ -363,7 +364,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				_ = rawConn.SetDeadline(time.Time{})
 				deadlineCleared = true
-				buffered := netproxy.NewBufferedConn(rawConn, br)
+				var buffered net.Conn = rawConn
+				if br.Buffered() > 0 {
+					buffered = netproxy.NewBufferedConn(rawConn, br)
+				}
 				// Publish for Read/Close/deadlines now, but defer c.established
 				// until after buffered.Write(b) completes so concurrent Writes
 				// stay serialized behind muShake until the initial payload lands.
@@ -562,6 +566,41 @@ func (c *Conn) WriteTo(w io.Writer) (int64, error) {
 		return 0, nil
 	}
 	return netproxy.CopyPooledOrSplice(w, conn)
+}
+
+// ReadFrom implements io.ReaderFrom so plain HTTP/1.1 CONNECT tunnels can hit
+// kernel splice(2) via netproxy.CopyPooledOrSplice once established.
+func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
+	if p := c.established.Load(); p != nil {
+		return netproxy.CopyPooledOrSplice(*p, r)
+	}
+	var total int64
+	buf := pool.GetBuffer(32 << 10)
+	defer pool.PutBuffer(buf)
+	for c.established.Load() == nil {
+		nr, rerr := r.Read(buf)
+		if nr > 0 {
+			nw, werr := c.Write(buf[:nr])
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
+	if p := c.established.Load(); p != nil {
+		n, err := netproxy.CopyPooledOrSplice(*p, r)
+		return total + n, err
+	}
+	return total, nil
 }
 
 func (c *Conn) Close() error {

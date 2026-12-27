@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"net"
+	"syscall"
 
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -18,8 +19,7 @@ func CopyPooledOrSplice(w io.Writer, src io.Reader) (int64, error) {
 	if wt, ok := src.(io.WriterTo); ok {
 		return wt.WriteTo(w)
 	}
-	switch src.(type) {
-	case *net.TCPConn, *net.UnixConn:
+	if _, ok := src.(syscall.Conn); ok {
 		if rf, ok := w.(io.ReaderFrom); ok {
 			return rf.ReadFrom(src)
 		}
@@ -81,6 +81,11 @@ func (c *BufferedConn) WriteTo(w io.Writer) (int64, error) {
 	}
 	n, err := CopyPooledOrSplice(w, c.Conn)
 	return total + n, err
+}
+
+// ReadFrom delegates directly to c.Conn so upload splice(2) is preserved.
+func (c *BufferedConn) ReadFrom(src io.Reader) (int64, error) {
+	return CopyPooledOrSplice(c.Conn, src)
 }
 
 // bufferedCloseWriteConn composes *BufferedConn with CloseWriter so callers

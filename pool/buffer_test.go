@@ -61,7 +61,7 @@ func resetAllClasses() {
 	for i := range classPools {
 		resetOneClass(i)
 	}
-	retainedBytes.Store(0)
+	budgetCounter.retainedBytes.Store(0)
 	reclaimGate.creditsDirty.Store(false)
 }
 
@@ -664,7 +664,7 @@ func TestSweepDemotesPrefixToFallback(t *testing.T) {
 		t.Fatalf("ring n = %d, want %d (warm set kept)", p.n, warmCount)
 	}
 	// After sweep flushes local credit, retainedBytes equals exact remaining live bytes.
-	if got, want := retainedBytes.Load(), int64(warmCount*class); got != want {
+	if got, want := budgetCounter.retainedBytes.Load(), int64(warmCount*class); got != want {
 		t.Fatalf("retainedBytes after sweep = %d, want %d", got, want)
 	}
 	if got := drainFallback(i); raceDetector && got == 0 {
@@ -995,7 +995,7 @@ func BenchmarkSweepLockHold(b *testing.B) {
 					p.putSecs[j] = oldSec
 				}
 				p.mu.Unlock()
-				retainedBytes.Store(0)
+				budgetCounter.retainedBytes.Store(0)
 				p.sweepExpired(i, now)
 				drainFallback(i)
 			}
@@ -1425,7 +1425,7 @@ func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
 	if got := totalDemoted(p); got != beforeDemoted {
 		t.Fatalf("non-expired full ring demoted %d entries, want 0", got-beforeDemoted)
 	}
-	if got := retainedBytes.Load(); got != satBudget {
+	if got := budgetCounter.retainedBytes.Load(); got != satBudget {
 		t.Fatalf("retainedBytes = %d, want %d", got, satBudget)
 	}
 
@@ -1441,7 +1441,7 @@ func TestFullBudgetSaturationAndExpiredHeadFastPath(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got := retainedBytes.Load(); got > satBudget {
+	if got := budgetCounter.retainedBytes.Load(); got > satBudget {
 		t.Fatalf("retainedBytes (%d) exceeded poolBudgetTotal (%d)", got, satBudget)
 	}
 

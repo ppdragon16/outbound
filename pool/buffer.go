@@ -327,7 +327,14 @@ var (
 	// cached per-shard/per-ring local credits.
 	budgetMu        sync.Mutex
 	poolBudgetTotal atomic.Int64
-	retainedBytes   atomic.Int64
+
+	// budgetCounter isolates retainedBytes on its own cache line so credit
+	// refills/flushes never false-share with poolBudgetTotal or reclaimGate.
+	budgetCounter struct {
+		_             cpu.CacheLinePad
+		retainedBytes atomic.Int64
+		_             cpu.CacheLinePad
+	}
 
 	// reclaimGate isolates creditsDirty and reclaiming on their own cache line
 	// so hot-path creditsDirty.Load() never false-shares with retainedBytes or
@@ -698,7 +705,7 @@ func reclaimIdleCredits() int64 {
 		}
 	}
 	if reclaimed > 0 {
-		retainedBytes.Add(-reclaimed)
+		budgetCounter.retainedBytes.Add(-reclaimed)
 		// If we reclaimed something and skipped a contended lock, allow a
 		// follow-up scan in case that lock also held idle credit. When
 		// reclaimed == 0 (saturated budget), leave creditsDirty false until a
@@ -732,7 +739,7 @@ func acquireCreditNoReclaim(credit *int64, need, quantum int64) (ok, surplus boo
 	}
 	for {
 		short := need - *credit
-		cur := retainedBytes.Load()
+		cur := budgetCounter.retainedBytes.Load()
 		avail := poolBudgetTotal.Load() - cur
 		if avail < short {
 			return false, false
@@ -744,7 +751,7 @@ func acquireCreditNoReclaim(credit *int64, need, quantum int64) (ok, surplus boo
 		if grant > avail {
 			grant = avail
 		}
-		if retainedBytes.CompareAndSwap(cur, cur+grant) {
+		if budgetCounter.retainedBytes.CompareAndSwap(cur, cur+grant) {
 			*credit += grant - need
 			return true, *credit > 0
 		}
@@ -759,7 +766,7 @@ func releaseCredit(credit *int64, bytes, quantum int64) {
 	if *credit >= 2*quantum {
 		flush := *credit - quantum
 		*credit = quantum
-		retainedBytes.Add(-flush)
+		budgetCounter.retainedBytes.Add(-flush)
 	}
 }
 
@@ -1032,7 +1039,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 	}
 	// Flush local byte credit on sweep so idle classes return budget to the global pool.
 	if (detach > 0 || p.n == 0) && p.credit > 0 {
-		retainedBytes.Add(-p.credit)
+		budgetCounter.retainedBytes.Add(-p.credit)
 		p.credit = 0
 	}
 	if shrink {
@@ -1091,7 +1098,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 			sh.credit = 0
 			sh.mu.Unlock()
 			if flush > 0 {
-				retainedBytes.Add(-flush)
+				budgetCounter.retainedBytes.Add(-flush)
 			}
 			p.shards[s].demoted.Add(uint64(nDet))
 			for j := 0; j < nDet; j++ {
@@ -1103,7 +1110,7 @@ func (p *classPool) sweepExpired(i int, now time.Time) {
 			flush := sh.credit
 			sh.credit = 0
 			sh.mu.Unlock()
-			retainedBytes.Add(-flush)
+			budgetCounter.retainedBytes.Add(-flush)
 			continue
 		}
 		shHasCredit := sh.credit > 0
@@ -1230,7 +1237,7 @@ func AllClassStats() ([]ClassStats, BudgetStats) {
 	}
 	budget := BudgetStats{
 		TotalBytes:    poolBudgetTotal.Load(),
-		ReservedBytes: retainedBytes.Load(),
+		ReservedBytes: budgetCounter.retainedBytes.Load(),
 		ActualBytes:   actual,
 	}
 	return out, budget

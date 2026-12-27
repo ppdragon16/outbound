@@ -1,6 +1,7 @@
 package trojanc
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -70,6 +71,60 @@ func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []
 // without falling back to stdlib's unpooled 32 KiB io.Copy buffer.
 func (c *Conn) WriteTo(w io.Writer) (int64, error) {
 	return netproxy.CopyPooledOrSplice(w, c.Conn)
+}
+
+// ReadFrom sends the one-time Trojan header with the first chunk and then
+// delegates directly to c.Conn for CommandConnect so uploads can use splice(2).
+func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
+	if c.command != CommandConnect {
+		buf := pool.GetBuffer(32 << 10)
+		defer pool.PutBuffer(buf)
+		return io.CopyBuffer(struct{ io.Writer }{c}, r, buf)
+	}
+	c.writeMutex.Lock()
+	once := c.onceWrite
+	broken := c.writeBroken
+	c.writeMutex.Unlock()
+	if broken {
+		return 0, net.ErrClosed
+	}
+	if once {
+		return netproxy.CopyPooledOrSplice(c.Conn, r)
+	}
+	var total int64
+	buf := pool.GetBuffer(32 << 10)
+	defer pool.PutBuffer(buf)
+	for {
+		nr, rerr := r.Read(buf)
+		if nr > 0 {
+			nw, werr := c.Write(buf[:nr])
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil
+			}
+			return total, rerr
+		}
+		c.writeMutex.Lock()
+		once = c.onceWrite
+		broken = c.writeBroken
+		c.writeMutex.Unlock()
+		if broken {
+			return total, net.ErrClosed
+		}
+		if once {
+			break
+		}
+	}
+	n, err := netproxy.CopyPooledOrSplice(c.Conn, r)
+	return total + n, err
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {

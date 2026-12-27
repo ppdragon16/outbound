@@ -2,9 +2,18 @@ package netproxy
 
 import (
 	"net"
+	"net/netip"
 )
 
 var UnsupportedTunnelTypeError = net.UnknownNetworkError("unsupported tunnel type")
+
+type writeToAddrPortConn interface {
+	WriteToAddrPort(b []byte, addr netip.AddrPort) (int, error)
+}
+
+type readFromAddrPortConn interface {
+	ReadFromAddrPort(b []byte) (int, netip.AddrPort, error)
+}
 
 type CloseWriter interface {
 	CloseWrite() error
@@ -37,10 +46,21 @@ type BindPacketConn struct {
 }
 
 func (c *BindPacketConn) Write(b []byte) (int, error) {
+	if ua, ok := c.Address.(*net.UDPAddr); ok && ua != nil {
+		if ap := ua.AddrPort(); ap.IsValid() {
+			if wc, ok := c.PacketConn.(writeToAddrPortConn); ok {
+				return wc.WriteToAddrPort(b, ap)
+			}
+		}
+	}
 	return c.WriteTo(b, c.Address)
 }
 
 func (c *BindPacketConn) Read(b []byte) (n int, err error) {
+	if rc, ok := c.PacketConn.(readFromAddrPortConn); ok {
+		n, _, err = rc.ReadFromAddrPort(b)
+		return
+	}
 	n, _, err = c.ReadFrom(b)
 	return
 }

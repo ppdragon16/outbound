@@ -91,8 +91,8 @@ func TestFrameReaderAdaptiveGrowthAndRemainder(t *testing.T) {
 	}
 	// Bypass: an empty buffer + caller slice >= buffer capacity reads
 	// straight into the slice (one syscall, recorded request len equals the
-	// slice size), leaves the buffer untouched, and does not count as
-	// growth evidence.
+	// slice size), leaves the buffer untouched, and preserves lastFillFull
+	// when the bypass read actually returned at least len(r.buf) bytes.
 	before := len(r2.buf)
 	if _, err := r2.Read(make([]byte, maxAdaptiveReadBufferSize)); err != nil {
 		t.Fatal(err)
@@ -103,10 +103,38 @@ func TestFrameReaderAdaptiveGrowthAndRemainder(t *testing.T) {
 	if len(r2.buf) != before {
 		t.Fatalf("bypass read grew the buffer: %d", len(r2.buf))
 	}
-	if r2.lastFillFull {
-		t.Fatal("bypass read must not count as growth evidence")
+	if !r2.lastFillFull {
+		t.Fatal("full bypass read must preserve lastFillFull for alternating header+payload bulk growth")
 	}
 	_ = cr.maxReq
+}
+
+// Alternating small header reads and large payload bypass reads must still
+// grow the internal buffer so headers benefit from read coalescing under bulk
+// traffic.
+func TestFrameReaderAlternatingHeaderPayloadGrows(t *testing.T) {
+	cr := &chunkReader{data: bytes.Repeat([]byte{0x42}, 1<<20)}
+	r := NewAdaptiveReader(cr)
+	defer r.Release()
+
+	hdr := make([]byte, 8)
+	payload := make([]byte, 16384)
+	for range 8 {
+		if _, err := r.Read(hdr); err != nil {
+			t.Fatal(err)
+		}
+		for r.start < r.end {
+			if _, err := r.Read(make([]byte, r.end-r.start)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.Read(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(r.buf) <= minAdaptiveReadBufferSize {
+		t.Fatalf("buffer did not grow under alternating header+payload reads: %d", len(r.buf))
+	}
 }
 
 // A session that was busy once must not pin a large buffer forever: small
