@@ -484,6 +484,7 @@ type smuxDeadline struct {
 	mu     sync.Mutex
 	ch     chan struct{}
 	timer  *time.Timer
+	armed  bool
 	closed bool
 }
 
@@ -493,30 +494,49 @@ func (d *smuxDeadline) set(t time.Time) {
 	if d.closed {
 		return
 	}
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
+	if d.timer != nil && d.armed {
+		if d.timer.Stop() {
+			d.armed = false
+		} else {
+			// Timer already fired; its callback may be racing for d.mu.
+			// Detach the old timer/channel so the stale callback is a no-op.
+			d.timer = nil
+			d.ch = nil
+			d.armed = false
+		}
 	}
 	if t.IsZero() {
 		d.unixNs.Store(0)
-		d.ch = nil
+		// Keep stopped d.timer and open d.ch parked for zero-alloc reuse;
+		// wait() checks unixNs == 0 before inspecting d.ch.
 		return
 	}
 	ns := common.DeadlineUnixNano(t)
 	d.unixNs.Store(ns)
 	dur := time.Until(t)
 	if dur <= 0 {
+		// Past deadline: clear d.ch so wait() sees (closedDeadlineCh, true).
+		// Also clear d.timer to preserve the invariant (d.timer != nil => d.ch != nil).
 		d.ch = nil
+		d.timer = nil
+		d.armed = false
+		return
+	}
+	if d.timer != nil && d.ch != nil {
+		d.armed = true
+		d.timer.Reset(dur)
 		return
 	}
 	ch := make(chan struct{})
 	d.ch = ch
+	d.armed = true
 	d.timer = time.AfterFunc(dur, func() {
 		d.mu.Lock()
-		if d.ch == ch {
+		if d.ch == ch && d.armed {
 			close(ch)
 			d.ch = nil
 			d.timer = nil
+			d.armed = false
 		}
 		d.mu.Unlock()
 	})
@@ -544,9 +564,12 @@ func (d *smuxDeadline) close() {
 	d.closed = true
 	d.unixNs.Store(0)
 	if d.timer != nil {
-		d.timer.Stop()
+		if d.armed {
+			d.timer.Stop()
+		}
 		d.timer = nil
 	}
+	d.armed = false
 	d.ch = nil
 	d.mu.Unlock()
 }

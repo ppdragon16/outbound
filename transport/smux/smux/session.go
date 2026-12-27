@@ -156,12 +156,17 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		nextStreamID = 1
 	}
 
+	var chAccepts chan *stream
+	if !client {
+		chAccepts = make(chan *stream, defaultAcceptBacklog)
+	}
+
 	s := &Session{
 		conn:               conn,
 		config:             config,
 		nextStreamID:       nextStreamID,
 		streams:            make(map[uint32]*stream),
-		chAccepts:          make(chan *stream, defaultAcceptBacklog),
+		chAccepts:          chAccepts,
 		bucket:             int32(config.MaxReceiveBuffer),
 		bucketNotify:       make(chan struct{}, 1),
 		chSocketReadError:  make(chan struct{}),
@@ -490,6 +495,12 @@ func (s *Session) recvLoop() {
 			if hdr.Length() != 0 {
 				s.notifyProtoError(ErrInvalidProtocol)
 				return
+			}
+			if s.chAccepts == nil {
+				// Client sessions do not accept peer-initiated streams; ignore
+				// unexpected SYN frames without leaking into s.streams or blocking
+				// recvLoop forever on a nil chAccepts channel.
+				continue
 			}
 			var accepted *stream
 			s.streamLock.Lock()
