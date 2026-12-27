@@ -289,12 +289,27 @@ func (vc *Conn) read(b []byte) (int, error) {
 			return n, err
 		}
 		if vc.readRemainingPadding > 0 {
-			n, err := io.CopyN(io.Discard, &vc.reader, int64(vc.readRemainingPadding))
-			// Decrement by what was actually copied: on a short read the
-			// remainder still has to be skipped next time.
-			vc.readRemainingPadding -= int(n)
-			if err != nil {
-				return 0, err
+			dst := b
+			var discardScratch [256]byte
+			if len(dst) == 0 {
+				dst = discardScratch[:]
+			}
+			noProgress := 0
+			for vc.readRemainingPadding > 0 {
+				n, err := vc.reader.Read(dst[:min(len(dst), vc.readRemainingPadding)])
+				if n > 0 {
+					vc.readRemainingPadding -= n
+					noProgress = 0
+				}
+				if err != nil {
+					return 0, err
+				}
+				if n == 0 {
+					noProgress++
+					if noProgress >= 100 {
+						return 0, io.ErrNoProgress
+					}
+				}
 			}
 		}
 		if vc.toReadDirect {

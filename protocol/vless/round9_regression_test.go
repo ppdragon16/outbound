@@ -66,3 +66,23 @@ func TestVLESSVisionTCPPreservesWriterToAndUDPUsesPacketConn(t *testing.T) {
 		t.Fatalf("VLESS Vision UDP returned %T, want *vision.PacketConn", udpConn)
 	}
 }
+
+func TestVLESSCmdKeyInlinedAndIsolated(t *testing.T) {
+	src := make([]byte, 16)
+	for i := range src {
+		src[i] = byte(0x10 + i)
+	}
+	want := append([]byte(nil), src...)
+	c, err := newConnContextWithAddons(context.Background(), &partialFailConn{}, Metadata{}, src, nil)
+	if err != nil {
+		t.Fatalf("newConnContextWithAddons: %v", err)
+	}
+	defer c.Close()
+	src[0] ^= 0xff
+	if string(c.cmdKey) != string(want) {
+		t.Fatalf("cmdKey = %x, want %x", c.cmdKey, want)
+	}
+	if len(c.cmdKey) == 0 || &c.cmdKey[0] != &c.cmdKeyBuf[0] {
+		t.Fatalf("expected 16-byte cmdKey to be backed by inline cmdKeyBuf")
+	}
+}

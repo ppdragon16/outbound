@@ -40,6 +40,7 @@ type Conn struct {
 	net.Conn
 	metadata            Metadata
 	cmdKey              []byte
+	cmdKeyBuf           [16]byte
 	cachedProxyAddrIpIP netip.AddrPort
 
 	writeMutex      sync.Mutex
@@ -124,13 +125,16 @@ func NewConnContext(ctx context.Context, conn net.Conn, metadata Metadata, cmdKe
 func newConnContextWithAddons(ctx context.Context, conn net.Conn, metadata Metadata, cmdKey []byte, premarshaledAddons []byte) (c *Conn, err error) {
 
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
-	key := make([]byte, len(cmdKey))
-	copy(key, cmdKey)
 	c = &Conn{
 		Conn:     conn,
 		metadata: metadata,
-		cmdKey:   key,
 	}
+	if len(cmdKey) <= len(c.cmdKeyBuf) {
+		c.cmdKey = c.cmdKeyBuf[:len(cmdKey)]
+	} else {
+		c.cmdKey = make([]byte, len(cmdKey))
+	}
+	copy(c.cmdKey, cmdKey)
 	if metadata.Network == "udp" && metadata.Flow != XRV {
 		if c.metadata.CachedAddr.IsValid() {
 			c.cachedProxyAddrIpIP = netip.AddrPortFrom(c.metadata.CachedAddr, c.metadata.Port)

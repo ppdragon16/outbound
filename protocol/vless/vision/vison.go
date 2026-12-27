@@ -81,12 +81,13 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 	}
 	var t reflect.Type
 	var p unsafe.Pointer
-	typed := false
 	c.closeConn = ic
 	if tlsConn, ok := ic.(*utls.Conn); ok {
 		c.Conn = tlsConn.NetConn()
 		c.tlsConn = tlsConn
-		typed = useBuffers(tlsConn)
+		if useBuffers(tlsConn) {
+			return c, nil
+		}
 		t = reflect.TypeOf(tlsConn).Elem()
 		p = unsafe.Pointer(tlsConn)
 	} else if tlsConn, ok := ic.(*xtls.Conn); ok {
@@ -97,21 +98,22 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 	} else if utlsConn, ok := ic.(*utls.UConn); ok {
 		c.Conn = utlsConn.NetConn()
 		c.tlsConn = utlsConn
-		typed = useBuffers(utlsConn.Conn)
+		if useBuffers(utlsConn.Conn) {
+			return c, nil
+		}
 		t = reflect.TypeOf(utlsConn.Conn).Elem()
 		p = unsafe.Pointer(utlsConn.Conn)
 	} else if realityConn, ok := ic.(*tls.RealityUConn); ok {
 		// logrus.Infoln("realityConn")
 		c.Conn = realityConn.NetConn()
 		c.tlsConn = realityConn.UConn
-		typed = useBuffers(realityConn.Conn)
+		if useBuffers(realityConn.Conn) {
+			return c, nil
+		}
 		t = reflect.TypeOf(realityConn.Conn).Elem()
 		p = unsafe.Pointer(realityConn.Conn)
 	} else {
 		return nil, fmt.Errorf("XTLS only supports TLS and REALITY directly for now: %T", ic)
-	}
-	if typed {
-		return c, nil
 	}
 	// Fallback for TLS implementations without VisionReadBuffers
 	// (crypto/tls always lands here, and so do utls builds that predate the

@@ -5,6 +5,7 @@ package vision
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -113,4 +114,96 @@ func TestVisionReadPaddingRemainderIsTracked(t *testing.T) {
 	if vc.readRemainingPadding != 0 {
 		t.Fatalf("readRemainingPadding = %d, want 0 after the skip", vc.readRemainingPadding)
 	}
+}
+
+type zeroProgressOverlay struct {
+	streamOverlay
+	calls int
+}
+
+func (z *zeroProgressOverlay) Read(p []byte) (int, error) {
+	z.calls++
+	return 0, nil
+}
+
+type shortReadOverlay struct {
+	data []byte
+	pos  int
+}
+
+func (s *shortReadOverlay) Read(p []byte) (int, error) {
+	if s.pos >= len(s.data) {
+		return 0, io.EOF
+	}
+	n := min(len(p), 3, len(s.data)-s.pos)
+	copy(p, s.data[s.pos:s.pos+n])
+	s.pos += n
+	return n, nil
+}
+func (s *shortReadOverlay) Write(p []byte) (int, error)      { return len(p), nil }
+func (s *shortReadOverlay) Close() error                     { return nil }
+func (s *shortReadOverlay) LocalAddr() net.Addr              { return nil }
+func (s *shortReadOverlay) RemoteAddr() net.Addr             { return nil }
+func (s *shortReadOverlay) SetDeadline(time.Time) error      { return nil }
+func (s *shortReadOverlay) SetReadDeadline(time.Time) error  { return nil }
+func (s *shortReadOverlay) SetWriteDeadline(time.Time) error { return nil }
+
+func TestVisionReadPaddingDiscardEdgeCases(t *testing.T) {
+	t.Run("padding larger than caller buffer with short reads", func(t *testing.T) {
+		stream := append(bytes.Repeat([]byte{0xEE}, 500), contentFrame([]byte("Z!"), 0)...)
+		overlay := &shortReadOverlay{data: stream}
+		vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
+		vc.reader.vision = vc
+		vc.readLastCommand = commandPaddingContinue
+		vc.readRemainingPadding = 500
+
+		buf := make([]byte, 16)
+		n, err := vc.Read(buf)
+		if err != nil && err != io.EOF {
+			t.Fatalf("Read: %v", err)
+		}
+		if got := string(buf[:n]); got != "Z!" {
+			t.Fatalf("payload = %q, want %q", got, "Z!")
+		}
+		if vc.readRemainingPadding != 0 {
+			t.Fatalf("readRemainingPadding = %d, want 0", vc.readRemainingPadding)
+		}
+	})
+
+	t.Run("zero-length caller buffer uses stack scratch", func(t *testing.T) {
+		stream := append(bytes.Repeat([]byte{0xAA}, 300), contentFrame([]byte("OK"), 0)...)
+		overlay := &streamOverlay{r: bytes.NewReader(stream)}
+		vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
+		vc.reader.vision = vc
+		vc.readLastCommand = commandPaddingContinue
+		vc.readRemainingPadding = 300
+
+		n, err := vc.Read(nil)
+		if err != nil {
+			t.Fatalf("Read(nil): %v", err)
+		}
+		if n != 0 || vc.readRemainingPadding != 0 || vc.readRemainingContent != 2 {
+			t.Fatalf("after Read(nil): n=%d pad=%d content=%d", n, vc.readRemainingPadding, vc.readRemainingContent)
+		}
+		buf := make([]byte, 4)
+		n, err = vc.Read(buf)
+		if err != nil && err != io.EOF {
+			t.Fatalf("Read(buf): %v", err)
+		}
+		if got := string(buf[:n]); got != "OK" {
+			t.Fatalf("payload = %q, want %q", got, "OK")
+		}
+	})
+
+	t.Run("no progress returns ErrNoProgress", func(t *testing.T) {
+		overlay := &zeroProgressOverlay{}
+		vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
+		vc.reader.vision = vc
+		vc.readLastCommand = commandPaddingContinue
+		vc.readRemainingPadding = 10
+
+		if _, err := vc.Read(make([]byte, 8)); !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("err = %v, want io.ErrNoProgress", err)
+		}
+	})
 }
