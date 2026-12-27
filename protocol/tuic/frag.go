@@ -195,12 +195,16 @@ func fragWriteNativeInto(quicConn quic.Connection, scratch []byte, connId, pktId
 
 		var err error
 		if hasPrefixSender {
-			var hdrBuf [32]byte
+			hdrBuf := scratch
+			if len(hdrBuf) < 32 {
+				var fallback [32]byte
+				hdrBuf = fallback[:]
+			}
 			var hdr []byte
 			if fragID == 0 {
-				hdr = writePacketHeaderInto(hdrBuf[:], connId, pktId, fragCount, fragID, uint16(len(chunk)), addr)
+				hdr = writePacketHeaderInto(hdrBuf[:32], connId, pktId, fragCount, fragID, uint16(len(chunk)), addr)
 			} else {
-				hdr = writePacketHeaderAddrNoneInto(hdrBuf[:], connId, pktId, fragCount, fragID, uint16(len(chunk)))
+				hdr = writePacketHeaderAddrNoneInto(hdrBuf[:32], connId, pktId, fragCount, fragID, uint16(len(chunk)))
 			}
 			err = ps.SendDatagramWithPrefix(hdr, chunk)
 		} else {

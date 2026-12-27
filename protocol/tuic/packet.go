@@ -133,6 +133,7 @@ type quicStreamPacketConn struct {
 	// this association's peak frame size and reused, avoiding a shared-pool
 	// round trip per datagram. Guarded by writeMu; nilled on close.
 	writeScratch []byte
+	hdrBuf       [32]byte
 	writeMu      sync.Mutex
 
 	// deFraggers reassembles fragmented packets by PKT_ID. Guarded by
@@ -466,18 +467,26 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 			return 0, err
 		}
 	default: // native
+		ps, hasPrefix := q.quicConn.(datagramPrefixSender)
 		if len(p)+PacketOverHead > q.maxUdpRelayPacketSize {
 			fragSize := q.maxUdpRelayPacketSize - PacketOverHead
-			if fragSize > 0 {
+			scratch := q.writeScratch
+			if hasPrefix {
+				scratch = q.hdrBuf[:]
+			} else if fragSize > 0 {
 				q.growScratch(PacketOverHead + fragSize)
+				scratch = q.writeScratch
 			}
-			err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, fragSize)
+			err = fragWriteNativeInto(q.quicConn, scratch, q.connId, pktId, ap, p, fragSize)
 			if tooLarge, ok := err.(*quic.DatagramTooLargeError); ok {
 				newFragSize := int(tooLarge.MaxDataLen) - PacketOverHead
 				if newFragSize > 0 && newFragSize < fragSize {
 					pktId = uint16(fastrand.Uint32())
-					q.growScratch(PacketOverHead + newFragSize)
-					err = fragWriteNativeInto(q.quicConn, q.writeScratch, q.connId, pktId, ap, p, newFragSize)
+					if !hasPrefix {
+						q.growScratch(PacketOverHead + newFragSize)
+						scratch = q.writeScratch
+					}
+					err = fragWriteNativeInto(q.quicConn, scratch, q.connId, pktId, ap, p, newFragSize)
 				}
 				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
 					err = netproxy.DatagramDropped(err)
@@ -486,13 +495,12 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 			if err != nil {
 				return 0, err
 			}
-		} else if ps, ok := q.quicConn.(datagramPrefixSender); ok {
-			var hdrBuf [32]byte
-			hdr := writePacketHeaderInto(hdrBuf[:], q.connId, pktId, 1, 0, uint16(len(p)), ap)
+		} else if hasPrefix {
+			hdr := writePacketHeaderInto(q.hdrBuf[:], q.connId, pktId, 1, 0, uint16(len(p)), ap)
 			err = ps.SendDatagramWithPrefix(hdr, p)
 			if tooLarge, ok := err.(*quic.DatagramTooLargeError); ok {
 				fragSize := int(tooLarge.MaxDataLen) - PacketOverHead
-				err = fragWriteNativeInto(q.quicConn, nil, q.connId, pktId, ap, p, fragSize)
+				err = fragWriteNativeInto(q.quicConn, q.hdrBuf[:], q.connId, pktId, ap, p, fragSize)
 				if _, stillTooLarge := err.(*quic.DatagramTooLargeError); stillTooLarge {
 					err = netproxy.DatagramDropped(err)
 				}

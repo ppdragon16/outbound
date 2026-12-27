@@ -73,6 +73,14 @@ type udpConn struct {
 	// memory that is being written).
 	writeScratch []byte
 	writeMu      sync.Mutex
+
+	// hdrMu + hdrBuf serialize prefix-send header encoding (and fragmented
+	// datagram emission) without escaping a per-packet [80]byte array onto
+	// the heap through the datagramPrefixSender interface. Kept separate from
+	// writeMu so Close() (which only releases writeScratch) never blocks on
+	// a stalled SendDatagramWithPrefix.
+	hdrMu  sync.Mutex
+	hdrBuf [80]byte
 }
 
 func (u *udpConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -221,16 +229,13 @@ type datagramPrefixSender interface {
 	SendDatagramWithPrefix(prefix, p []byte) error
 }
 
-func (u *udpConn) sendMessage(msg protocol.UDPMessage) error {
-	if ps, ok := u.conn.(datagramPrefixSender); ok {
-		var hdr [80]byte
-		if hdrLen := msg.SerializeHeader(hdr[:]); hdrLen > 0 {
-			err := ps.SendDatagramWithPrefix(hdr[:hdrLen], msg.Data)
-			if errors.Is(err, quic.ErrDatagramQueueFullTimeout) {
-				u.retireStalledConnection()
-			}
-			return err
+func (u *udpConn) sendMessagePrefixLocked(ps datagramPrefixSender, msg protocol.UDPMessage) error {
+	if hdrLen := msg.SerializeHeader(u.hdrBuf[:]); hdrLen > 0 {
+		err := ps.SendDatagramWithPrefix(u.hdrBuf[:hdrLen], msg.Data)
+		if errors.Is(err, quic.ErrDatagramQueueFullTimeout) {
+			u.retireStalledConnection()
 		}
+		return err
 	}
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
@@ -246,7 +251,7 @@ func (u *udpConn) sendMessage(msg protocol.UDPMessage) error {
 	return u.WritePacket(u.writeScratch, msg)
 }
 
-func (u *udpConn) sendFragmented(msg protocol.UDPMessage, maxLen int) error {
+func (u *udpConn) sendFragmentedPrefixLocked(ps datagramPrefixSender, msg protocol.UDPMessage, maxLen int) error {
 	hdrLen := msg.HeaderSize()
 	if maxLen <= hdrLen {
 		return netproxy.DatagramDropped(oops.Wrapf(errors.New("datagram max size smaller than header"), "failed to fragment datagram"))
@@ -264,13 +269,13 @@ func (u *udpConn) sendFragmented(msg protocol.UDPMessage, maxLen int) error {
 		fMsg := msg
 		fMsg.FragID = uint8(i)
 		fMsg.Data = data[start:end]
-		err := u.sendMessage(fMsg)
+		err := u.sendMessagePrefixLocked(ps, fMsg)
 		if err != nil {
 			if i == 0 {
 				if errTooLarge2, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok && int(errTooLarge2.MaxDataLen) < maxLen {
 					retryMsg := msg
 					retryMsg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
-					return u.sendFragmented(retryMsg, int(errTooLarge2.MaxDataLen))
+					return u.sendFragmentedPrefixLocked(ps, retryMsg, int(errTooLarge2.MaxDataLen))
 				}
 			}
 			if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
@@ -296,14 +301,16 @@ func (u *udpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (n int, err error
 		AddrPort:  ap,
 		Data:      b,
 	}
-	if _, ok := u.conn.(datagramPrefixSender); ok {
+	if ps, ok := u.conn.(datagramPrefixSender); ok {
+		u.hdrMu.Lock()
+		defer u.hdrMu.Unlock()
 		if u.ctx.Err() != nil {
 			return 0, io.ErrClosedPipe
 		}
-		err = u.sendMessage(msg)
+		err = u.sendMessagePrefixLocked(ps, msg)
 		if errTooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 			msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
-			if ferr := u.sendFragmented(msg, int(errTooLarge.MaxDataLen)); ferr != nil {
+			if ferr := u.sendFragmentedPrefixLocked(ps, msg, int(errTooLarge.MaxDataLen)); ferr != nil {
 				return 0, ferr
 			}
 			return len(b), nil
