@@ -140,6 +140,8 @@ func (p *PacketNumberIndexedQueue[T]) LastPacket() (packetNumber congestion.Pack
 	return p.firstPacket + congestion.PacketNumber(p.entries.Len()-1)
 }
 
+const underutilizedShrinkOps = 256
+
 func (p *PacketNumberIndexedQueue[T]) clearup() {
 	for !p.entries.Empty() && !p.entries.Front().present {
 		p.entries.PopFront()
@@ -152,6 +154,8 @@ func (p *PacketNumberIndexedQueue[T]) clearup() {
 		// memory forever. ShrinkIfEmpty only acts when the queue is fully drained,
 		// so it cannot thrash against grow() during active congestion control.
 		p.entries.ShrinkIfEmpty()
+	} else {
+		p.entries.ShrinkIfUnderutilized(underutilizedShrinkOps)
 	}
 }
 

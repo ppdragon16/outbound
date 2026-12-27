@@ -690,7 +690,9 @@ func (b *bbr3Sender) OnCongestionEventEx(
 
 	// Sampler cleanup, same least-unacked estimate as v1 (fast retransmit
 	// bounds the error by packetThreshold).
-	if len(ackedPackets) != 0 {
+	if b.bytesInFlight <= 0 {
+		b.sampler.RemoveAllObsoletePackets()
+	} else if len(ackedPackets) != 0 {
 		b.sampler.RemoveObsoletePackets(ackedPackets[len(ackedPackets)-1].PacketNumber - 2)
 	} else if len(lostPackets) != 0 {
 		b.sampler.RemoveObsoletePackets(lostPackets[len(lostPackets)-1].PacketNumber + 1)

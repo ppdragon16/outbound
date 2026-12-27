@@ -350,6 +350,7 @@ func (b *BandwidthSampler) OnPacketSent(
 
 	sentTimeNs := b.toRelNs(sentTime)
 	if bytesInFlight == 0 {
+		b.RemoveAllObsoletePackets()
 		b.lastAckedPacketAckTimeNs = sentTimeNs
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
@@ -456,6 +457,21 @@ func (b *BandwidthSampler) OnAppLimited() {
 
 func (b *BandwidthSampler) RemoveObsoletePackets(leastUnacked congestion.PacketNumber) {
 	b.connectionStateMap.RemoveUpTo(leastUnacked)
+}
+
+// RemoveAllObsoletePackets drains all tracked packets when no
+// retransmittable bytes remain in flight, allowing the underlying
+// RingBuffer to shrink back to its initial capacity immediately.
+func (b *BandwidthSampler) RemoveAllObsoletePackets() {
+	if !b.connectionStateMap.IsEmpty() {
+		b.connectionStateMap.RemoveUpTo(b.connectionStateMap.LastPacket() + 1)
+	}
+}
+
+// ConnectionStateMapStats returns the number of tracked packets and the
+// current backing ring capacity (for diagnostics and tests).
+func (b *BandwidthSampler) ConnectionStateMapStats() (present, capacity int) {
+	return b.connectionStateMap.NumberOfPresentEntries(), len(b.connectionStateMap.entries.ring)
 }
 
 func (b *BandwidthSampler) TotalBytesSent() congestion.ByteCount {

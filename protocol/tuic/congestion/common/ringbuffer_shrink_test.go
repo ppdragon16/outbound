@@ -1,6 +1,11 @@
 package common
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/quic-go/congestion"
+)
 
 func TestRingBufferShrinkIfEmpty(t *testing.T) {
 	var r RingBuffer[int]
@@ -63,5 +68,152 @@ func TestRingBufferShrinkThenRegrow(t *testing.T) {
 		if got := r.PopFront(); got != i {
 			t.Fatalf("PopFront = %d, want %d", got, i)
 		}
+	}
+}
+
+func TestRingBufferShrinkIfUnderutilized(t *testing.T) {
+	t.Run("non-wrapped and minOps threshold", func(t *testing.T) {
+		var r RingBuffer[int]
+		r.Init(4)
+		for i := range 30 {
+			r.PushBack(i)
+		}
+		if got := len(r.ring); got != 32 {
+			t.Fatalf("cap = %d, want 32", got)
+		}
+		// Leave 4 elements (4/32 == 1/8, underutilized boundary).
+		for range 26 {
+			r.PopFront()
+		}
+		const minOps = 4
+		for i := range minOps - 1 {
+			if r.ShrinkIfUnderutilized(minOps) {
+				t.Fatalf("shrank prematurely at op %d", i+1)
+			}
+		}
+		if !r.ShrinkIfUnderutilized(minOps) {
+			t.Fatal("expected shrink on minOps-th call")
+		}
+		if got := len(r.ring); got != 16 {
+			t.Fatalf("cap = %d, want 16 after halving", got)
+		}
+		for want := 26; want < 30; want++ {
+			if got := r.PopFront(); got != want {
+				t.Fatalf("PopFront = %d, want %d", got, want)
+			}
+		}
+	})
+
+	t.Run("wrapped-around and high-util reset", func(t *testing.T) {
+		var r RingBuffer[int]
+		r.Init(4)
+		for i := range 32 {
+			r.PushBack(i)
+		}
+		// Drain 28 leaving [28,29,30,31], then push 2 more to wrap tailPos < headPos (actually head=28, tail=2).
+		for range 28 {
+			r.PopFront()
+		}
+		r.PushBack(32)
+		r.PushBack(33)
+		// 6/32 > 1/8 -> must reset counter and not shrink.
+		if r.ShrinkIfUnderutilized(2) {
+			t.Fatal("shrank above 1/8 utilization")
+		}
+		// Pop 2 so 4 remain spanning the wrap boundary: [30,31,32,33] (headPos=30, tailPos=2).
+		if got := r.PopFront(); got != 28 {
+			t.Fatalf("PopFront = %d, want 28", got)
+		}
+		if got := r.PopFront(); got != 29 {
+			t.Fatalf("PopFront = %d, want 29", got)
+		}
+		if r.headPos <= r.tailPos {
+			t.Fatalf("expected wrapped state headPos > tailPos, got head=%d tail=%d", r.headPos, r.tailPos)
+		}
+		if r.ShrinkIfUnderutilized(2) {
+			t.Fatal("shrank prematurely after high-util reset")
+		}
+		if !r.ShrinkIfUnderutilized(2) {
+			t.Fatal("expected shrink on wrapped ring")
+		}
+		if got := len(r.ring); got != 16 {
+			t.Fatalf("cap = %d, want 16", got)
+		}
+		for want := 30; want < 34; want++ {
+			if got := r.PopFront(); got != want {
+				t.Fatalf("PopFront = %d, want %d", got, want)
+			}
+		}
+	})
+
+	t.Run("floor at minSize and empty delegates", func(t *testing.T) {
+		var r RingBuffer[int]
+		r.Init(8)
+		for i := range 32 {
+			r.PushBack(i)
+		}
+		for range 31 {
+			r.PopFront()
+		}
+		if !r.ShrinkIfUnderutilized(1) || len(r.ring) != 16 {
+			t.Fatalf("first shrink failed, cap=%d", len(r.ring))
+		}
+		if !r.ShrinkIfUnderutilized(1) || len(r.ring) != 8 {
+			t.Fatalf("second shrink failed, cap=%d", len(r.ring))
+		}
+		if r.ShrinkIfUnderutilized(1) || len(r.ring) != 8 {
+			t.Fatalf("shrank below minSize, cap=%d", len(r.ring))
+		}
+		// Empty ring with grown capacity shrinks directly to minSize.
+		for i := range 32 {
+			r.PushBack(i)
+		}
+		for !r.Empty() {
+			r.PopFront()
+		}
+		if !r.ShrinkIfUnderutilized(100) || len(r.ring) != 8 {
+			t.Fatalf("empty shrink failed, cap=%d", len(r.ring))
+		}
+	})
+}
+
+func TestBandwidthSamplerShrinkOnIdleAndLowUtil(t *testing.T) {
+	now := time.Now()
+	bs := NewBandwidthSampler(10)
+	const burst = 1024
+	for i := range burst {
+		bs.OnPacketSent(now.Add(time.Duration(i)*time.Microsecond), congestion.PacketNumber(i), 1200, congestion.ByteCount(i*1200), true)
+	}
+	present, peakCap := bs.ConnectionStateMapStats()
+	if present != burst || peakCap < burst {
+		t.Fatalf("after burst: present=%d cap=%d, want present=%d cap>=%d", present, peakCap, burst, burst)
+	}
+
+	// RemoveAllObsoletePackets drains all tracked entries and shrinks immediately.
+	bs.RemoveAllObsoletePackets()
+	present, shrunkCap := bs.ConnectionStateMapStats()
+	if present != 0 || shrunkCap != defaultConnectionStateMapQueueSize {
+		t.Fatalf("after RemoveAllObsoletePackets: present=%d cap=%d, want 0, %d", present, shrunkCap, defaultConnectionStateMapQueueSize)
+	}
+
+	// Grow again, then keep 2 packets pinned while invoking RemoveUpTo repeatedly.
+	const base = congestion.PacketNumber(burst + 10)
+	for i := range burst {
+		bs.OnPacketSent(now.Add(time.Duration(i)*time.Millisecond), base+congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
+	}
+	bs.RemoveObsoletePackets(base + burst - 2)
+	_, afterDrainCap := bs.ConnectionStateMapStats()
+	for range underutilizedShrinkOps {
+		bs.RemoveObsoletePackets(base + burst - 2)
+	}
+	present, afterLowUtilCap := bs.ConnectionStateMapStats()
+	if present != 2 {
+		t.Fatalf("expected 2 remaining packets, got %d", present)
+	}
+	if afterLowUtilCap >= afterDrainCap {
+		t.Fatalf("expected underutilized ring to shrink: before=%d after=%d", afterDrainCap, afterLowUtilCap)
+	}
+	if bs.connectionStateMap.GetEntry(base+burst-2) == nil || bs.connectionStateMap.GetEntry(base+burst-1) == nil {
+		t.Fatal("remaining tracked packets lost after underutilized shrink")
 	}
 }

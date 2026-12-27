@@ -7,7 +7,8 @@ type RingBuffer[T any] struct {
 	headPos, tailPos int
 	full             bool
 	// minSize is the initial capacity. The buffer never shrinks below it.
-	minSize int
+	minSize      int
+	lowUtilCount int
 }
 
 // Init preallocs a buffer with a certain size.
@@ -109,6 +110,7 @@ func (r *RingBuffer[T]) grow() {
 	headLen := copy(r.ring, oldRing[r.headPos:])
 	copy(r.ring[headLen:], oldRing[:r.headPos])
 	r.headPos, r.tailPos, r.full = 0, len(oldRing), false
+	r.lowUtilCount = 0
 }
 
 // ShrinkIfEmpty resets the ring to its initial capacity when it holds no
@@ -131,6 +133,42 @@ func (r *RingBuffer[T]) ShrinkIfEmpty() bool {
 	}
 	r.ring = make([]T, r.minSize)
 	r.headPos, r.tailPos, r.full = 0, 0, false
+	r.lowUtilCount = 0
+	return true
+}
+
+// ShrinkIfUnderutilized halves capacity (down to minSize) after minOps
+// consecutive calls where live occupancy stays at or below 1/8 of capacity.
+// This reclaims burst-grown peak buffers on long-lived connections that have
+// continuous low background traffic without thrashing during active CC.
+func (r *RingBuffer[T]) ShrinkIfUnderutilized(minOps int) bool {
+	if r.Empty() {
+		return r.ShrinkIfEmpty()
+	}
+	if len(r.ring) <= r.minSize {
+		r.lowUtilCount = 0
+		return false
+	}
+	n := r.Len()
+	if n*8 > len(r.ring) {
+		r.lowUtilCount = 0
+		return false
+	}
+	r.lowUtilCount++
+	if r.lowUtilCount < minOps {
+		return false
+	}
+	newSize := max(len(r.ring)/2, r.minSize)
+	newRing := make([]T, newSize)
+	if r.headPos < r.tailPos {
+		copy(newRing, r.ring[r.headPos:r.tailPos])
+	} else {
+		headLen := copy(newRing, r.ring[r.headPos:])
+		copy(newRing[headLen:], r.ring[:r.tailPos])
+	}
+	r.ring = newRing
+	r.headPos, r.tailPos, r.full = 0, n, false
+	r.lowUtilCount = 0
 	return true
 }
 
@@ -141,4 +179,5 @@ func (r *RingBuffer[T]) Clear() {
 		r.ring[i] = zeroValue
 	}
 	r.headPos, r.tailPos, r.full = 0, 0, false
+	r.lowUtilCount = 0
 }
