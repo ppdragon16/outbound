@@ -269,4 +269,27 @@ func TestBandwidthSamplerShrinkOnIdleAndLowUtil(t *testing.T) {
 	if bs.connectionStateMap.GetEntry(base+burst-2) == nil || bs.connectionStateMap.GetEntry(base+burst-1) == nil {
 		t.Fatal("remaining tracked packets lost after zero-time underutilized shrink")
 	}
+
+	// Steady low-utilization traffic (256 < len <= cap/8) on a large ring must
+	// not refresh lastHighUtilNs forever and block shrinking.
+	bs2 := NewBandwidthSampler(10)
+	const largeBurst = 4096
+	for i := range largeBurst {
+		bs2.OnPacketSent(now.Add(time.Duration(i)*time.Microsecond), congestion.PacketNumber(i), 1200, congestion.ByteCount((i+1)*1200), true)
+	}
+	_, largeCap := bs2.ConnectionStateMapStats()
+	if largeCap < 4096 {
+		t.Fatalf("expected largeCap >= 4096, got %d", largeCap)
+	}
+	// Leave 300 packets (300 > 256, but 300*8 <= 4096) and send/ack at low rate past cooldown.
+	nextPN := congestion.PacketNumber(largeBurst)
+	bs2.RemoveObsoletePackets(now.Add(100*time.Millisecond), nextPN-300)
+	for i := range 6 {
+		tSend := now.Add(time.Duration(i+1) * time.Second)
+		bs2.OnPacketSent(tSend, nextPN+congestion.PacketNumber(i), 1200, 300*1200, true)
+		bs2.RemoveObsoletePackets(tSend, nextPN+congestion.PacketNumber(i)-299)
+	}
+	if _, shrunkLargeCap := bs2.ConnectionStateMapStats(); shrunkLargeCap >= largeCap {
+		t.Fatalf("large ring stayed pinned under steady low-util traffic: before=%d after=%d", largeCap, shrunkLargeCap)
+	}
 }

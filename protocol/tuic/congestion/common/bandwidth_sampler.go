@@ -375,7 +375,7 @@ func (b *BandwidthSampler) OnPacketSent(
 	if sentTimeNs != invalidRelTimeNs {
 		ringCap := len(b.connectionStateMap.entries.ring)
 		ringLen := b.connectionStateMap.entries.Len()
-		if ringLen > defaultConnectionStateMapQueueSize || (ringCap > defaultConnectionStateMapQueueSize && ringLen*8 > ringCap) {
+		if ringCap > defaultConnectionStateMapQueueSize && ringLen*8 > ringCap {
 			b.lastHighUtilNs = sentTimeNs
 		}
 	}
