@@ -80,6 +80,15 @@ func newSession(conn net.Conn, seq uint64) *session {
 }
 
 func (s *session) newStream(addr string) (*stream, error) {
+	var addrBuf [260]byte
+	tgtAddr, err := socks.AppendParseAddr(addr, addrBuf[:0])
+	if err != nil {
+		return nil, err
+	}
+	return s.newStreamAddr(tgtAddr)
+}
+
+func (s *session) newStreamAddr(tgtAddr []byte) (*stream, error) {
 	if s.Closed() {
 		return nil, net.ErrClosed
 	}
@@ -89,11 +98,6 @@ func (s *session) newStream(addr string) (*stream, error) {
 	// wipe their deadlines.
 	if s.activeStreams.Load() == 0 {
 		s.clearDeadlines()
-	}
-
-	tgtAddr, err := socks.ParseAddr(addr)
-	if err != nil {
-		return nil, err
 	}
 
 	sid := s.sid.Add(1)

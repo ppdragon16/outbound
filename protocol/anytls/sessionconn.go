@@ -125,17 +125,21 @@ type sessionConn struct {
 // settings+SYN+PSH on the first use of the connection) but registers no
 // stream object.
 func (s *session) newDirectConn(addr string) (*sessionConn, error) {
+	var addrBuf [260]byte
+	tgtAddr, err := socks.AppendParseAddr(addr, addrBuf[:0])
+	if err != nil {
+		return nil, err
+	}
+	return s.newDirectConnAddr(tgtAddr)
+}
+
+func (s *session) newDirectConnAddr(tgtAddr []byte) (*sessionConn, error) {
 	if s.Closed() {
 		return nil, net.ErrClosed
 	}
 	// Clear any stale deadline left by another goroutine before
 	// session re-entry.
 	s.clearDeadlines()
-
-	tgtAddr, err := socks.ParseAddr(addr)
-	if err != nil {
-		return nil, err
-	}
 
 	sid := s.sid.Add(1)
 

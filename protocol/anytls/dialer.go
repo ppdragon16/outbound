@@ -144,9 +144,12 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
-		// Validate target address before checking out or dialing a session so
-		// a bad addr never leaks an idle session.
-		if _, err := socks.ParseAddr(addr); err != nil {
+		// Validate and encode target address once into a stack buffer before
+		// checking out or dialing a session so a bad addr never leaks an idle
+		// session and valid dials avoid duplicate parsing/heap allocations.
+		var addrBuf [260]byte
+		tgtAddr, err := socks.AppendParseAddr(addr, addrBuf[:0])
+		if err != nil {
 			return nil, err
 		}
 		s, err := d.getSession(ctx)
@@ -154,14 +157,14 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, err
 		}
 		if d.sessionAsConn {
-			conn, err := s.newDirectConn(addr)
+			conn, err := s.newDirectConnAddr(tgtAddr)
 			if err != nil {
 				s.Close()
 				return nil, err
 			}
 			return conn, nil
 		}
-		st, err := s.newStream(addr)
+		st, err := s.newStreamAddr(tgtAddr)
 		if err != nil {
 			s.Close()
 			return nil, err
