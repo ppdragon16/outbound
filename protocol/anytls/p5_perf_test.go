@@ -2,13 +2,24 @@ package anytls
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"io"
+	"math/big"
 	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
+	utls "github.com/refraction-networking/utls"
 )
 
 func TestNewSessionSingleAllocAndLazyStreams(t *testing.T) {
@@ -228,5 +239,115 @@ func TestUnifiedHeartbeatLoopProbesAndClosesDead(t *testing.T) {
 	d.mu.Unlock()
 	if deadStillPresent {
 		t.Fatal("dead session still present in d.sessions")
+	}
+}
+
+func TestDialerTLSSessionResumption(t *testing.T) {
+	// Use a shared tls.Config so session ticket keys persist across connections.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"example.com"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	acceptCh := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			tc := tls.Server(c, srvCfg)
+			if err := tc.Handshake(); err != nil {
+				_ = tc.Close()
+				continue
+			}
+			if _, err := io.ReadFull(tc, make([]byte, 34)); err != nil {
+				_ = tc.Close()
+				continue
+			}
+			acceptCh <- tc
+		}
+	}()
+
+	zero := 0
+	raw, err := NewDialer(direct.NewDirectDialer(direct.Option{}), protocol.Header{
+		ProxyAddress: ln.Addr().String(),
+		Password:     "testpass",
+		Feature1: &Feature1{
+			MinIdleSession: &zero,
+			SessionAsConn:  true,
+		},
+		TlsConfig: &utls.Config{
+			ServerName:         "example.com",
+			InsecureSkipVerify: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDialer: %v", err)
+	}
+	d := raw.(*Dialer)
+	defer d.Disconnect()
+
+	if d.tlsConfig.ClientSessionCache == nil {
+		t.Fatal("expected NewDialer to configure ClientSessionCache")
+	}
+
+	// Conn #1: exchange 1 byte so client reads TLS 1.3 NewSessionTicket.
+	c1, err := d.DialContext(context.Background(), "tcp", "target.example.com:80")
+	if err != nil {
+		t.Fatalf("dial #1: %v", err)
+	}
+	tc1 := <-acceptCh
+	sc1 := c1.(*sessionConn)
+	srvDone1 := make(chan struct{})
+	go func() {
+		defer close(srvDone1)
+		defer tc1.Close()
+		clientHandshake(t, tc1)
+		_ = testWriteFrame(tc1, cmdPSH, sc1.id, []byte{0x42})
+		_ = testWriteFrame(tc1, cmdFIN, sc1.id, nil)
+	}()
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(c1, buf); err != nil {
+		t.Fatalf("read #1: %v", err)
+	}
+	_ = c1.Close()
+	<-srvDone1
+
+	// Conn #2: fresh TCP+TLS handshake must resume using the cached session ticket.
+	c2, err := d.DialContext(context.Background(), "tcp", "target.example.com:80")
+	if err != nil {
+		t.Fatalf("dial #2: %v", err)
+	}
+	defer c2.Close()
+	tc2 := <-acceptCh
+	defer tc2.Close()
+
+	tconn, ok := c2.(*sessionConn).session.conn.(*utls.Conn)
+	if !ok {
+		t.Fatalf("expected *utls.Conn, got %T", c2.(*sessionConn).session.conn)
+	}
+	if !tconn.ConnectionState().DidResume {
+		t.Fatal("expected second TLS handshake to resume session via ClientSessionCache")
 	}
 }

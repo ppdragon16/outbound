@@ -124,7 +124,8 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 			// post-quantum key generation (~1184-byte key share and
 			// heavy lattice-based computation). For anytls, TLS is an
 			// obfuscation layer; security comes from the anytls key.
-			CurvePreferences: []utls.CurveID{utls.X25519},
+			CurvePreferences:   []utls.CurveID{utls.X25519},
+			ClientSessionCache: utls.NewLRUClientSessionCache(32),
 		},
 		sessions:                 make(map[uint64]*session),
 		idleSessions:             make(map[uint64]*session),
