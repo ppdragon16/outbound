@@ -5,11 +5,15 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"testing"
 
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/crypto/hkdf"
 )
 
 func mustGenerateX25519Key(t *testing.T) *ecdh.PrivateKey {
@@ -117,5 +121,75 @@ func TestRealitySealAuthUsesAESGCMRegardlessOfCipherSuites(t *testing.T) {
 	}
 	if !bytes.Equal(got, wantPayload) {
 		t.Fatalf("auth payload mismatch: got %x want %x", got, wantPayload)
+	}
+}
+
+func TestRealityDeriveAuthKeyMatchesHKDF(t *testing.T) {
+	for i := range 8 {
+		var shared [32]byte
+		var salt [20]byte
+		if _, err := rand.Read(shared[:]); err != nil {
+			t.Fatalf("rand shared[%d]: %v", i, err)
+		}
+		if _, err := rand.Read(salt[:]); err != nil {
+			t.Fatalf("rand salt[%d]: %v", i, err)
+		}
+		want := make([]byte, 32)
+		if _, err := hkdf.New(sha256.New, shared[:], salt[:], []byte("REALITY")).Read(want); err != nil {
+			t.Fatalf("stdlib hkdf[%d]: %v", i, err)
+		}
+		got, err := realityDeriveAuthKey(shared[:], salt[:])
+		if err != nil {
+			t.Fatalf("realityDeriveAuthKey[%d]: %v", i, err)
+		}
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("vector %d mismatch: got %x want %x", i, got, want)
+		}
+	}
+	// Empty salt edge case.
+	shared := bytes.Repeat([]byte{0xab}, 32)
+	want := make([]byte, 32)
+	if _, err := hkdf.New(sha256.New, shared, nil, []byte("REALITY")).Read(want); err != nil {
+		t.Fatalf("stdlib hkdf empty salt: %v", err)
+	}
+	got, err := realityDeriveAuthKey(shared, nil)
+	if err != nil {
+		t.Fatalf("realityDeriveAuthKey empty salt: %v", err)
+	}
+	if !bytes.Equal(got[:], want) {
+		t.Fatalf("empty salt mismatch: got %x want %x", got, want)
+	}
+}
+
+func TestRealityVerifyHMACSHA512MatchesStdlib(t *testing.T) {
+	cases := []struct {
+		keyLen int
+		msgLen int
+	}{
+		{32, 32},
+		{0, 32},
+		{128, 32}, // exact block size
+		{160, 32}, // fallback path > block size
+		{32, 80},  // fallback path > sha512.Size
+	}
+	for _, tc := range cases {
+		key := make([]byte, tc.keyLen)
+		msg := make([]byte, tc.msgLen)
+		if _, err := rand.Read(key); err != nil {
+			t.Fatalf("rand key: %v", err)
+		}
+		if _, err := rand.Read(msg); err != nil {
+			t.Fatalf("rand msg: %v", err)
+		}
+		h := hmac.New(sha512.New, key)
+		h.Write(msg)
+		want := h.Sum(nil)
+		if !realityVerifyHMACSHA512(key, msg, want) {
+			t.Fatalf("expected match for keyLen=%d msgLen=%d", tc.keyLen, tc.msgLen)
+		}
+		want[0] ^= 0xff
+		if realityVerifyHMACSHA512(key, msg, want) {
+			t.Fatalf("expected mismatch for flipped byte keyLen=%d msgLen=%d", tc.keyLen, tc.msgLen)
+		}
 	}
 }

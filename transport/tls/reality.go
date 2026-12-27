@@ -41,7 +41,6 @@ import (
 
 	xtls "crypto/tls"
 
-	"golang.org/x/crypto/hkdf"
 	"golang.org/x/net/http2"
 )
 
@@ -171,6 +170,10 @@ type RealityUConn struct {
 	ServerName string
 	AuthKey    []byte
 	Verified   bool
+
+	wrap       realityConnWrapper
+	utlsConfig utls.Config
+	sessionID  [32]byte
 }
 
 // NetConn returns the raw underlying connection, unwrapping any internal
@@ -209,15 +212,88 @@ func (w *realityConnWrapper) CloseWrite() error {
 // breaks silently whenever the struct layout changes, so use ConnectionState.
 // An empty chain is rejected instead of panicking on certs[0], and the
 // fallback to ordinary X.509 verification is retained.
+// realityDeriveAuthKey computes the 32-byte REALITY authentication key via
+// HKDF-SHA256(ikm=shared, salt=salt, info="REALITY") on the stack.
+func realityDeriveAuthKey(shared, salt []byte) ([sha256.Size]byte, error) {
+	var out [sha256.Size]byte
+	if len(shared) != sha256.Size || len(salt) > sha256.BlockSize {
+		return out, fmt.Errorf("REALITY: invalid HKDF input lengths (shared=%d salt=%d)", len(shared), len(salt))
+	}
+	var ipad [sha256.BlockSize + sha256.Size]byte
+	var opad [sha256.BlockSize + sha256.Size]byte
+	defer func() {
+		clear(ipad[:])
+		clear(opad[:])
+	}()
+
+	// Extract: PRK = HMAC-SHA256(key=salt, msg=shared)
+	copy(ipad[:], salt)
+	copy(opad[:], salt)
+	for i := range sha256.BlockSize {
+		ipad[i] ^= 0x36
+		opad[i] ^= 0x5c
+	}
+	copy(ipad[sha256.BlockSize:], shared)
+	inner := sha256.Sum256(ipad[:])
+	copy(opad[sha256.BlockSize:], inner[:])
+	prk := sha256.Sum256(opad[:])
+	clear(inner[:])
+
+	// Expand (single block): OKM = HMAC-SHA256(key=PRK, msg="REALITY"||0x01)
+	clear(ipad[:sha256.BlockSize])
+	clear(opad[:sha256.BlockSize])
+	copy(ipad[:], prk[:])
+	copy(opad[:], prk[:])
+	clear(prk[:])
+	for i := range sha256.BlockSize {
+		ipad[i] ^= 0x36
+		opad[i] ^= 0x5c
+	}
+	const info = "REALITY\x01"
+	copy(ipad[sha256.BlockSize:], info)
+	inner = sha256.Sum256(ipad[:sha256.BlockSize+len(info)])
+	copy(opad[sha256.BlockSize:], inner[:])
+	out = sha256.Sum256(opad[:])
+	clear(inner[:])
+	return out, nil
+}
+
+// realityVerifyHMACSHA512 reports whether sig equals HMAC-SHA512(key, msg)
+// without heap allocations for standard REALITY key/public-key sizes.
+func realityVerifyHMACSHA512(key, msg, sig []byte) bool {
+	if len(key) > sha512.BlockSize || len(msg) > sha512.Size {
+		h := hmac.New(sha512.New, key)
+		h.Write(msg)
+		var sum [sha512.Size]byte
+		return hmac.Equal(h.Sum(sum[:0]), sig)
+	}
+	var ipad [sha512.BlockSize + sha512.Size]byte
+	var opad [sha512.BlockSize + sha512.Size]byte
+	defer func() {
+		clear(ipad[:])
+		clear(opad[:])
+	}()
+	copy(ipad[:], key)
+	copy(opad[:], key)
+	for i := range sha512.BlockSize {
+		ipad[i] ^= 0x36
+		opad[i] ^= 0x5c
+	}
+	copy(ipad[sha512.BlockSize:], msg)
+	inner := sha512.Sum512(ipad[:sha512.BlockSize+len(msg)])
+	copy(opad[sha512.BlockSize:], inner[:])
+	mac := sha512.Sum512(opad[:])
+	clear(inner[:])
+	return hmac.Equal(mac[:], sig)
+}
+
 func (c *RealityUConn) verifyConnection(state utls.ConnectionState) error {
 	certs := state.PeerCertificates
 	if len(certs) == 0 {
 		return errors.New("REALITY: server sent no certificates")
 	}
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
-		h := hmac.New(sha512.New, c.AuthKey)
-		h.Write(pub)
-		if hmac.Equal(h.Sum(nil), certs[0].Signature) {
+		if realityVerifyHMACSHA512(c.AuthKey, pub, certs[0].Signature) {
 			c.Verified = true
 			return nil
 		}
@@ -354,21 +430,22 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
 	retryHello:
-		wrap := &realityConnWrapper{Conn: c}
-		uConn := &RealityUConn{}
-		utlsConfig := &utls.Config{
-			VerifyConnection:       uConn.verifyConnection,
-			ServerName:             x.serverName,
-			InsecureSkipVerify:     true,
-			SessionTicketsDisabled: true,
+		uConn := &RealityUConn{
+			ServerName: x.serverName,
+			wrap:       realityConnWrapper{Conn: c},
+			utlsConfig: utls.Config{
+				ServerName:             x.serverName,
+				InsecureSkipVerify:     true,
+				SessionTicketsDisabled: true,
+			},
 		}
-		uConn.ServerName = utlsConfig.ServerName
+		uConn.utlsConfig.VerifyConnection = uConn.verifyConnection
 		// The uTLS conn wraps the underlay directly, so each record leaves as
 		// its own underlying write: that pacing is the camouflage contract of
 		// this transport (a coalescer produced giant writes no browser emits,
 		// and production filters blackholed exactly those flows).
 		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-		uConn.UConn = utls.UClient(wrap, utlsConfig, *x.fingerprint)
+		uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, *x.fingerprint)
 		{
 			err = uConn.BuildHandshakeState()
 			if err != nil {
@@ -384,7 +461,8 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				_ = uConn.Close()
 				return nil, fmt.Errorf("REALITY: ClientHello too short (%d bytes)", len(hello.Raw))
 			}
-			hello.SessionId = make([]byte, 32)
+			clear(uConn.sessionID[:])
+			hello.SessionId = uConn.sessionID[:]
 			copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
 			hello.SessionId[0] = Reality_Version_x
 			hello.SessionId[1] = Reality_Version_y
@@ -401,7 +479,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				// Detach the TCP socket before closing uConn so uTLS recycles
 				// its pooled ClientHello buffer without tearing down the
 				// untouched TCP connection.
-				wrap.detached.Store(true)
+				uConn.wrap.detached.Store(true)
 				_ = uConn.Close()
 				retry++
 				goto retryHello // rebuild the hello on the same TCP connection
@@ -411,10 +489,13 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				_ = uConn.Close()
 				return nil, errors.New("REALITY: SharedKey == nil")
 			}
-			if _, err := hkdf.New(sha256.New, uConn.AuthKey, hello.Random[:20], []byte("REALITY")).Read(uConn.AuthKey); err != nil {
+			derived, err := realityDeriveAuthKey(uConn.AuthKey, hello.Random[:20])
+			if err != nil {
 				_ = uConn.Close()
 				return nil, err
 			}
+			copy(uConn.AuthKey, derived[:])
+			clear(derived[:])
 			if err := realitySealAuth(hello, uConn.AuthKey); err != nil {
 				_ = uConn.Close()
 				return nil, err
