@@ -13,7 +13,6 @@ import (
 	"github.com/daeuniverse/outbound/pkg/oops"
 	"github.com/daeuniverse/outbound/pool"
 	P "github.com/daeuniverse/outbound/protocol"
-	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -138,14 +137,14 @@ func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
 			if errors.Is(err, net.ErrClosed) {
 				// Routine hop-close of a retired socket — the per-hop
 				// release accounting.
-				if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-					logger.Logger.WithField("local", conn.LocalAddr().String()).
-						Debug("[udphop] recvLoop exited: conn closed")
+				if logger.DebugEnabled() {
+					logger.DebugKV("[udphop] recvLoop exited: conn closed", "local", conn.LocalAddr().String())
 				}
-			} else if logger.Logger.IsLevelEnabled(logrus.WarnLevel) {
-				logger.Logger.WithField("local", conn.LocalAddr().String()).
-					WithField("err", err.Error()).
-					Warn("[udphop] recvLoop exited on unexpected error")
+			} else if logger.WarnEnabled() {
+				logger.WarnKV("[udphop] recvLoop exited on unexpected error",
+					"local", conn.LocalAddr().String(),
+					"err", err.Error(),
+				)
 			}
 			return
 		}
@@ -218,9 +217,8 @@ func (u *udpHopPacketConn) hop() {
 		if err := u.prevConn.Close(); err != nil {
 			// fd release is the resource that must not leak here; a failed
 			// close is the only silent way it could.
-			if logger.Logger.IsLevelEnabled(logrus.WarnLevel) {
-				logger.Logger.WithField("local", prevLocal).
-					Warn("[udphop] failed to close prev conn")
+			if logger.WarnEnabled() {
+				logger.WarnKV("[udphop] failed to close prev conn", "local", prevLocal)
 			}
 		}
 	}

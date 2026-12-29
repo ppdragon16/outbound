@@ -143,7 +143,7 @@ func dropHybridKeyShare(uConn *utls.UConn) {
 		return
 	}
 	if err := uConn.BuildHandshakeState(); err != nil {
-		logger.Logger.WithError(err).Warn("REALITY: failed to rebuild ClientHello without X25519MLKEM768")
+		logger.WarnKV("REALITY: failed to rebuild ClientHello without X25519MLKEM768", "error", err.Error())
 	}
 }
 
@@ -536,11 +536,11 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				// (Port of olicesx/outbound 0f24c13.)
 				defer func() {
 					if r := recover(); r != nil {
-						logger.Logger.WithFields(map[string]any{
-							"server_name": uConn.ServerName,
-							"panic":       fmt.Sprint(r),
-							"stack":       string(debug.Stack()),
-						}).Error("REALITY: panic in spider goroutine")
+						logger.ErrorKV("REALITY: panic in spider goroutine",
+							"server_name", uConn.ServerName,
+							"panic", fmt.Sprint(r),
+							"stack", string(debug.Stack()),
+						)
 					}
 				}()
 				client := &http.Client{
@@ -565,11 +565,11 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 					// (Port of olicesx/outbound 0f24c13.)
 					defer func() {
 						if r := recover(); r != nil {
-							logger.Logger.WithFields(map[string]any{
-								"server_name": uConn.ServerName,
-								"panic":       fmt.Sprint(r),
-								"stack":       string(debug.Stack()),
-							}).Error("REALITY: panic in spider request")
+							logger.ErrorKV("REALITY: panic in spider request",
+								"server_name", uConn.ServerName,
+								"panic", fmt.Sprint(r),
+								"stack", string(debug.Stack()),
+							)
 						}
 					}()
 					var (

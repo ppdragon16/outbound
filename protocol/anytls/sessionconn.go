@@ -13,7 +13,6 @@ import (
 	"github.com/daeuniverse/outbound/pkg/logger"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
-	"github.com/sirupsen/logrus"
 )
 
 // sessionConn is the session-as-conn fast path. Instead of the run() dispatch
@@ -283,8 +282,8 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 					// protocols close the stream silently, which is the
 					// behaviour this matches). The server's message is kept at
 					// debug level so the detail is still reachable.
-					if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-						logger.Logger.Debugf("anytls: server refused stream: %s", msg)
+					if logger.DebugEnabled() {
+						logger.Debugf("anytls: server refused stream: %s", msg)
 					}
 					c.refused = true
 					cleanEOF = true
