@@ -290,8 +290,8 @@ func (vc *Conn) read(b []byte) (int, error) {
 		}
 		if vc.readRemainingPadding > 0 {
 			dst := b
-			var discardScratch [256]byte
 			if len(dst) == 0 {
+				var discardScratch [256]byte
 				dst = discardScratch[:]
 			}
 			noProgress := 0

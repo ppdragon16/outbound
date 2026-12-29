@@ -206,4 +206,28 @@ func TestVisionReadPaddingDiscardEdgeCases(t *testing.T) {
 			t.Fatalf("err = %v, want io.ErrNoProgress", err)
 		}
 	})
+
+	t.Run("padding discard with non-empty buffer is zero-alloc", func(t *testing.T) {
+		stream := append(bytes.Repeat([]byte{0xDD}, 200), contentFrame([]byte("OK"), 0)...)
+		overlay := &streamOverlay{r: bytes.NewReader(stream)}
+		vc := &Conn{overlayConn: overlay, userUUID: make([]byte, 16)}
+		vc.reader.vision = vc
+		buf := make([]byte, 64)
+		allocs := testing.AllocsPerRun(100, func() {
+			overlay.r.Reset(stream)
+			vc.readLastCommand = commandPaddingContinue
+			vc.readRemainingContent = 0
+			vc.readRemainingPadding = 200
+			n, err := vc.Read(buf)
+			if err != nil && err != io.EOF {
+				t.Fatalf("Read: %v", err)
+			}
+			if n != 2 || buf[0] != 'O' || buf[1] != 'K' {
+				t.Fatalf("got %q, want %q", buf[:n], "OK")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("allocs = %.1f, want 0", allocs)
+		}
+	})
 }
