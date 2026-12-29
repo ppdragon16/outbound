@@ -871,33 +871,6 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 	}
 }
 
-func armDynamicDeadline(deadlineAtom *atomic.Int64, timer *time.Timer) (<-chan time.Time, *time.Timer, bool) {
-	if deadlineAtom == nil {
-		return nil, timer, false
-	}
-	d := deadlineAtom.Load()
-	if d == 0 {
-		if timer != nil {
-			stopTimer(timer)
-		}
-		return nil, timer, false
-	}
-	rem := time.Until(time.Unix(0, d))
-	if rem <= 0 {
-		if timer != nil {
-			stopTimer(timer)
-		}
-		return nil, timer, true
-	}
-	if timer == nil {
-		timer = getTimer(rem)
-	} else {
-		stopTimer(timer)
-		timer.Reset(rem)
-	}
-	return timer.C, timer, false
-}
-
 // writeFrameWithDynamicDeadline writes a frame while dynamically observing
 // updates to dl via wakeup (e.g. SetWriteDeadline called concurrently
 // while Write is blocked in the shaper or waiting for sendLoop) as well as
