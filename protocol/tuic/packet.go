@@ -106,8 +106,6 @@ func (p *Packets) Close() error {
 }
 
 type quicStreamPacketConn struct {
-	mu sync.Mutex
-
 	// targetAddrPort is the fixed datagram destination, parsed once at
 	// association creation so net.Conn-form Write() does not re-parse the
 	// target string per packet (H4).
@@ -177,8 +175,6 @@ func (q *quicStreamPacketConn) close() (err error) {
 	q.readDeadline.Close()
 	q.writeDeadline.Close()
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.closeDeferFn != nil {
 		defer q.closeDeferFn()
 	} else if q.client != nil {
@@ -197,10 +193,9 @@ func (q *quicStreamPacketConn) close() (err error) {
 	}
 	if q.incomingPackets != nil {
 		// Close the queue BEFORE the Dissociate so blocked PopFrontBlock
-		// callers unblock immediately instead of leaking.
-		pkts := q.incomingPackets
-		q.incomingPackets = nil
-		pkts.Close()
+		// callers unblock immediately instead of leaking. Keep incomingPackets
+		// immutable so ReadFromAddrPort does not need a mutex around loading it.
+		q.incomingPackets.Close()
 		q.releaseDeFraggers()
 
 		// Return the conn-private write scratch (H3) to the pool. This must
@@ -221,15 +216,7 @@ func (q *quicStreamPacketConn) close() (err error) {
 		// If it fails (stream limit, dead conn, etc.), the server
 		// will eventually timeout the association on its own.
 		// Dissociate wire format: [VER(1)][TYPE(1)][ASSOC_ID(2)].
-		q.writeMu.Lock()
-		hdr := q.hdrBuf[:4]
-		hdr[0] = Ver5
-		hdr[1] = byte(DissociateType)
-		hdr[2] = byte(q.connId >> 8)
-		hdr[3] = byte(q.connId)
-		var dissociateBuf [4]byte
-		copy(dissociateBuf[:], hdr)
-		q.writeMu.Unlock()
+		dissociateBuf := [4]byte{Ver5, byte(DissociateType), byte(q.connId >> 8), byte(q.connId)}
 		stream, e := q.quicConn.OpenUniStream()
 		if e != nil {
 			return // non-fatal
@@ -310,9 +297,7 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err erro
 
 // ReadFromAddrPort reads a packet and returns the source as netip.AddrPort.
 func (q *quicStreamPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPort, err error) {
-	q.mu.Lock()
 	incomingPackets := q.incomingPackets
-	q.mu.Unlock()
 	if incomingPackets != nil {
 		for {
 			q.sweepDeFraggersIfDue()

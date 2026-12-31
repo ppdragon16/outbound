@@ -2,7 +2,6 @@ package client
 
 import (
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -12,17 +11,6 @@ import (
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/protocol"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/utils"
 )
-
-type countingReader struct {
-	r io.Reader
-	n int
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += n
-	return n, err
-}
 
 type tcpConn struct {
 	Orig             *utils.QStream
@@ -56,8 +44,7 @@ func (c *tcpConn) readFastOpenResponseLocked() error {
 		return c.respErr
 	}
 
-	cr := countingReader{r: c.Orig}
-	ok, msg, err := protocol.ReadTCPResponse(&cr)
+	ok, msg, consumed, err := protocol.ReadTCPResponseCounted(c.Orig)
 	if err != nil {
 		// If the caller's read deadline expired before any response byte
 		// arrived (and the dial timeout itself has not expired), allow a
@@ -66,7 +53,7 @@ func (c *tcpConn) readFastOpenResponseLocked() error {
 		c.deadlineMu.Lock()
 		dialExpired := !c.dialDeadline.IsZero() && !time.Now().Before(c.dialDeadline)
 		c.deadlineMu.Unlock()
-		if cr.n == 0 && !dialExpired && errors.As(err, &ne) && ne.Timeout() {
+		if consumed == 0 && !dialExpired && errors.As(err, &ne) && ne.Timeout() {
 			return err
 		}
 		c.respErr = err

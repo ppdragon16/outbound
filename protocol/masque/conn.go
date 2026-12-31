@@ -274,9 +274,7 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, netip.AddrPort, error) 
 		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	default:
 	}
-	// Fast path: deliver an already-queued datagram without entering the multi-case select.
-	select {
-	case pkt, ok := <-pc.readCh:
+	deliver := func(pkt datagramMsg, ok bool) (int, *net.UDPAddr, netip.AddrPort, error) {
 		if !ok {
 			return 0, nil, netip.AddrPort{}, errMasqueClosed
 		}
@@ -291,24 +289,16 @@ func (pc *packetConn) read(p []byte) (int, *net.UDPAddr, netip.AddrPort, error) 
 			pkt.release(pkt.data)
 		}
 		return n, pkt.addr, pkt.addrPort, nil
+	}
+	// Fast path: deliver an already-queued datagram without entering the multi-case select.
+	select {
+	case pkt, ok := <-pc.readCh:
+		return deliver(pkt, ok)
 	default:
 	}
 	select {
-	case d, ok := <-pc.readCh:
-		if !ok {
-			return 0, nil, netip.AddrPort{}, errMasqueClosed
-		}
-		if len(d.payload) > len(p) {
-			if d.release != nil {
-				d.release(d.data)
-			}
-			return 0, nil, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
-		}
-		n := copy(p, d.payload)
-		if d.release != nil {
-			d.release(d.data)
-		}
-		return n, d.addr, d.addrPort, nil
+	case pkt, ok := <-pc.readCh:
+		return deliver(pkt, ok)
 	case <-dlCh:
 		return 0, nil, netip.AddrPort{}, os.ErrDeadlineExceeded
 	case <-pc.ctx.Done():
@@ -569,7 +559,8 @@ func (pc *packetConn) Close() error {
 	for _, f := range pc.flows {
 		flows = append(flows, f)
 	}
-	pc.flows = make(map[netip.AddrPort]*udpFlow)
+	clear(pc.flows)
+	pc.flows = nil
 	pc.mu.Unlock()
 
 	// Stop any armed read deadline timer and cancel ctx first so any

@@ -2,11 +2,11 @@ package brutal
 
 import (
 	"fmt"
-	"math/rand"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion/common"
 
 	"github.com/daeuniverse/quic-go/congestion"
@@ -51,7 +51,6 @@ type BrutalSender struct {
 	jitterPct    float64              // fraction of the target rate, 0 disables
 	jitterWindow time.Duration        // how often the factor is re-drawn
 	rateLimit    congestion.ByteCount // absolute ceiling; 0 = derived from bps
-	rng          *rand.Rand
 	jitterFactor float64
 	jitterUntil  time.Time
 
@@ -89,7 +88,6 @@ func newBrutalSender(bps uint64, debug bool, jitterPct float64, jitterWindow tim
 		jitterPct:       jitterPct,
 		jitterWindow:    jitterWindow,
 		rateLimit:       rateLimit,
-		rng:             rand.New(rand.NewSource(time.Now().UnixNano())),
 		jitterFactor:    1,
 		debug:           debug,
 	}
@@ -197,7 +195,7 @@ func (b *BrutalSender) refreshRateAt(now time.Time) congestion.ByteCount {
 	if b.jitterPct > 0 && now.After(b.jitterUntil) {
 		b.jitterUntil = now.Add(b.jitterWindow)
 		// symmetric around 1, so the average rate is unchanged
-		b.jitterFactor = 1 + b.jitterPct*(2*b.rng.Float64()-1)
+		b.jitterFactor = 1 + b.jitterPct*(2*fastrand.Float64()-1)
 		dirty = true
 	}
 	if dirty {

@@ -97,46 +97,88 @@ func WriteTCPRequest(w io.Writer, addr string) error {
 // Padding length (QUIC varint)
 // Padding (bytes)
 
-func ReadTCPResponse(r io.Reader) (bool, string, error) {
-	var status [1]byte
-	if _, err := io.ReadFull(r, status[:]); err != nil {
-		return false, "", err
+// readVarintCounted reads a QUIC varint byte-by-byte from r using a single
+// caller-supplied scratch slice, incrementing *n for every byte read.
+func readVarintCounted(r io.Reader, scratch []byte, n *int) (uint64, error) {
+	b := scratch[:1]
+	if _, err := io.ReadFull(r, b); err != nil {
+		return 0, err
 	}
-	bReader := quicvarint.NewReader(r)
-	msgLen, err := quicvarint.Read(bReader)
+	*n++
+	length := 1 << (b[0] >> 6)
+	v := uint64(b[0] & 0x3f)
+	if length == 1 {
+		return v, nil
+	}
+	rest := scratch[:length-1]
+	readN, err := io.ReadFull(r, rest)
+	*n += readN
 	if err != nil {
-		return false, "", err
+		return 0, err
+	}
+	for _, c := range rest {
+		v = (v << 8) | uint64(c)
+	}
+	return v, nil
+}
+
+// ReadTCPResponseCounted reads a Hysteria2 TCP response and reports the exact
+// number of bytes consumed from r (used to detect whether a timeout happened
+// before any response byte arrived).
+func ReadTCPResponseCounted(r io.Reader) (ok bool, msg string, consumed int, err error) {
+	buf := pool.GetBuffer(1024)
+	defer pool.PutBuffer(buf)
+
+	if _, err = io.ReadFull(r, buf[:1]); err != nil {
+		return false, "", consumed, err
+	}
+	consumed++
+	status := buf[0]
+
+	msgLen, err := readVarintCounted(r, buf[1:9], &consumed)
+	if err != nil {
+		return false, "", consumed, err
 	}
 	if msgLen > MaxMessageLength {
-		return false, "", oops.Tags("protocol error").New("invalid message length")
+		return false, "", consumed, oops.Tags("protocol error").New("invalid message length")
 	}
-	var msgBuf []byte
 	if msgLen > 0 {
-		if msgLen <= 256 {
-			var stackBuf [256]byte
-			msgBuf = stackBuf[:msgLen]
+		var msgBuf []byte
+		if int(msgLen) <= len(buf)-9 {
+			msgBuf = buf[9 : 9+int(msgLen)]
 		} else {
 			msgBuf = make([]byte, msgLen)
 		}
-		_, err = io.ReadFull(r, msgBuf)
-		if err != nil {
-			return false, "", err
+		rn, rerr := io.ReadFull(r, msgBuf)
+		consumed += rn
+		if rerr != nil {
+			return false, "", consumed, rerr
 		}
+		msg = string(msgBuf)
 	}
-	paddingLen, err := quicvarint.Read(bReader)
+
+	paddingLen, err := readVarintCounted(r, buf[1:9], &consumed)
 	if err != nil {
-		return false, "", err
+		return false, "", consumed, err
 	}
 	if paddingLen > MaxPaddingLength {
-		return false, "", oops.Tags("protocol error").New("invalid padding length")
+		return false, "", consumed, oops.Tags("protocol error").New("invalid padding length")
 	}
-	if paddingLen > 0 {
-		_, err = io.CopyN(io.Discard, r, int64(paddingLen))
-		if err != nil {
-			return false, "", err
+	for rem := int(paddingLen); rem > 0; {
+		chunk := min(rem, len(buf)-9)
+		rn, rerr := io.ReadFull(r, buf[9:9+chunk])
+		consumed += rn
+		if rerr != nil {
+			return false, "", consumed, rerr
 		}
+		rem -= rn
 	}
-	return status[0] == 0, string(msgBuf), nil
+	return status == 0, msg, consumed, nil
+}
+
+func ReadTCPResponse(r io.Reader) (bool, string, error) {
+	ok, msg, _, err := ReadTCPResponseCounted(r)
+	return ok, msg, err
 }
 
 func WriteTCPResponse(w io.Writer, ok bool, msg string) error {

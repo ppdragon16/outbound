@@ -10,6 +10,7 @@ package bandwidth
 
 import (
 	"errors"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -44,20 +45,25 @@ func Parse(s string) (uint64, error) {
 		return 0, err
 	}
 
+	var unit uint64
 	switch strings.TrimSpace(s[spl:]) {
 	case "b", "bps":
-		return v * Byte / 8, nil
+		unit = Byte
 	case "k", "kb", "kbps":
-		return v * Kilobyte / 8, nil
+		unit = Kilobyte
 	case "m", "mb", "mbps":
-		return v * Megabyte / 8, nil
+		unit = Megabyte
 	case "g", "gb", "gbps":
-		return v * Gigabyte / 8, nil
+		unit = Gigabyte
 	case "t", "tb", "tbps":
-		return v * Terabyte / 8, nil
+		unit = Terabyte
 	default:
 		return 0, errors.New("unsupported unit")
 	}
+	if v > math.MaxUint64/unit {
+		return 0, errors.New("bandwidth value overflows uint64")
+	}
+	return v * unit / 8, nil
 }
 
 // /////// reference end

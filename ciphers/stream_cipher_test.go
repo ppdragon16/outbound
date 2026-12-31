@@ -114,7 +114,7 @@ func benchmarkCipherInit(b *testing.B, method string) {
 	key := cipherKey[:ci.keyLen]
 	buf := make([]byte, ci.ivLen)
 	for i := 0; i < b.N; i++ {
-		ci.newStream(key, buf, Encrypt)
+		ci.makeStream(key, buf, Encrypt)
 	}
 }
 
@@ -158,7 +158,7 @@ func benchmarkCipherEncrypt(b *testing.B, method string) {
 	ci := streamCipherMethod[method]
 	key := cipherKey[:ci.keyLen]
 	iv := cipherIv[:ci.ivLen]
-	enc, err := ci.newStream(key, iv, Encrypt)
+	enc, err := ci.makeStream(key, iv, Encrypt)
 	if err != nil {
 		b.Error(err)
 	}
@@ -211,11 +211,11 @@ func benchmarkCipherDecrypt(b *testing.B, method string) {
 	ci := streamCipherMethod[method]
 	key := cipherKey[:ci.keyLen]
 	iv := cipherIv[:ci.ivLen]
-	enc, err := ci.newStream(key, iv, Encrypt)
+	enc, err := ci.makeStream(key, iv, Encrypt)
 	if err != nil {
 		b.Error(err)
 	}
-	dec, err := ci.newStream(key, iv, Decrypt)
+	dec, err := ci.makeStream(key, iv, Decrypt)
 	if err != nil {
 		b.Error(err)
 	}

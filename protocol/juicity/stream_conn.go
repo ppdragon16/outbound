@@ -113,9 +113,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	}
 	if !c.onceWrite {
 		if c.Metadata.IsClient {
-			header := c.reqHeader()
-			defer pool.PutBuffer(header)
-			hdrLen := len(header)
+			hdrLen := 1 + c.Metadata.Len()
 			// Coalesce header + initial payload into one pooled buffer (up to
 			// 32 KiB) so QUIC emits a single STREAM frame without overflowing
 			// pool classes. Track partial writes so a failed header can never
@@ -123,7 +121,8 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			const maxInitialCoalesce = 32 << 10
 			if len(b) > 0 && hdrLen+len(b) <= maxInitialCoalesce {
 				buf := pool.GetBuffer(hdrLen + len(b))
-				copy(buf, header)
+				buf[0] = NetworkToByte(c.Metadata.Network)
+				c.Metadata.PackTo(buf[1:hdrLen])
 				copy(buf[hdrLen:], b)
 				written, err := iout.WriteFull(c.Stream, buf)
 				pool.PutBuffer(buf)
@@ -138,7 +137,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				return 0, wrapped
 			}
+			header := pool.GetBuffer(hdrLen)
+			header[0] = NetworkToByte(c.Metadata.Network)
+			c.Metadata.PackTo(header[1:hdrLen])
 			written, err := iout.WriteFull(c.Stream, header)
+			pool.PutBuffer(header)
 			if err != nil {
 				wrapped := fmt.Errorf("write header: %w", err)
 				if written > 0 {
@@ -158,13 +161,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *Conn) Read(b []byte) (n int, err error) {
-	c.onceRead.Do(func() {
-		if !c.Metadata.IsClient {
+	if !c.Metadata.IsClient {
+		c.onceRead.Do(func() {
 			c.readInitErr = c.readReqHeader()
+		})
+		if c.readInitErr != nil {
+			return 0, c.readInitErr
 		}
-	})
-	if c.readInitErr != nil {
-		return 0, c.readInitErr
 	}
 	return c.Stream.Read(b)
 }

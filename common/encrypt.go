@@ -74,15 +74,13 @@ func HmacSHA1(key []byte, data []byte) []byte {
 }
 
 func MD5Sum(d []byte) []byte {
-	h := md5.New()
-	h.Write(d)
-	return h.Sum(nil)
+	sum := md5.Sum(d)
+	return sum[:]
 }
 
 func SHA1Sum(d []byte) []byte {
-	h := sha1.New()
-	h.Write(d)
-	return h.Sum(nil)
+	sum := sha1.Sum(d)
+	return sum[:]
 }
 
 func EVPBytesToKey(password string, keyLen int) (key []byte) {
@@ -90,7 +88,11 @@ func EVPBytesToKey(password string, keyLen int) (key []byte) {
 
 	cnt := (keyLen-1)/md5Len + 1
 	m := make([]byte, cnt*md5Len)
-	copy(m, MD5Sum([]byte(password)))
+	sum := md5.Sum([]byte(password))
+	copy(m, sum[:])
+	if cnt == 1 {
+		return m[:keyLen]
+	}
 
 	// Repeatedly call md5 until bytes generated is enough.
 	// Each call to md5 uses data: prev md5 sum + password.
@@ -101,7 +103,8 @@ func EVPBytesToKey(password string, keyLen int) (key []byte) {
 		start += md5Len
 		copy(d, m[start-md5Len:start])
 		copy(d[md5Len:], password)
-		copy(m[start:], MD5Sum(d))
+		sum = md5.Sum(d)
+		copy(m[start:], sum[:])
 	}
 	return m[:keyLen]
 }

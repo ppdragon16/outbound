@@ -39,6 +39,8 @@ type TransportPacketConn struct {
 	readDeadlineMu sync.Mutex
 	readDeadline   time.Time
 	readEpoch      uint64
+	readCtx        context.Context
+	readCtxEpoch   uint64
 	readCancel     context.CancelFunc
 	writeDeadline  time.Time
 	closed         bool
@@ -83,21 +85,28 @@ func (c *TransportPacketConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// readContext returns a context that expires with the stored read deadline or
-// when Close/SetReadDeadline is called, so ReadNonQUICPacket wakes promptly.
-func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc, uint64, error) {
+// readContext returns a cached context that expires with the stored read
+// deadline or when Close/SetReadDeadline is called, so steady-state reads with
+// an active deadline do not allocate a context+timer per packet.
+func (c *TransportPacketConn) readContext() (context.Context, uint64, error) {
 	c.readDeadlineMu.Lock()
 	defer c.readDeadlineMu.Unlock()
 	if c.closed {
-		return nil, nil, 0, net.ErrClosed
+		return nil, 0, net.ErrClosed
 	}
 	if !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now()) {
-		return nil, nil, 0, os.ErrDeadlineExceeded
+		return nil, 0, os.ErrDeadlineExceeded
 	}
 	if c.closeCtx == nil {
 		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
 	}
-	epoch := c.readEpoch
+	if c.readCtx != nil && c.readCtxEpoch == c.readEpoch && c.readCtx.Err() == nil {
+		return c.readCtx, c.readEpoch, nil
+	}
+	if c.readCancel != nil {
+		c.readCancel()
+		c.readCancel = nil
+	}
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if c.readDeadline.IsZero() {
@@ -105,8 +114,10 @@ func (c *TransportPacketConn) readContext() (context.Context, context.CancelFunc
 	} else {
 		ctx, cancel = context.WithDeadline(c.closeCtx, c.readDeadline)
 	}
+	c.readCtx = ctx
+	c.readCtxEpoch = c.readEpoch
 	c.readCancel = cancel
-	return ctx, cancel, epoch, nil
+	return ctx, c.readEpoch, nil
 }
 
 // SetWriteDeadline implements net.PacketConn.
@@ -125,7 +136,7 @@ func (c *TransportPacketConn) Write(b []byte) (int, error) {
 }
 
 func (c *TransportPacketConn) Read(b []byte) (n int, err error) {
-	n, _, err = c.ReadFrom(b)
+	n, _, err = c.ReadFromAddrPort(b)
 	return n, err
 }
 
@@ -155,20 +166,21 @@ func (c *TransportPacketConn) ReadFromAddrPort(p []byte) (n int, ap netip.AddrPo
 	buf := pool.GetBuffer(wireSize)
 	defer pool.PutBuffer(buf)
 	for {
-		ctx, cancel, epoch, rerr := c.readContext()
+		ctx, epoch, rerr := c.readContext()
 		if rerr != nil {
 			return 0, netip.AddrPort{}, rerr
 		}
 		n, _, err = c.Transport.ReadNonQUICPacket(ctx, buf)
 		c.readDeadlineMu.Lock()
-		if c.readEpoch == epoch {
-			c.readCancel = nil
-		}
 		closed := c.closed
 		epochChanged := c.readEpoch != epoch
 		expired := !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now())
+		if !epochChanged && err != nil && c.readCancel != nil {
+			c.readCancel()
+			c.readCancel = nil
+			c.readCtx = nil
+		}
 		c.readDeadlineMu.Unlock()
-		cancel()
 		if err != nil {
 			if closed {
 				return 0, netip.AddrPort{}, net.ErrClosed
@@ -247,8 +259,14 @@ func (c *TransportPacketConn) Close() error {
 	c.readDeadlineMu.Lock()
 	alreadyClosed := c.closed
 	c.closed = true
+	readCancel := c.readCancel
+	c.readCancel = nil
+	c.readCtx = nil
 	cancel := c.closeCancel
 	c.readDeadlineMu.Unlock()
+	if readCancel != nil {
+		readCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}

@@ -283,13 +283,13 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 			if r.err == nil {
 				fallbackCancel()
 				primaryCancel()
-				go func() {
-					if !fallbackDone {
+				if !fallbackDone {
+					go func() {
 						if fr := <-fallbackCh; fr.conn != nil {
 							_ = fr.conn.Close()
 						}
-					}
-				}()
+					}()
+				}
 				return r.conn, nil
 			}
 			lastErr = r.err
@@ -298,13 +298,13 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 			if r.err == nil {
 				primaryCancel()
 				fallbackCancel()
-				go func() {
-					if !primaryDone {
+				if !primaryDone {
+					go func() {
 						if pr := <-primaryCh; pr.conn != nil {
 							_ = pr.conn.Close()
 						}
-					}
-				}()
+					}()
+				}
 				d.cacheWinner(addr, r.addr, ips)
 				return r.conn, nil
 			}
@@ -312,18 +312,20 @@ func (d *directDialer) tryCachedIPs(ctx context.Context, network, addr string, e
 		case <-ctx.Done():
 			primaryCancel()
 			fallbackCancel()
-			go func() {
-				if !primaryDone {
-					if pr := <-primaryCh; pr.conn != nil {
-						_ = pr.conn.Close()
+			if !primaryDone || !fallbackDone {
+				go func(waitPrimary, waitFallback bool) {
+					if waitPrimary {
+						if pr := <-primaryCh; pr.conn != nil {
+							_ = pr.conn.Close()
+						}
 					}
-				}
-				if !fallbackDone {
-					if fr := <-fallbackCh; fr.conn != nil {
-						_ = fr.conn.Close()
+					if waitFallback {
+						if fr := <-fallbackCh; fr.conn != nil {
+							_ = fr.conn.Close()
+						}
 					}
-				}
-			}()
+				}(!primaryDone, !fallbackDone)
+			}
 			return nil, ctx.Err()
 		}
 	}

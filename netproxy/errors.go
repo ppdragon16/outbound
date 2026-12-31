@@ -1,9 +1,14 @@
 package netproxy
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // Compile-time interface checks.
 var _ error = (*ErrDatagramDropped)(nil)
+
+var errDatagramShortBuffer error = &ErrDatagramDropped{Cause: io.ErrShortBuffer}
 
 // ErrDatagramDropped is the typed contract for a per-datagram event that must
 // not take the session down. It covers both directions:
@@ -37,5 +42,8 @@ func (e *ErrDatagramDropped) Unwrap() error { return e.Cause }
 // DatagramDropped wraps cause in the datagram-dropped contract. Producers
 // that drained an oversized datagram pass io.ErrShortBuffer as the cause.
 func DatagramDropped(cause error) error {
+	if cause == io.ErrShortBuffer {
+		return errDatagramShortBuffer
+	}
 	return &ErrDatagramDropped{Cause: cause}
 }

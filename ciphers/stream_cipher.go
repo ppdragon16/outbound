@@ -31,61 +31,6 @@ const (
 	Encrypt
 )
 
-func newCTRStream(block cipher.Block, err error, key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewCTR(block, iv), nil
-}
-
-func newAESCTRStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := aes.NewCipher(key)
-	return newCTRStream(block, err, key, iv, doe)
-}
-
-func newOFBStream(block cipher.Block, err error, key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewOFB(block, iv), nil
-}
-
-func newAESOFBStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := aes.NewCipher(key)
-	return newOFBStream(block, err, key, iv, doe)
-}
-
-func newCFBStream(block cipher.Block, err error, key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	if err != nil {
-		return nil, err
-	}
-	if doe == Encrypt {
-		return cipher.NewCFBEncrypter(block, iv), nil
-	} else {
-		return cipher.NewCFBDecrypter(block, iv), nil
-	}
-}
-
-func newAESCFBStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := aes.NewCipher(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
-func newDESStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := des.NewCipher(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
-func newBlowFishStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := blowfish.NewCipher(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
-func newCast5Stream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := cast5.NewCipher(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
 func newRC4MD5Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	var buf [64]byte
 	var tmp []byte
@@ -103,10 +48,6 @@ func newRC4MD5Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 }
 
 func newChaCha20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
-	return chacha20.New(key, iv)
-}
-
-func newChacha20IETFStream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	return chacha20.New(key, iv)
 }
 
@@ -156,29 +97,8 @@ func newSalsa20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	return &c, nil
 }
 
-func newCamelliaStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := camellia.New(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
-func newIdeaStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := idea.NewCipher(key)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
-func newRC2Stream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	block, err := rc2.New(key, 16)
-	return newCFBStream(block, err, key, iv, doe)
-}
-
 func newRC4Stream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
 	return rc4.NewCipher(key)
-}
-
-func newSeedStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
-	// TODO: SEED block cipher implementation is required
-	block, err := rc2.New(key, 16)
-	return newCFBStream(block, err, key, iv, doe)
 }
 
 type NoneStream struct {
@@ -222,30 +142,41 @@ type cipherInfo struct {
 	newFromBlock func(block cipher.Block, iv []byte, doe DecOrEnc) cipher.Stream
 }
 
+func (ci *cipherInfo) makeStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
+	if ci.newBlock != nil {
+		block, err := ci.newBlock(key)
+		if err != nil {
+			return nil, err
+		}
+		return ci.newFromBlock(block, iv, doe), nil
+	}
+	return ci.newStream(key, iv, doe)
+}
+
 var streamCipherMethod = map[string]*cipherInfo{
-	"aes-128-cfb":      {16, 16, newAESCFBStream, aes.NewCipher, cfbFromBlock},
-	"aes-192-cfb":      {24, 16, newAESCFBStream, aes.NewCipher, cfbFromBlock},
-	"aes-256-cfb":      {32, 16, newAESCFBStream, aes.NewCipher, cfbFromBlock},
-	"aes-128-ctr":      {16, 16, newAESCTRStream, aes.NewCipher, ctrFromBlock},
-	"aes-192-ctr":      {24, 16, newAESCTRStream, aes.NewCipher, ctrFromBlock},
-	"aes-256-ctr":      {32, 16, newAESCTRStream, aes.NewCipher, ctrFromBlock},
-	"aes-128-ofb":      {16, 16, newAESOFBStream, aes.NewCipher, ofbFromBlock},
-	"aes-192-ofb":      {24, 16, newAESOFBStream, aes.NewCipher, ofbFromBlock},
-	"aes-256-ofb":      {32, 16, newAESOFBStream, aes.NewCipher, ofbFromBlock},
-	"des-cfb":          {8, 8, newDESStream, des.NewCipher, cfbFromBlock},
-	"bf-cfb":           {16, 8, newBlowFishStream, func(key []byte) (cipher.Block, error) { return blowfish.NewCipher(key) }, cfbFromBlock},
-	"cast5-cfb":        {16, 8, newCast5Stream, func(key []byte) (cipher.Block, error) { return cast5.NewCipher(key) }, cfbFromBlock},
+	"aes-128-cfb":      {16, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-192-cfb":      {24, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-256-cfb":      {32, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-128-ctr":      {16, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-192-ctr":      {24, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-256-ctr":      {32, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-128-ofb":      {16, 16, nil, aes.NewCipher, ofbFromBlock},
+	"aes-192-ofb":      {24, 16, nil, aes.NewCipher, ofbFromBlock},
+	"aes-256-ofb":      {32, 16, nil, aes.NewCipher, ofbFromBlock},
+	"des-cfb":          {8, 8, nil, des.NewCipher, cfbFromBlock},
+	"bf-cfb":           {16, 8, nil, func(key []byte) (cipher.Block, error) { return blowfish.NewCipher(key) }, cfbFromBlock},
+	"cast5-cfb":        {16, 8, nil, func(key []byte) (cipher.Block, error) { return cast5.NewCipher(key) }, cfbFromBlock},
 	"rc4-md5":          {16, 16, newRC4MD5Stream, nil, nil},
 	"rc4-md5-6":        {16, 6, newRC4MD5Stream, nil, nil},
 	"chacha20":         {32, 8, newChaCha20Stream, nil, nil},
-	"chacha20-ietf":    {32, 12, newChacha20IETFStream, nil, nil},
+	"chacha20-ietf":    {32, 12, newChaCha20Stream, nil, nil},
 	"salsa20":          {32, 8, newSalsa20Stream, nil, nil},
-	"camellia-128-cfb": {16, 16, newCamelliaStream, camellia.New, cfbFromBlock},
-	"camellia-192-cfb": {24, 16, newCamelliaStream, camellia.New, cfbFromBlock},
-	"camellia-256-cfb": {32, 16, newCamelliaStream, camellia.New, cfbFromBlock},
-	"idea-cfb":         {16, 8, newIdeaStream, idea.NewCipher, cfbFromBlock},
-	"rc2-cfb":          {16, 8, newRC2Stream, newRC2Block, cfbFromBlock},
-	"seed-cfb":         {16, 8, newSeedStream, newRC2Block, cfbFromBlock},
+	"camellia-128-cfb": {16, 16, nil, camellia.New, cfbFromBlock},
+	"camellia-192-cfb": {24, 16, nil, camellia.New, cfbFromBlock},
+	"camellia-256-cfb": {32, 16, nil, camellia.New, cfbFromBlock},
+	"idea-cfb":         {16, 8, nil, idea.NewCipher, cfbFromBlock},
+	"rc2-cfb":          {16, 8, nil, newRC2Block, cfbFromBlock},
+	"seed-cfb":         {16, 8, nil, newRC2Block, cfbFromBlock},
 	"rc4":              {16, 0, newRC4Stream, nil, nil},
 	"none":             {16, 0, newNoneStream, nil, nil},
 	"plain":            {16, 0, newNoneStream, nil, nil},
@@ -266,7 +197,7 @@ func (c *StreamCipher) newStream(iv []byte, doe DecOrEnc) (cipher.Stream, error)
 	if c.block != nil && c.info.newFromBlock != nil {
 		return c.info.newFromBlock(c.block, iv, doe), nil
 	}
-	return c.info.newStream(c.key, iv, doe)
+	return c.info.makeStream(c.key, iv, doe)
 }
 
 // NewStreamCipher creates a cipher that can be used in Dial() etc.

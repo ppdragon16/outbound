@@ -91,19 +91,21 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	// cached transport, so all clientImpls share one UDP socket and Transport.
 	d.dialFn = func(ctx context.Context, dialer netproxy.Dialer) (transport *quic.Transport, addrs []net.Addr, err error) {
 		d.transportMu.Lock()
-		defer d.transportMu.Unlock()
 		if d.closed {
+			d.transportMu.Unlock()
 			return nil, nil, net.ErrClosed
 		}
 		st := d.sharedTransport.Load()
 		if st == nil {
 			pc, err := dialer.ListenPacket(ctx, d.proxyAddress)
 			if err != nil {
+				d.transportMu.Unlock()
 				return nil, nil, err
 			}
 			st = &quic.Transport{Conn: pc}
 			d.sharedTransport.Store(st)
 		}
+		d.transportMu.Unlock()
 		addrs, err = d.addrs.Get()
 		if err != nil {
 			return nil, nil, err

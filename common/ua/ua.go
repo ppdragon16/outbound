@@ -29,6 +29,8 @@ const (
 	// version (randomized/custom handshakes). Chrome is the most common
 	// browser on the wire, so it is the least conspicuous fallback.
 	defaultChromeVersion = "133"
+	defaultChromeUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + defaultChromeVersion + ".0.0.0 Safari/537.36"
+	defaultSecChUa       = `"Chromium";v="` + defaultChromeVersion + `", "Not(A:Brand";v="24"`
 
 	chromeUAFormat  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36"
 	edgeUAFormat    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36 Edg/%s.0.0.0"
@@ -55,7 +57,8 @@ func normalizeVersion(version string) (major string, dotted string) {
 	}
 	major = version
 	if strings.Contains(version, ".") {
-		return strings.SplitN(version, ".", 2)[0], version
+		maj, _, _ := strings.Cut(version, ".")
+		return maj, version
 	}
 	return version, version + ".0"
 }
@@ -82,7 +85,7 @@ func iosDotted(version string) string {
 // ClientHelloID. A nil id yields the default Chromium UA.
 func UserAgent(id *utls.ClientHelloID) string {
 	if id == nil {
-		return fmt.Sprintf(chromeUAFormat, defaultChromeVersion)
+		return defaultChromeUA
 	}
 	version, dotted := normalizeVersion(id.Version)
 	if version == "" {
@@ -90,6 +93,9 @@ func UserAgent(id *utls.ClientHelloID) string {
 	}
 	switch strings.ToLower(id.Client) {
 	case "chrome":
+		if version == defaultChromeVersion {
+			return defaultChromeUA
+		}
 		return fmt.Sprintf(chromeUAFormat, version)
 	case "edge":
 		return fmt.Sprintf(edgeUAFormat, version, version)
@@ -105,11 +111,11 @@ func UserAgent(id *utls.ClientHelloID) string {
 	case "qq", "360":
 		// Proprietary Chromium-based clients: an inexact hand-written UA is
 		// worse than the Chromium UA of the same family.
-		return fmt.Sprintf(chromeUAFormat, defaultChromeVersion)
+		return defaultChromeUA
 	default:
 		// Randomized and custom fingerprints have no faithful UA; use the
 		// most common browser on the wire rather than the Go default.
-		return fmt.Sprintf(chromeUAFormat, defaultChromeVersion)
+		return defaultChromeUA
 	}
 }
 
@@ -133,24 +139,7 @@ func isChromiumFamily(id *utls.ClientHelloID) bool {
 // proxy handshake (notably no Origin/Referer, which servers may validate).
 func Headers(id *utls.ClientHelloID) http.Header {
 	h := http.Header{}
-	h.Set("User-Agent", UserAgent(id))
-
-	switch {
-	case isChromiumFamily(id):
-		h.Set("Accept", chromeAccept)
-		h.Set("Accept-Language", acceptLanguage)
-		h.Set("Sec-Ch-Ua", secChUa(id))
-		h.Set("Sec-Ch-Ua-Mobile", "?0")
-		h.Set("Sec-Ch-Ua-Platform", `"Windows"`)
-		h.Set("Upgrade-Insecure-Requests", "1")
-	case strings.EqualFold(clientOf(id), "firefox"):
-		h.Set("Accept", firefoxAccept)
-		h.Set("Accept-Language", acceptLanguage)
-		h.Set("Upgrade-Insecure-Requests", "1")
-	default:
-		h.Set("Accept", safariAccept)
-		h.Set("Accept-Language", acceptLanguage)
-	}
+	ApplyTo(h, id)
 	return h
 }
 
@@ -172,18 +161,36 @@ func secChUa(id *utls.ClientHelloID) string {
 			version = defaultChromeVersion
 		}
 	}
-	if version == "" {
-		version = defaultChromeVersion
+	if version == "" || version == defaultChromeVersion {
+		return defaultSecChUa
 	}
 	return fmt.Sprintf(`"Chromium";v="%s", "Not(A:Brand";v="24"`, version)
+}
+
+func setIfAbsent(dst http.Header, key, val string) {
+	if dst.Get(key) == "" {
+		dst.Set(key, val)
+	}
 }
 
 // ApplyTo copies the derived headers into dst without overwriting keys that
 // the caller has already set (an explicit user-supplied header wins).
 func ApplyTo(dst http.Header, id *utls.ClientHelloID) {
-	for k, v := range Headers(id) {
-		if dst.Get(k) == "" {
-			dst[k] = v
-		}
+	setIfAbsent(dst, "User-Agent", UserAgent(id))
+	switch {
+	case isChromiumFamily(id):
+		setIfAbsent(dst, "Accept", chromeAccept)
+		setIfAbsent(dst, "Accept-Language", acceptLanguage)
+		setIfAbsent(dst, "Sec-Ch-Ua", secChUa(id))
+		setIfAbsent(dst, "Sec-Ch-Ua-Mobile", "?0")
+		setIfAbsent(dst, "Sec-Ch-Ua-Platform", `"Windows"`)
+		setIfAbsent(dst, "Upgrade-Insecure-Requests", "1")
+	case strings.EqualFold(clientOf(id), "firefox"):
+		setIfAbsent(dst, "Accept", firefoxAccept)
+		setIfAbsent(dst, "Accept-Language", acceptLanguage)
+		setIfAbsent(dst, "Upgrade-Insecure-Requests", "1")
+	default:
+		setIfAbsent(dst, "Accept", safariAccept)
+		setIfAbsent(dst, "Accept-Language", acceptLanguage)
 	}
 }
