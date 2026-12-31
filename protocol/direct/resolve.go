@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strconv"
 	"time"
+
+	"github.com/daeuniverse/outbound/common"
 )
 
 // resolveAddrTimeout bounds a policy lookup for callers that cannot pass a

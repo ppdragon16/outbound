@@ -191,13 +191,13 @@ func (s *session) run() {
 
 // openStream sends a SessionStatusNew frame and returns a new stream.
 func (s *session) openStream(network string, host string, port int) (*stream, error) {
-	isIP := false
+	var addr netip.Addr
 	if common.CouldBeIP(host) {
-		if _, err := netip.ParseAddr(host); err == nil {
-			isIP = true
+		if a, err := netip.ParseAddr(host); err == nil {
+			addr = a.Unmap()
 		}
 	}
-	if !isIP && len(host) > 255 {
+	if !addr.IsValid() && len(host) > 255 {
 		return nil, fmt.Errorf("mux: domain name too long: %d", len(host))
 	}
 	s.cancelIdleTimer()
@@ -239,18 +239,20 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	b = append(b, SessionStatusNew, OptionNone)
 	b = append(b, netType)
 	b = binary.BigEndian.AppendUint16(b, uint16(port))
-	if ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
+	if addr.IsValid() {
+		if addr.Is4() {
+			ip4 := addr.As4()
 			b = append(b, 0x01) // IPv4
-			b = append(b, ip4...)
+			b = append(b, ip4[:]...)
 		} else {
+			ip6 := addr.As16()
 			b = append(b, 0x03) // IPv6
-			b = append(b, ip.To16()...)
+			b = append(b, ip6[:]...)
 		}
 	} else {
 		b = append(b, 0x02) // domain
 		b = append(b, byte(len(host)))
-		b = append(b, []byte(host)...)
+		b = append(b, host...)
 	}
 	binary.BigEndian.PutUint16(b[:2], uint16(len(b)-2))
 
