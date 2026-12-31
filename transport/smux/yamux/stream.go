@@ -8,8 +8,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/pool"
 )
+
+const initRecvRingCap = 8
+
+type recvChunk struct {
+	buf []byte
+	off int
+}
 
 var zeroTCPAddr = &net.TCPAddr{}
 
@@ -20,8 +28,11 @@ type Stream struct {
 
 	readMu       sync.Mutex
 	recvMu       sync.Mutex
-	recvBuf      []byte
-	recvOff      int
+	recvRing     []recvChunk
+	recvRingInit [initRecvRingCap]recvChunk
+	recvHead     int
+	recvCount    int
+	recvQueued   int
 	recvConsumed uint32
 	recvEOF      bool
 	recvReset    bool
@@ -40,8 +51,8 @@ type Stream struct {
 	streamClosed atomic.Bool
 	streamDie    chan struct{}
 
-	readDeadline  atomic.Pointer[time.Time]
-	writeDeadline atomic.Pointer[time.Time]
+	readDeadline  atomic.Int64 // unix nano, 0 = none
+	writeDeadline atomic.Int64 // unix nano, 0 = none
 }
 
 func newStream(s *Session, id uint32, incoming bool) *Stream {
@@ -53,6 +64,7 @@ func newStream(s *Session, id uint32, incoming bool) *Stream {
 		sendNotify: make(chan struct{}, 1),
 		streamDie:  make(chan struct{}),
 	}
+	st.recvRing = st.recvRingInit[:]
 	if incoming {
 		st.needACK.Store(true)
 	}
@@ -105,29 +117,87 @@ func (s *Stream) addSendWindow(delta uint32) {
 	s.signalSend()
 }
 
-func (s *Stream) appendRecv(data []byte) bool {
+func (s *Stream) pushRecvChunk(buf []byte) bool {
 	s.recvMu.Lock()
 	if s.recvEOF || s.recvReset {
 		s.recvMu.Unlock()
+		pool.PutBuffer(buf)
 		return true
 	}
-	if s.recvOff > 0 && s.recvOff == len(s.recvBuf) {
-		s.recvBuf = s.recvBuf[:0]
-		s.recvOff = 0
-	} else if s.recvOff > len(s.recvBuf)/2 && s.recvOff > 4096 {
-		n := copy(s.recvBuf, s.recvBuf[s.recvOff:])
-		s.recvBuf = s.recvBuf[:n]
-		s.recvOff = 0
-	}
 	// Enforce receive window upper bound (2x initial window headroom for in-flight frames).
-	if len(s.recvBuf)-s.recvOff+len(data) > int(initialStreamWindow*2) {
+	if s.recvQueued+len(buf) > int(initialStreamWindow*2) {
 		s.recvMu.Unlock()
 		return false
 	}
-	s.recvBuf = append(s.recvBuf, data...)
+	if s.recvCount == len(s.recvRing) {
+		next := make([]recvChunk, len(s.recvRing)*2)
+		mask := len(s.recvRing) - 1
+		for i := range s.recvCount {
+			next[i] = s.recvRing[(s.recvHead+i)&mask]
+		}
+		s.recvRing = next
+		s.recvHead = 0
+	}
+	tail := (s.recvHead + s.recvCount) & (len(s.recvRing) - 1)
+	s.recvRing[tail] = recvChunk{buf: buf}
+	s.recvCount++
+	s.recvQueued += len(buf)
 	s.recvMu.Unlock()
 	s.signalRecv()
 	return true
+}
+
+func (s *Stream) releaseRecvChunksLocked() {
+	if s.recvCount == 0 {
+		return
+	}
+	mask := len(s.recvRing) - 1
+	for i := range s.recvCount {
+		idx := (s.recvHead + i) & mask
+		if s.recvRing[idx].buf != nil {
+			pool.PutBuffer(s.recvRing[idx].buf)
+			s.recvRing[idx] = recvChunk{}
+		}
+	}
+	s.recvHead = 0
+	s.recvCount = 0
+	s.recvQueued = 0
+}
+
+func (s *Stream) sendWindowUpdate(delta uint32) {
+	if delta == 0 {
+		return
+	}
+	var flags uint16
+	if s.needACK.CompareAndSwap(true, false) {
+		flags = flagACK
+	}
+	s.session.enqueueCtrl(makeHeader(typeWindowUpdate, flags, s.id, delta))
+}
+
+func armWaitTimer(timer *time.Timer, dlNs int64) (*time.Timer, <-chan time.Time, bool) {
+	if dlNs == 0 {
+		if timer != nil {
+			timer.Stop()
+		}
+		return timer, nil, false
+	}
+	wait := time.Until(time.Unix(0, dlNs))
+	if wait <= 0 {
+		return timer, nil, true
+	}
+	if timer == nil {
+		timer = time.NewTimer(wait)
+	} else {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
+	}
+	return timer, timer.C, false
 }
 
 func (s *Stream) processFlags(flags uint16) {
@@ -187,14 +257,26 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		s.recvMu.Lock()
-		if s.recvOff < len(s.recvBuf) {
-			n := copy(p, s.recvBuf[s.recvOff:])
-			s.recvOff += n
-			if s.recvOff == len(s.recvBuf) {
-				s.recvBuf = s.recvBuf[:0]
-				s.recvOff = 0
+		if s.recvCount > 0 {
+			var toPut []byte
+			c := &s.recvRing[s.recvHead]
+			n := copy(p, c.buf[c.off:])
+			c.off += n
+			s.recvQueued -= n
+			if c.off == len(c.buf) {
+				toPut = c.buf
+				*c = recvChunk{}
+				s.recvHead = (s.recvHead + 1) & (len(s.recvRing) - 1)
+				s.recvCount--
 			}
 			s.recvConsumed += uint32(n)
 			var winDelta uint32
@@ -203,13 +285,10 @@ func (s *Stream) Read(p []byte) (int, error) {
 				s.recvConsumed = 0
 			}
 			s.recvMu.Unlock()
-			if winDelta > 0 {
-				var flags uint16
-				if s.needACK.CompareAndSwap(true, false) {
-					flags = flagACK
-				}
-				s.session.enqueueCtrl(makeHeader(typeWindowUpdate, flags, s.id, winDelta))
+			if toPut != nil {
+				pool.PutBuffer(toPut)
 			}
+			s.sendWindowUpdate(winDelta)
 			return n, nil
 		}
 		if s.recvReset {
@@ -225,29 +304,19 @@ func (s *Stream) Read(p []byte) (int, error) {
 			return 0, ErrStreamClosed
 		}
 
-		var timer *time.Timer
 		var timerCh <-chan time.Time
-		if dl := s.readDeadline.Load(); dl != nil && !dl.IsZero() {
-			wait := time.Until(*dl)
-			if wait <= 0 {
-				return 0, ErrTimeout
-			}
-			timer = time.NewTimer(wait)
-			timerCh = timer.C
+		var expired bool
+		timer, timerCh, expired = armWaitTimer(timer, s.readDeadline.Load())
+		if expired {
+			return 0, ErrTimeout
 		}
 
 		select {
 		case <-s.recvNotify:
-			if timer != nil {
-				timer.Stop()
-			}
 		case <-s.streamDie:
-			if timer != nil {
-				timer.Stop()
-			}
 			// Drain any buffered data or terminal flag once before failing.
 			s.recvMu.Lock()
-			hasData := s.recvOff < len(s.recvBuf)
+			hasData := s.recvCount > 0
 			reset := s.recvReset
 			eof := s.recvEOF
 			s.recvMu.Unlock()
@@ -268,11 +337,8 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			return 0, ErrStreamClosed
 		case <-s.session.die:
-			if timer != nil {
-				timer.Stop()
-			}
 			s.recvMu.Lock()
-			hasData := s.recvOff < len(s.recvBuf)
+			hasData := s.recvCount > 0
 			s.recvMu.Unlock()
 			if hasData {
 				continue
@@ -280,6 +346,105 @@ func (s *Stream) Read(p []byte) (int, error) {
 			return 0, ErrSessionShutdown
 		case <-timerCh:
 			return 0, ErrTimeout
+		}
+	}
+}
+
+func (s *Stream) WriteTo(w io.Writer) (int64, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	var total int64
+	for {
+		s.recvMu.Lock()
+		if s.recvCount > 0 {
+			c := s.recvRing[s.recvHead]
+			s.recvRing[s.recvHead] = recvChunk{}
+			s.recvHead = (s.recvHead + 1) & (len(s.recvRing) - 1)
+			s.recvCount--
+			s.recvQueued -= len(c.buf) - c.off
+			s.recvMu.Unlock()
+
+			nw, werr := w.Write(c.buf[c.off:])
+			pool.PutBuffer(c.buf)
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw > 0 {
+				s.recvMu.Lock()
+				s.recvConsumed += uint32(nw)
+				var winDelta uint32
+				if !s.recvEOF && !s.recvReset && !s.streamClosed.Load() && s.recvConsumed >= initialStreamWindow/2 {
+					winDelta = s.recvConsumed
+					s.recvConsumed = 0
+				}
+				s.recvMu.Unlock()
+				s.sendWindowUpdate(winDelta)
+			}
+			continue
+		}
+		if s.recvReset {
+			s.recvMu.Unlock()
+			return total, ErrStreamReset
+		}
+		if s.recvEOF {
+			s.recvMu.Unlock()
+			return total, nil
+		}
+		s.recvMu.Unlock()
+		if s.streamClosed.Load() {
+			return total, ErrStreamClosed
+		}
+
+		var timerCh <-chan time.Time
+		var expired bool
+		timer, timerCh, expired = armWaitTimer(timer, s.readDeadline.Load())
+		if expired {
+			return total, ErrTimeout
+		}
+
+		select {
+		case <-s.recvNotify:
+		case <-s.streamDie:
+			s.recvMu.Lock()
+			hasData := s.recvCount > 0
+			reset := s.recvReset
+			eof := s.recvEOF
+			s.recvMu.Unlock()
+			if hasData {
+				continue
+			}
+			if reset {
+				return total, ErrStreamReset
+			}
+			if eof {
+				return total, nil
+			}
+			s.sendMu.Lock()
+			dead := s.sessionDead
+			s.sendMu.Unlock()
+			if dead {
+				return total, ErrSessionShutdown
+			}
+			return total, ErrStreamClosed
+		case <-s.session.die:
+			s.recvMu.Lock()
+			hasData := s.recvCount > 0
+			s.recvMu.Unlock()
+			if hasData {
+				continue
+			}
+			return total, ErrSessionShutdown
+		case <-timerCh:
+			return total, ErrTimeout
 		}
 	}
 }
@@ -299,18 +464,17 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if err != nil {
 			return written, err
 		}
-		buf := pool.GetBuffer(int(chunk))
-		copy(buf, p[:chunk])
+		buf := pool.GetBuffer(headerSize + int(chunk))
 
 		var flags uint16
 		if s.needACK.CompareAndSwap(true, false) {
 			flags = flagACK
 		}
-		df := dataFrame{
-			hdr:     makeHeader(typeData, flags, s.id, chunk),
-			payload: buf,
-		}
-		if err := s.enqueueData(df); err != nil {
+		hdr := makeHeader(typeData, flags, s.id, chunk)
+		copy(buf[:headerSize], hdr[:])
+		copy(buf[headerSize:], p[:chunk])
+
+		if err := s.enqueueData(dataFrame{frame: buf}); err != nil {
 			pool.PutBuffer(buf)
 			s.addSendWindow(chunk)
 			return written, err
@@ -322,6 +486,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 }
 
 func (s *Stream) acquireSendWindow(want uint32) (uint32, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		s.sendMu.Lock()
 		if s.localClosed || s.streamClosed.Load() {
@@ -344,31 +514,18 @@ func (s *Stream) acquireSendWindow(want uint32) (uint32, error) {
 		}
 		s.sendMu.Unlock()
 
-		var timer *time.Timer
 		var timerCh <-chan time.Time
-		if dl := s.writeDeadline.Load(); dl != nil && !dl.IsZero() {
-			wait := time.Until(*dl)
-			if wait <= 0 {
-				return 0, ErrTimeout
-			}
-			timer = time.NewTimer(wait)
-			timerCh = timer.C
+		var expired bool
+		timer, timerCh, expired = armWaitTimer(timer, s.writeDeadline.Load())
+		if expired {
+			return 0, ErrTimeout
 		}
 
 		select {
 		case <-s.sendNotify:
-			if timer != nil {
-				timer.Stop()
-			}
 		case <-s.streamDie:
-			if timer != nil {
-				timer.Stop()
-			}
 			return 0, ErrStreamClosed
 		case <-s.session.die:
-			if timer != nil {
-				timer.Stop()
-			}
 			return 0, ErrSessionShutdown
 		case <-timerCh:
 			return 0, ErrTimeout
@@ -388,6 +545,13 @@ func (s *Stream) enqueueData(df dataFrame) error {
 		}
 	}()
 
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		s.sendMu.Lock()
 		closed := s.localClosed || s.streamClosed.Load()
@@ -404,31 +568,26 @@ func (s *Stream) enqueueData(df dataFrame) error {
 			return ErrSessionShutdown
 		}
 
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if dl := s.writeDeadline.Load(); dl != nil && !dl.IsZero() {
-			wait := time.Until(*dl)
-			if wait <= 0 {
-				return ErrTimeout
-			}
-			timer = time.NewTimer(wait)
-			timerCh = timer.C
+		dlNs := s.writeDeadline.Load()
+		if dlNs != 0 && !time.Now().Before(time.Unix(0, dlNs)) {
+			return ErrTimeout
 		}
 
 		ok, qClosed := s.session.tryEnqueueData(df)
 		if ok {
 			signalSpace = false
-			if timer != nil {
-				timer.Stop()
-			}
 			return nil
 		}
 		if qClosed {
 			signalSpace = false
-			if timer != nil {
-				timer.Stop()
-			}
 			return ErrSessionShutdown
+		}
+
+		var timerCh <-chan time.Time
+		var expired bool
+		timer, timerCh, expired = armWaitTimer(timer, dlNs)
+		if expired {
+			return ErrTimeout
 		}
 
 		select {
@@ -436,20 +595,11 @@ func (s *Stream) enqueueData(df dataFrame) error {
 			signalSpace = true
 		case <-s.sendNotify:
 		case <-s.streamDie:
-			if timer != nil {
-				timer.Stop()
-			}
 			return ErrStreamClosed
 		case <-s.session.die:
-			if timer != nil {
-				timer.Stop()
-			}
 			return ErrSessionShutdown
 		case <-timerCh:
 			return ErrTimeout
-		}
-		if timer != nil {
-			timer.Stop()
 		}
 	}
 }
@@ -506,10 +656,9 @@ func (s *Stream) Close() error {
 
 		_ = s.CloseWrite()
 		s.recvMu.Lock()
-		hadUnread := s.recvOff < len(s.recvBuf)
+		hadUnread := s.recvCount > 0
 		remoteDone := s.recvEOF || s.recvReset
-		s.recvBuf = nil
-		s.recvOff = 0
+		s.releaseRecvChunksLocked()
 		s.recvEOF = true
 		s.recvMu.Unlock()
 
@@ -536,25 +685,22 @@ func (s *Stream) RemoteAddr() net.Addr {
 }
 
 func (s *Stream) SetDeadline(t time.Time) error {
-	cp1 := t
-	cp2 := t
-	s.readDeadline.Store(&cp1)
-	s.writeDeadline.Store(&cp2)
+	ns := common.DeadlineUnixNano(t)
+	s.readDeadline.Store(ns)
+	s.writeDeadline.Store(ns)
 	s.signalRecv()
 	s.signalSend()
 	return nil
 }
 
 func (s *Stream) SetReadDeadline(t time.Time) error {
-	cp := t
-	s.readDeadline.Store(&cp)
+	s.readDeadline.Store(common.DeadlineUnixNano(t))
 	s.signalRecv()
 	return nil
 }
 
 func (s *Stream) SetWriteDeadline(t time.Time) error {
-	cp := t
-	s.writeDeadline.Store(&cp)
+	s.writeDeadline.Store(common.DeadlineUnixNano(t))
 	s.signalSend()
 	return nil
 }

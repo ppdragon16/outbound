@@ -23,6 +23,8 @@ const (
 var (
 	h2ZeroTCPAddr = &net.TCPAddr{}
 	errH2Timeout  = h2TimeoutError{}
+	h2ConnectURL  = &url.URL{Scheme: "https", Host: "localhost"}
+	h2EmptyHeader = http.Header{}
 )
 
 type h2TimeoutError struct{}
@@ -115,13 +117,13 @@ func (s *h2MuxClientSession) OpenStream() (net.Conn, error) {
 	}
 	pipeReader, pipeWriter := io.Pipe()
 	reqCtx, reqCancel := context.WithCancel(context.Background())
-	req := &http.Request{
+	r := http.Request{
 		Method: http.MethodConnect,
 		Body:   pipeReader,
-		Header: make(http.Header),
-		URL:    &url.URL{Scheme: "https", Host: "localhost"},
+		Header: h2EmptyHeader,
+		URL:    h2ConnectURL,
 	}
-	req = req.WithContext(reqCtx)
+	req := r.WithContext(reqCtx)
 
 	s.activeStreams.Add(1)
 	if s.IsClosed() {
@@ -212,9 +214,9 @@ type h2StreamConn struct {
 
 	deadlineMu       sync.Mutex
 	readTimer        *time.Timer
-	writeTimer       *time.Timer
-	readGen          uint64
-	writeGen         uint64
+	deadlineTimer    *time.Timer
+	readDeadline     time.Time
+	writeDeadline    time.Time
 	readExceeded     atomic.Bool
 	writeExceeded    atomic.Bool
 	deadlineExceeded atomic.Bool
@@ -285,15 +287,8 @@ func (c *h2StreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		c.deadlineMu.Lock()
-		c.readGen++
-		c.writeGen++
-		if c.readTimer != nil {
-			c.readTimer.Stop()
-			c.readTimer = nil
-		}
-		if c.writeTimer != nil {
-			c.writeTimer.Stop()
-			c.writeTimer = nil
+		if c.deadlineTimer != nil {
+			c.deadlineTimer.Stop()
 		}
 		c.deadlineMu.Unlock()
 
@@ -329,8 +324,19 @@ func (c *h2StreamConn) LocalAddr() net.Addr  { return h2ZeroTCPAddr }
 func (c *h2StreamConn) RemoteAddr() net.Addr { return h2ZeroTCPAddr }
 
 func (c *h2StreamConn) SetDeadline(t time.Time) error {
-	_ = c.SetReadDeadline(t)
-	return c.SetWriteDeadline(t)
+	c.deadlineMu.Lock()
+	if c.closed.Load() || c.aborting {
+		c.deadlineMu.Unlock()
+		return nil
+	}
+	c.readDeadline = t
+	c.writeDeadline = t
+	abort := c.rearmDeadlineLocked()
+	c.deadlineMu.Unlock()
+	if abort {
+		go func() { _ = c.Close() }()
+	}
+	return nil
 }
 
 func (c *h2StreamConn) SetReadDeadline(t time.Time) error {
@@ -347,49 +353,86 @@ func (c *h2StreamConn) setDirDeadline(t time.Time, isRead bool) error {
 		c.deadlineMu.Unlock()
 		return nil
 	}
-	var timerPtr **time.Timer
-	var genPtr *uint64
-	var exceeded *atomic.Bool
 	if isRead {
-		timerPtr, genPtr, exceeded = &c.readTimer, &c.readGen, &c.readExceeded
+		c.readDeadline = t
 	} else {
-		timerPtr, genPtr, exceeded = &c.writeTimer, &c.writeGen, &c.writeExceeded
+		c.writeDeadline = t
 	}
-	*genPtr++
-	gen := *genPtr
-	if *timerPtr != nil {
-		(*timerPtr).Stop()
-		*timerPtr = nil
-	}
-	if t.IsZero() {
-		exceeded.Store(false)
-		c.deadlineExceeded.Store(c.readExceeded.Load() || c.writeExceeded.Load())
-		c.deadlineMu.Unlock()
-		return nil
-	}
-	d := time.Until(t)
-	if d <= 0 {
-		exceeded.Store(true)
-		c.deadlineExceeded.Store(true)
-		c.aborting = true
-		c.deadlineMu.Unlock()
-		go func() { _ = c.Close() }()
-		return nil
-	}
-	exceeded.Store(false)
-	c.deadlineExceeded.Store(c.readExceeded.Load() || c.writeExceeded.Load())
-	*timerPtr = time.AfterFunc(d, func() {
-		c.deadlineMu.Lock()
-		if *genPtr != gen || c.closed.Load() || c.aborting {
-			c.deadlineMu.Unlock()
-			return
-		}
-		exceeded.Store(true)
-		c.deadlineExceeded.Store(true)
-		c.aborting = true
-		c.deadlineMu.Unlock()
-		_ = c.Close()
-	})
+	abort := c.rearmDeadlineLocked()
 	c.deadlineMu.Unlock()
+	if abort {
+		go func() { _ = c.Close() }()
+	}
 	return nil
+}
+
+func (c *h2StreamConn) rearmDeadlineLocked() bool {
+	now := time.Now()
+	readExpired := !c.readDeadline.IsZero() && !c.readDeadline.After(now)
+	writeExpired := !c.writeDeadline.IsZero() && !c.writeDeadline.After(now)
+	if readExpired || writeExpired {
+		if c.deadlineTimer != nil {
+			c.deadlineTimer.Stop()
+		}
+		c.readExceeded.Store(readExpired)
+		c.writeExceeded.Store(writeExpired)
+		c.deadlineExceeded.Store(true)
+		c.aborting = true
+		return true
+	}
+	c.readExceeded.Store(false)
+	c.writeExceeded.Store(false)
+	c.deadlineExceeded.Store(false)
+
+	var earliest time.Time
+	if !c.readDeadline.IsZero() {
+		earliest = c.readDeadline
+	}
+	if !c.writeDeadline.IsZero() && (earliest.IsZero() || c.writeDeadline.Before(earliest)) {
+		earliest = c.writeDeadline
+	}
+	if earliest.IsZero() {
+		if c.deadlineTimer != nil {
+			c.deadlineTimer.Stop()
+		}
+		return false
+	}
+	d := earliest.Sub(now)
+	if c.deadlineTimer == nil {
+		c.deadlineTimer = time.AfterFunc(d, c.onDeadlineTimer)
+	} else {
+		c.deadlineTimer.Reset(d)
+	}
+	return false
+}
+
+func (c *h2StreamConn) onDeadlineTimer() {
+	c.deadlineMu.Lock()
+	if c.closed.Load() || c.aborting {
+		c.deadlineMu.Unlock()
+		return
+	}
+	now := time.Now()
+	fireRead := !c.readDeadline.IsZero() && !c.readDeadline.After(now)
+	fireWrite := !c.writeDeadline.IsZero() && !c.writeDeadline.After(now)
+	if !fireRead && !fireWrite {
+		var earliest time.Time
+		if !c.readDeadline.IsZero() {
+			earliest = c.readDeadline
+		}
+		if !c.writeDeadline.IsZero() && (earliest.IsZero() || c.writeDeadline.Before(earliest)) {
+			earliest = c.writeDeadline
+		}
+		if !earliest.IsZero() && c.deadlineTimer != nil {
+			c.deadlineTimer.Reset(earliest.Sub(now))
+		}
+		c.deadlineMu.Unlock()
+		return
+	}
+	c.readExceeded.Store(fireRead)
+	c.writeExceeded.Store(fireWrite)
+	c.deadlineExceeded.Store(true)
+	c.aborting = true
+	c.deadlineMu.Unlock()
+	_ = c.Close()
 }

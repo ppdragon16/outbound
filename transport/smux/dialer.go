@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
@@ -29,6 +29,7 @@ type pooledSession struct {
 	muxSession
 	reserved int
 	spare    bool
+	idleGen  uint64
 }
 
 type Smux struct {
@@ -215,6 +216,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		if chosen != nil {
 			chosen.spare = false
 			chosen.reserved++
+			chosen.idleGen++
 			s.mu.Unlock()
 			for _, ps := range toClose {
 				_ = ps.Close()
@@ -270,6 +272,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 				if fallback != nil {
 					fallback.spare = false
 					fallback.reserved++
+					fallback.idleGen++
 					s.dialCond.Broadcast()
 					s.mu.Unlock()
 					s.maybeReplenish()
@@ -340,12 +343,18 @@ func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
 	}
 
 	req := encodeMuxRequest(proto, s.Padding)
-	_, err = common.Invoke(dialCtx, func() (any, error) {
-		return conn.Write(req)
-	}, func() {
-		conn.Close()
+	stop := context.AfterFunc(dialCtx, func() {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+		_ = conn.Close()
 	})
+	_, err = iout.WriteFull(conn, req)
 	if err != nil {
+		if !stop() {
+			if ctxErr := dialCtx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -353,16 +362,19 @@ func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
 	if s.Padding {
 		conn = newPaddingConn(conn)
 	}
-	var session muxSession
-	if proto == ProtocolH2Mux {
-		stop := context.AfterFunc(dialCtx, func() {
-			_ = conn.SetDeadline(time.Now())
-			_ = conn.Close()
-		})
-		session, err = newClientSession(conn, proto)
-		stop()
-	} else {
-		session, err = newClientSession(conn, proto)
+	session, err := newClientSession(conn, proto)
+	if !stop() {
+		if session != nil {
+			_ = session.Close()
+		}
+		_ = conn.Close()
+		if ctxErr := dialCtx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, net.ErrClosed
 	}
 	if err != nil {
 		conn.Close()
@@ -450,6 +462,7 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 	}
 	if s.MinSpare > 0 && s.countSpareLocked() < s.MinSpare {
 		ps.spare = true
+		ps.idleGen++
 		s.mu.Unlock()
 		return
 	}
@@ -458,6 +471,8 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 	// Arm and store the timer under idleTimerMu (leaf lock) so it cannot race
 	// with cancelIdleTimer or Disconnect and never inverts streamLock <-> s.mu.
 	if s.IdleTimeout > 0 && !s.closed.Load() {
+		ps.idleGen++
+		gen := ps.idleGen
 		s.idleTimerMu.Lock()
 		if !s.closed.Load() {
 			if prev, ok := s.idleTimers[ps]; ok {
@@ -474,8 +489,8 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 				}
 				s.idleTimerMu.Unlock()
 				s.mu.Lock()
-				if ps.IsClosed() || ps.NumStreams() > 0 || ps.reserved > 0 {
-					// Still in use, or reserved for a stream about to open.
+				if ps.idleGen != gen || ps.spare || ps.IsClosed() || ps.NumStreams() > 0 || ps.reserved > 0 {
+					// Reused, promoted to spare, closed, or reserved.
 					s.mu.Unlock()
 					return
 				}

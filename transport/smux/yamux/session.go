@@ -8,12 +8,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 )
 
 type dataFrame struct {
-	hdr     header
-	payload []byte // pooled buffer when non-nil
+	hdr   header
+	frame []byte // pooled header+payload buffer when non-nil
 }
 
 // Session multiplexes many logical Streams over a single reliable net.Conn
@@ -54,15 +55,12 @@ type Session struct {
 	dataSpace  chan struct{}
 	acceptCh   chan *Stream
 
-	acceptIncomingEnabled bool
-	keepAliveInterval     time.Duration
-	keepAliveTimeout      time.Duration
+	keepAliveInterval time.Duration
+	keepAliveTimeout  time.Duration
 
 	pingMu     sync.Mutex
 	nextPingID uint32
 	pings      map[uint32]chan struct{}
-
-	wg sync.WaitGroup
 }
 
 // Client wraps conn as a Yamux v0 client session.
@@ -81,33 +79,31 @@ func newSession(conn net.Conn, isClient bool) *Session {
 		nextID = 1
 	}
 	s := &Session{
-		conn:                  conn,
-		client:                isClient,
-		acceptIncomingEnabled: !isClient,
-		streams:               make(map[uint32]*Stream),
-		nextStreamID:          nextID,
-		die:                   make(chan struct{}),
-		sendDone:              make(chan struct{}),
-		ctrlNotify:            make(chan struct{}, 1),
-		dataReady:             make(chan struct{}, 1),
-		dataSpace:             make(chan struct{}, 1),
-		acceptCh:              make(chan *Stream, acceptBacklog),
-		pings:                 make(map[uint32]chan struct{}),
+		conn:         conn,
+		client:       isClient,
+		streams:      make(map[uint32]*Stream),
+		nextStreamID: nextID,
+		die:          make(chan struct{}),
+		sendDone:     make(chan struct{}),
+		ctrlNotify:   make(chan struct{}, 1),
+		dataReady:    make(chan struct{}, 1),
+		dataSpace:    make(chan struct{}, 1),
+		pings:        make(map[uint32]chan struct{}),
+	}
+	if !isClient {
+		s.acceptCh = make(chan *Stream, acceptBacklog)
 	}
 	if isClient {
 		s.keepAliveInterval = 30 * time.Second
 		s.keepAliveTimeout = 10 * time.Second
-		s.wg.Add(1)
 		go s.keepAliveLoop()
 	}
-	s.wg.Add(2)
 	go s.recvLoop()
 	go s.sendLoop()
 	return s
 }
 
 func (s *Session) keepAliveLoop() {
-	defer s.wg.Done()
 	t := time.NewTimer(s.keepAliveInterval)
 	defer t.Stop()
 	for {
@@ -191,8 +187,8 @@ func (s *Session) drainDataOnExit() {
 	s.dataMu.Lock()
 	s.dataClosed = true
 	for i := s.dataHead; i < len(s.dataQueue); i++ {
-		if s.dataQueue[i].payload != nil {
-			pool.PutBuffer(s.dataQueue[i].payload)
+		if s.dataQueue[i].frame != nil {
+			pool.PutBuffer(s.dataQueue[i].frame)
 		}
 	}
 	clear(s.dataQueue)
@@ -412,7 +408,6 @@ func (s *Session) popCtrl() (header, bool) {
 
 func (s *Session) sendLoop() {
 	writeFailed := false
-	defer s.wg.Done()
 	defer close(s.sendDone)
 	defer func() {
 		// Emit best-effort GoAway serialized with all prior writes.
@@ -426,12 +421,12 @@ func (s *Session) sendLoop() {
 		s.drainDataOnExit()
 	}()
 
-	var bufs net.Buffers
-	var vec [2][]byte
+	var hdrBuf header
 	for {
 		// Prioritize control frames over data frames.
 		if h, ok := s.popCtrl(); ok {
-			if _, err := s.conn.Write(h[:]); err != nil {
+			hdrBuf = h
+			if _, err := iout.WriteFull(s.conn, hdrBuf[:]); err != nil {
 				writeFailed = true
 				go func() { _ = s.Close() }()
 				return
@@ -439,21 +434,17 @@ func (s *Session) sendLoop() {
 			continue
 		}
 		if df, ok := s.popData(); ok {
-			if df.payload != nil {
-				vec[0] = df.hdr[:]
-				vec[1] = df.payload
-				bufs = vec[:2]
-				_, err := bufs.WriteTo(s.conn)
-				vec = [2][]byte{}
-				bufs = nil
-				pool.PutBuffer(df.payload)
+			if df.frame != nil {
+				_, err := iout.WriteFull(s.conn, df.frame)
+				pool.PutBuffer(df.frame)
 				if err != nil {
 					writeFailed = true
 					go func() { _ = s.Close() }()
 					return
 				}
 			} else {
-				if _, err := s.conn.Write(df.hdr[:]); err != nil {
+				hdrBuf = df.hdr
+				if _, err := iout.WriteFull(s.conn, hdrBuf[:]); err != nil {
 					writeFailed = true
 					go func() { _ = s.Close() }()
 					return
@@ -471,14 +462,16 @@ func (s *Session) sendLoop() {
 }
 
 func (s *Session) recvLoop() {
-	defer s.wg.Done()
 	defer func() {
 		_ = s.Close()
 	}()
 
+	br := iout.NewAdaptiveReader(s.conn)
+	defer br.Release()
+
 	var hdr header
 	for {
-		if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return
 		}
 		if hdr.version() != protoVersion {
@@ -510,7 +503,7 @@ func (s *Session) recvLoop() {
 		case typeWindowUpdate:
 			s.handleWindowUpdate(hdr)
 		case typeData:
-			if err := s.handleData(hdr); err != nil {
+			if err := s.handleData(br, hdr); err != nil {
 				return
 			}
 		default:
@@ -523,7 +516,7 @@ func (s *Session) recvLoop() {
 func (s *Session) acceptIncoming(id uint32) (*Stream, bool) {
 	// Reject incoming SYN when peer-initiated streams are disabled (clients)
 	// or when the stream ID parity is invalid.
-	if !s.acceptIncomingEnabled || (s.client && id%2 != 0) || (!s.client && id%2 == 0) || id == 0 {
+	if s.acceptCh == nil || id%2 == 0 || id == 0 {
 		s.enqueueCtrl(makeHeader(typeWindowUpdate, flagRST, id, 0))
 		return nil, false
 	}
@@ -580,7 +573,7 @@ func (s *Session) handleWindowUpdate(hdr header) {
 	st.processFlags(flags)
 }
 
-func (s *Session) handleData(hdr header) error {
+func (s *Session) handleData(r io.Reader, hdr header) error {
 	flags := hdr.flags()
 	id := hdr.streamID()
 	length := hdr.length()
@@ -596,7 +589,7 @@ func (s *Session) handleData(hdr header) error {
 		st, ok = s.acceptIncoming(id)
 		if !ok {
 			if length > 0 {
-				_, err := io.CopyN(io.Discard, s.conn, int64(length))
+				_, err := io.CopyN(io.Discard, r, int64(length))
 				return err
 			}
 			return nil
@@ -607,7 +600,7 @@ func (s *Session) handleData(hdr header) error {
 		s.streamMu.Unlock()
 		if st == nil {
 			if length > 0 {
-				if _, err := io.CopyN(io.Discard, s.conn, int64(length)); err != nil {
+				if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
 					return err
 				}
 			}
@@ -618,19 +611,26 @@ func (s *Session) handleData(hdr header) error {
 		}
 	}
 
-	if length > 0 {
-		buf := pool.GetBuffer(int(length))
-		if _, err := io.ReadFull(s.conn, buf); err != nil {
+	rem := int(length)
+	for rem > 0 {
+		chunk := min(rem, int(maxFramePayload))
+		buf := pool.GetBuffer(chunk)
+		if _, err := io.ReadFull(r, buf); err != nil {
 			pool.PutBuffer(buf)
 			return err
 		}
-		ok := st.appendRecv(buf)
-		pool.PutBuffer(buf)
-		if !ok {
+		if !st.pushRecvChunk(buf) {
+			pool.PutBuffer(buf)
+			if rem > chunk {
+				if _, err := io.CopyN(io.Discard, r, int64(rem-chunk)); err != nil {
+					return err
+				}
+			}
 			s.enqueueCtrl(makeHeader(typeWindowUpdate, flagRST, id, 0))
 			st.processFlags(flagRST)
 			return nil
 		}
+		rem -= chunk
 	}
 	st.processFlags(flags)
 	return nil

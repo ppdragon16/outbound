@@ -33,12 +33,13 @@ type stream struct {
 
 	readMu     sync.Mutex
 	ring       []bufChunk
+	ringInit   [initRingCap]bufChunk
 	ringHead   int
 	ringCount  int
 	queued     int // total unread bytes across all chunks
 	readEOF    bool
 	readErr    error
-	readCond   *sync.Cond
+	readCond   sync.Cond
 	dataLenBuf [2]byte // only touched by session.run
 
 	closed  atomic.Bool
@@ -66,7 +67,8 @@ func newStream(s *session, id uint16) *stream {
 		session: s,
 		id:      id,
 	}
-	st.readCond = sync.NewCond(&st.readMu)
+	st.ring = st.ringInit[:]
+	st.readCond.L = &st.readMu
 	return st
 }
 
