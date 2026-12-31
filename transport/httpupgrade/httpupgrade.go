@@ -2,6 +2,7 @@ package httpupgrade
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,15 +10,24 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	transportTls "github.com/daeuniverse/outbound/transport/tls"
+)
+
+var (
+	httpUpgradeReadReq    = &http.Request{Method: http.MethodGet}
+	httpUpgradeReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 4<<10) },
+	}
 )
 
 type Dialer struct {
@@ -29,6 +39,41 @@ type Dialer struct {
 	// impersonated TLS fingerprint. nil means "no fingerprint context" and
 	// falls back to the default browser headers at request time.
 	headers http.Header
+
+	reqMu    sync.Mutex
+	reqBytes []byte
+}
+
+func (t *Dialer) buildUpgradeReqLocked() ([]byte, error) {
+	req, err := http.NewRequest("GET", t.path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Connection", "upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	headers := t.headers
+	if headers == nil {
+		headers = ua.Headers(nil)
+	}
+	for k, v := range headers {
+		req.Header[k] = v
+	}
+	req.Host = t.host
+	var buf bytes.Buffer
+	if err := req.Write(&buf); err != nil {
+		return nil, err
+	}
+	t.reqBytes = buf.Bytes()
+	return t.reqBytes, nil
+}
+
+func (t *Dialer) upgradeRequestBytes() ([]byte, error) {
+	t.reqMu.Lock()
+	defer t.reqMu.Unlock()
+	if t.reqBytes != nil {
+		return t.reqBytes, nil
+	}
+	return t.buildUpgradeReqLocked()
 }
 
 // UseFingerprintName makes the upgrade handshake carry the headers a real
@@ -36,6 +81,9 @@ type Dialer struct {
 // ...). Unknown names fall back to default browser headers.
 func (t *Dialer) UseFingerprintName(name string) *Dialer {
 	t.headers = transportTls.FingerprintHeaders(name)
+	t.reqMu.Lock()
+	_, _ = t.buildUpgradeReqLocked()
+	t.reqMu.Unlock()
 	return t
 }
 
@@ -102,24 +150,11 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			conn = tlsConn
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "GET", t.path, nil)
+		reqBytes, err := t.upgradeRequestBytes()
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
-		req.Header.Set("Connection", "upgrade")
-		req.Header.Set("Upgrade", "websocket")
-		// Keep the cleartext handshake consistent with the TLS fingerprint;
-		// when no fingerprint context exists, fall back to default browser
-		// headers rather than leaving the Go default UA in place.
-		headers := t.headers
-		if headers == nil {
-			headers = ua.Headers(nil)
-		}
-		for k, v := range headers {
-			req.Header[k] = v
-		}
-		req.Host = t.host
 
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(dl)
@@ -131,7 +166,7 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			})
 		}
 
-		err = req.Write(conn)
+		_, err = iout.WriteFull(conn, reqBytes)
 		if err != nil {
 			if stopCancel != nil {
 				stopCancel()
@@ -146,16 +181,21 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		// already drained. Returning the raw conn would drop those bytes and
 		// desynchronize the upgraded session, so the reader stays in the read
 		// path. (This is what the removed TODO called unreliable.)
-		br := bufio.NewReaderSize(conn, 4<<10)
-		resp, err := http.ReadResponse(br, req)
+		br := httpUpgradeReaderPool.Get().(*bufio.Reader)
+		br.Reset(conn)
+		resp, err := http.ReadResponse(br, httpUpgradeReadReq)
 		if stopCancel != nil {
 			if !stopCancel() && err == nil {
+				br.Reset(nil)
+				httpUpgradeReaderPool.Put(br)
 				_ = resp.Body.Close()
 				_ = conn.Close()
 				return nil, fmt.Errorf("httpupgrade: %w", ctx.Err())
 			}
 		}
 		if err != nil {
+			br.Reset(nil)
+			httpUpgradeReaderPool.Put(br)
 			_ = conn.Close()
 			return nil, fmt.Errorf("httpupgrade: %w", err)
 		}
@@ -167,8 +207,12 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			if br.Buffered() > 0 {
 				return netproxy.NewBufferedConn(conn, br), nil
 			}
+			br.Reset(nil)
+			httpUpgradeReaderPool.Put(br)
 			return conn, nil
 		}
+		br.Reset(nil)
+		httpUpgradeReaderPool.Put(br)
 		_ = resp.Body.Close()
 		_ = conn.Close()
 		return nil, errors.New("httpupgrade: unrecognized reply")

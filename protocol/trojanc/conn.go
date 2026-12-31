@@ -48,22 +48,30 @@ func NetworkToByte(network string) byte {
 }
 
 type trojanCloseWriteConn struct {
-	*Conn
+	Conn
 	netproxy.CloseWriter
 }
 
 // NewConn now accepts the pre-computed hexPass to save CPU cycles.
 func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []byte) net.Conn {
+	if cw, ok := conn.(netproxy.CloseWriter); ok {
+		w := &trojanCloseWriteConn{
+			Conn: Conn{
+				Conn:    conn,
+				addr:    addr,
+				command: NetworkToByte(network),
+			},
+			CloseWriter: cw,
+		}
+		copy(w.pass[:], hexPass)
+		return w
+	}
 	c := &Conn{
 		Conn:    conn,
 		addr:    addr,
 		command: NetworkToByte(network),
 	}
 	copy(c.pass[:], hexPass)
-
-	if cw, ok := conn.(netproxy.CloseWriter); ok {
-		return &trojanCloseWriteConn{Conn: c, CloseWriter: cw}
-	}
 	return c
 }
 

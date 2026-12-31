@@ -349,20 +349,17 @@ func (st *stream) SetReadDeadline(t time.Time) error {
 	st.readDeadline = t
 
 	if t.IsZero() {
-		st.readTimer = nil
 		st.readMu.Unlock()
 		return nil
 	}
 
 	dur := time.Until(t)
 	if dur <= 0 {
-		st.readTimer = nil
 		st.readCond.Broadcast()
 		st.readMu.Unlock()
 		return nil
 	}
 	if st.closed.Load() || st.readEOF || st.readErr != nil {
-		st.readTimer = nil
 		st.readMu.Unlock()
 		return nil
 	}

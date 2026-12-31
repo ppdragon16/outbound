@@ -33,7 +33,12 @@ import (
 // conn's first write. A variable so tests can shrink it.
 var httpConnectHandshakeTimeout = netproxy.DialTimeout
 
-var httpReqLineRe = regexp.MustCompile(`^\S+ \S+ HTTP/[\d.]+$`)
+var (
+	httpReqLineRe         = regexp.MustCompile(`^\S+ \S+ HTTP/[\d.]+$`)
+	httpConnectReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReader(nil) },
+	}
+)
 
 type Conn struct {
 	nextDialer netproxy.Dialer
@@ -283,7 +288,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		}
 		req.Close = false
 		if c.proxy.HaveAuth {
-			req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.proxy.Username+":"+c.proxy.Password)))
+			auth := c.proxy.basicAuth
+			if auth == "" {
+				auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.proxy.Username+":"+c.proxy.Password))
+			}
+			req.Header.Set("Proxy-Authorization", auth)
 		}
 		// https://www.rfc-editor.org/rfc/rfc7230#appendix-A.1.2
 		// As a result, clients are encouraged not to send the Proxy-Connection header field in any requests.
@@ -349,9 +358,12 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				// while rawConn is already drained. Reading the raw conn later
 				// would drop it and wedge the tunnel. Only this branch wraps:
 				// the isHttpReq path above never allocates a reader.
-				br := bufio.NewReader(rawConn)
+				br := httpConnectReaderPool.Get().(*bufio.Reader)
+				br.Reset(rawConn)
 				resp, err := http.ReadResponse(br, req)
 				if err != nil {
+					br.Reset(nil)
+					httpConnectReaderPool.Put(br)
 					if resp != nil {
 						resp.Body.Close()
 					}
@@ -359,6 +371,8 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				resp.Body.Close()
 				if resp.StatusCode != 200 {
+					br.Reset(nil)
+					httpConnectReaderPool.Put(br)
 					err = fmt.Errorf("connect server using proxy error, StatusCode [%d]", resp.StatusCode)
 					return 0, err
 				}
@@ -367,6 +381,9 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				var buffered net.Conn = rawConn
 				if br.Buffered() > 0 {
 					buffered = netproxy.NewBufferedConn(rawConn, br)
+				} else {
+					br.Reset(nil)
+					httpConnectReaderPool.Put(br)
 				}
 				// Publish for Read/Close/deadlines now, but defer c.established
 				// until after buffered.Write(b) completes so concurrent Writes

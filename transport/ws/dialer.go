@@ -46,7 +46,8 @@ type Ws struct {
 	// alpn forced to http/1.1 unless the link overrides it: browser
 	// fingerprints advertise h2, and a server picking h2 breaks gorilla's
 	// HTTP/1.1 upgrade.
-	alpn []string
+	alpn     []string
+	wsDialer *websocket.Dialer
 }
 
 type WsConfig struct {
@@ -167,62 +168,62 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	if ws.fragment, err = transportTls.ParseFragmentConfig(ws.wssScheme, option); err != nil {
 		return nil, err
 	}
+	ws.wsDialer = &websocket.Dialer{
+		NetDialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return ws.rawDial(ctx, addr)
+		},
+		TLSClientConfig: ws.tlsClientConfig,
+		WriteBufferSize: 32 << 10,
+		WriteBufferPool: wsWriteBufferPool,
+	}
+	// Take the wss TLS layer over with utls when a known fingerprint is
+	// configured: NetDialTLSContext replaces gorilla's stdlib-TLS dial
+	// entirely (SNI/verify config is carried over below). Without this,
+	// the outer TLS is Go-stdlib-fingerprinted no matter what fp= says.
+	if ws.wssScheme && ws.utlsEnabled {
+		ws.wsDialer.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := ws.rawDial(ctx, addr)
+			if err != nil {
+				return nil, err
+			}
+			serverName := ws.tlsClientConfig.ServerName
+			if serverName == "" {
+				if host, _, serr := net.SplitHostPort(addr); serr == nil {
+					serverName = host
+				}
+			}
+			tlsCfg := &utls.Config{
+				ServerName:         serverName,
+				NextProtos:         ws.alpn,
+				InsecureSkipVerify: ws.tlsClientConfig.InsecureSkipVerify,
+				RootCAs:            ws.tlsClientConfig.RootCAs,
+			}
+			uConn, err := transportTls.NewUClient(c, tlsCfg, ws.utlsID)
+			if err != nil {
+				return nil, err
+			}
+			if err := uConn.HandshakeContext(ctx); err != nil {
+				uConn.Close()
+				return nil, err
+			}
+			return uConn, nil
+		}
+	}
 	return ws, nil
+}
+
+func (s *Ws) rawDial(ctx context.Context, addr string) (net.Conn, error) {
+	c, err := s.ParentDialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return s.fragment.Wrap(c), nil
 }
 
 func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		rawDial := func(ctx context.Context, addr string) (net.Conn, error) {
-			c, err := s.ParentDialer.DialContext(ctx, "tcp", addr)
-			if err != nil {
-				return nil, err
-			}
-			return s.fragment.Wrap(c), nil
-		}
-		wsDialer := &websocket.Dialer{
-			NetDial: func(_, addr string) (net.Conn, error) {
-				return rawDial(ctx, addr)
-			},
-			TLSClientConfig: s.tlsClientConfig,
-			WriteBufferSize: 32 << 10,
-			WriteBufferPool: wsWriteBufferPool,
-		}
-		// Take the wss TLS layer over with utls when a known fingerprint is
-		// configured: NetDialTLSContext replaces gorilla's stdlib-TLS dial
-		// entirely (SNI/verify config is carried over below). Without this,
-		// the outer TLS is Go-stdlib-fingerprinted no matter what fp= says.
-		if s.wssScheme && s.utlsEnabled {
-
-			wsDialer.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				c, err := rawDial(ctx, addr)
-				if err != nil {
-					return nil, err
-				}
-				serverName := s.tlsClientConfig.ServerName
-				if serverName == "" {
-					if host, _, serr := net.SplitHostPort(addr); serr == nil {
-						serverName = host
-					}
-				}
-				tlsCfg := &utls.Config{
-					ServerName:         serverName,
-					NextProtos:         s.alpn,
-					InsecureSkipVerify: s.tlsClientConfig.InsecureSkipVerify,
-					RootCAs:            s.tlsClientConfig.RootCAs,
-				}
-				uConn, err := transportTls.NewUClient(c, tlsCfg, s.utlsID)
-				if err != nil {
-					return nil, err
-				}
-				if err := uConn.HandshakeContext(ctx); err != nil {
-					uConn.Close()
-					return nil, err
-				}
-				return uConn, nil
-			}
-		}
-		rc, _, err := wsDialer.DialContext(ctx, s.wsAddr, s.header)
+		rc, _, err := s.wsDialer.DialContext(ctx, s.wsAddr, s.header)
 		if err != nil {
 			return nil, fmt.Errorf("[Ws]: dial to %s: %w", s.wsAddr, err)
 		}

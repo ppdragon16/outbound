@@ -88,11 +88,11 @@ func (c *BufferedConn) ReadFrom(src io.Reader) (int64, error) {
 	return CopyPooledOrSplice(c.Conn, src)
 }
 
-// bufferedCloseWriteConn composes *BufferedConn with CloseWriter so callers
+// bufferedCloseWriteConn composes BufferedConn with CloseWriter so callers
 // retain both CloseWrite half-close support and (*BufferedConn).WriteTo (and
-// thus Linux splice(2) for *net.TCPConn).
+// thus Linux splice(2) for *net.TCPConn) in a single heap allocation.
 type bufferedCloseWriteConn struct {
-	*BufferedConn
+	BufferedConn
 	CloseWriter
 }
 
@@ -104,9 +104,11 @@ type bufferedCloseWriteConn struct {
 // would make the relay believe the peer received its FIN, so the capability must
 // stay fail-closed.
 func NewBufferedConn(conn net.Conn, r *bufio.Reader) net.Conn {
-	bc := &BufferedConn{Conn: conn, r: r}
 	if cw, ok := conn.(CloseWriter); ok {
-		return &bufferedCloseWriteConn{BufferedConn: bc, CloseWriter: cw}
+		return &bufferedCloseWriteConn{
+			BufferedConn: BufferedConn{Conn: conn, r: r},
+			CloseWriter:  cw,
+		}
 	}
-	return bc
+	return &BufferedConn{Conn: conn, r: r}
 }

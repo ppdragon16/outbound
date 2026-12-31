@@ -49,17 +49,29 @@ type TCPConn struct {
 	lenWriteBuf [2]byte
 }
 
+type tcpCloseWriteConn struct {
+	TCPConn
+	netproxy.CloseWriter
+}
+
 func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr *socks5.AddressInfo) net.Conn {
-	tcpConn := &TCPConn{
+	if cw, ok := conn.(netproxy.CloseWriter); ok {
+		return &tcpCloseWriteConn{
+			TCPConn: TCPConn{
+				Conn:       conn,
+				addr:       addr,
+				cipherConf: conf,
+				masterKey:  masterKey,
+			},
+			CloseWriter: cw,
+		}
+	}
+	return &TCPConn{
 		Conn:       conn,
 		addr:       addr,
 		cipherConf: conf,
 		masterKey:  masterKey,
 	}
-	if cw, ok := conn.(netproxy.CloseWriter); ok {
-		return &netproxy.CloseWriteConn{Conn: tcpConn, CloseWriter: cw}
-	}
-	return tcpConn
 }
 
 func (c *TCPConn) releaseReadStateLocked() {

@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/base64"
 	"net"
 	"net/url"
 	"strconv"
@@ -26,6 +27,7 @@ type HttpProxy struct {
 	HaveAuth  bool
 	Username  string
 	Password  string
+	basicAuth string
 }
 
 func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
@@ -46,6 +48,7 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 		s.HaveAuth = true
 		s.Username = u.User.Username()
 		s.Password, _ = u.User.Password()
+		s.basicAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(s.Username+":"+s.Password))
 	}
 
 	s.transport, _ = strconv.ParseBool(q.Get("transport"))
