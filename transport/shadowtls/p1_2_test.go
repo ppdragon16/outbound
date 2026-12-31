@@ -769,3 +769,195 @@ func TestShadowTLSLinkParseExportAndRegister(t *testing.T) {
 		t.Fatalf("unexpected dialer cfg: %+v", sd.cfg)
 	}
 }
+
+func TestShadowTLSStep2Regressions(t *testing.T) {
+	t.Run("mid_record_eof_and_close_semantics", func(t *testing.T) {
+		// 1. readFrame maps EOF after header to ErrUnexpectedEOF.
+		_, err := readFrame(bytes.NewReader([]byte{applicationData, 3, 3, 0, 4}))
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("readFrame truncated payload: got %v, want io.ErrUnexpectedEOF", err)
+		}
+
+		// 2. v2ClientConn: partial header EOF and truncated body EOF.
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		var digest [v2HMACSize]byte
+		vc2 := newV2ClientConn(p1, digest)
+		go func() {
+			_, _ = p2.Write([]byte{applicationData, 3})
+			time.Sleep(50 * time.Millisecond)
+			_ = p2.Close()
+		}()
+		_ = p1.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		var b [8]byte
+		if _, err := vc2.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected timeout on partial v2 header, got %v", err)
+		}
+		_ = p1.SetReadDeadline(time.Time{})
+		if _, err := vc2.Read(b[:]); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected ErrUnexpectedEOF after partial v2 header, got %v", err)
+		}
+
+		q1, q2 := net.Pipe()
+		defer q1.Close()
+		vc2b := newV2ClientConn(q1, digest)
+		go func() {
+			_, _ = q2.Write([]byte{applicationData, 3, 3, 0, 4, 'a'})
+			_ = q2.Close()
+		}()
+		_, _ = vc2b.Read(b[:])
+		if _, err := vc2b.Read(b[:]); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected ErrUnexpectedEOF on truncated v2 body, got %v", err)
+		}
+
+		// 3. v2ClientConn.Close unblocks Read returning net.ErrClosed.
+		r1, r2 := net.Pipe()
+		defer r2.Close()
+		vc2c := newV2ClientConn(r1, digest)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := vc2c.Read(b[:])
+			errCh <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		_ = vc2c.Close()
+		if err := <-errCh; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("v2 Close() Read err = %v, want net.ErrClosed", err)
+		}
+
+		// 4. verifiedConn: Read(nil), fast-path EOF (tag/body), readRecord EOF, and Close -> ErrClosed.
+		s1, s2 := net.Pipe()
+		defer s1.Close()
+		v3 := newVerifiedConn(s1, hmac.New(sha1.New, []byte("p")), hmac.New(sha1.New, []byte("p")), nil)
+		if n, err := v3.Read(nil); n != 0 || err != nil {
+			t.Fatalf("verifiedConn.Read(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+		go func() {
+			_, _ = s2.Write([]byte{applicationData, 3, 3, 0, 8}) // missing HMAC tag
+			_ = s2.Close()
+		}()
+		if _, err := v3.Read(make([]byte, 16)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("verifiedConn fast-path tag EOF = %v, want io.ErrUnexpectedEOF", err)
+		}
+
+		t1, t2 := net.Pipe()
+		defer t1.Close()
+		v3b := newVerifiedConn(t1, hmac.New(sha1.New, []byte("p")), hmac.New(sha1.New, []byte("p")), nil)
+		go func() {
+			_, _ = t2.Write([]byte{applicationData, 3, 3, 0, 8, 1, 2, 3, 4, 'x'}) // truncated payload
+			_ = t2.Close()
+		}()
+		if _, err := v3b.Read(make([]byte, 16)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("verifiedConn fast-path body EOF = %v, want io.ErrUnexpectedEOF", err)
+		}
+
+		u1, u2 := net.Pipe()
+		defer u1.Close()
+		v3c := newVerifiedConn(u1, hmac.New(sha1.New, []byte("p")), hmac.New(sha1.New, []byte("p")), nil)
+		go func() {
+			_, _ = u2.Write([]byte{applicationData, 3, 3, 0, 8, 1, 2, 3, 4}) // readRecord path (small caller slice)
+			_ = u2.Close()
+		}()
+		if _, err := v3c.Read(make([]byte, 2)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("verifiedConn readRecord body EOF = %v, want io.ErrUnexpectedEOF", err)
+		}
+
+		w1, w2 := net.Pipe()
+		defer w2.Close()
+		v3d := newVerifiedConn(w1, hmac.New(sha1.New, []byte("p")), hmac.New(sha1.New, []byte("p")), nil)
+		v3ErrCh := make(chan error, 1)
+		go func() {
+			_, err := v3d.Read(make([]byte, 16))
+			v3ErrCh <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		_ = v3d.Close()
+		if err := <-v3ErrCh; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("verifiedConn Close() Read err = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("isServerHelloSupportTLS13_bounds_handshake_length", func(t *testing.T) {
+		// Record has trailing garbage containing ext 43 (0x002b len 2 val 0x0304) past handshakeLen.
+		frame := make([]byte, tlsHeaderSize+4+2+tlsRandomSize+1+2+1+2)
+		frame[0] = handshake
+		frame[5] = serverHello
+		bodyLen := 2 + tlsRandomSize + 1 + 2 + 1 + 2
+		frame[6] = byte(bodyLen >> 16)
+		frame[7] = byte(bodyLen >> 8)
+		frame[8] = byte(bodyLen)
+		// Append fake supported_versions=TLS1.3 outside handshakeLen.
+		frame = append(frame, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+		if isServerHelloSupportTLS13(frame) {
+			t.Fatal("must not read extensions beyond handshake length")
+		}
+	})
+
+	t.Run("randomized_strict_mode_tls13_reliable", func(t *testing.T) {
+		const host = "example.com"
+		camoAddr := startCamoServerOpts(t, host, tls.VersionTLS13, tls.VersionTLS13, nil, true, nil)
+		addr := startV3Server(t, camoAddr, []User{{Name: "u", Password: "rand-strict"}}, []byte("ok"))
+		for i := range 5 {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			var d net.Dialer
+			raw, err := d.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				cancel()
+				t.Fatalf("iter %d dial: %v", i, err)
+			}
+			stream, err := NewConn(ctx, raw, Config{
+				Password:      "rand-strict",
+				Version:       3,
+				Sni:           host,
+				Fingerprint:   "random",
+				AllowInsecure: true,
+				StrictMode:    true,
+			})
+			cancel()
+			if err != nil {
+				_ = raw.Close()
+				t.Fatalf("iter %d randomized strict v3 handshake: %v", i, err)
+			}
+			_ = stream.Close()
+		}
+	})
+
+	t.Run("fragment_interval_respects_ctx_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		fc := wrapHandshakeFragment(ctx, &countingSingleWriteConn{}, tlsx.FragmentConfig{
+			Enabled:     true,
+			MinLength:   2,
+			MaxLength:   2,
+			MinInterval: 5000,
+			MaxInterval: 5000,
+		})
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		ch := []byte{handshake, 3, 1, 0, 5, clientHello, 1, 2, 3, 4}
+		_, err := fc.Write(ch)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("fragment write did not abort promptly on cancel: %v", elapsed)
+		}
+	})
+
+	t.Run("constructors_validate_parent_and_defaults", func(t *testing.T) {
+		if _, err := NewDialer(nil, "127.0.0.1:443", Config{Password: "pw", Version: 3}); err == nil {
+			t.Fatal("expected error for nil parent dialer")
+		}
+		lc := &LinkConfig{Host: "example.com:443", Password: "pw"}
+		d, err := lc.Dialer(nil, &stubUDPParent{})
+		if err != nil {
+			t.Fatalf("LinkConfig.Dialer with defaults: %v", err)
+		}
+		sd := d.(*Dialer)
+		if sd.cfg.Version != 3 || sd.cfg.Sni != "example.com" {
+			t.Fatalf("unexpected defaults: version=%d sni=%q", sd.cfg.Version, sd.cfg.Sni)
+		}
+	})
+}

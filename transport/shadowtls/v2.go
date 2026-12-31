@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -103,6 +104,7 @@ func (c *hashReadConn) sum8() [v2HMACSize]byte {
 type v2ClientConn struct {
 	net.Conn
 	readMu           sync.Mutex
+	readClosed       atomic.Bool
 	readRemaining    int
 	readHeader       [tlsHeaderSize]byte
 	readHeaderOffset int
@@ -128,6 +130,7 @@ func newV2ClientConn(conn net.Conn, handshakeHMAC [v2HMACSize]byte) *v2ClientCon
 
 func (c *v2ClientConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.readClosed.Store(true)
 		_ = c.Conn.SetReadDeadline(time.Now())
 		c.closeErr = c.Conn.Close()
 	})
@@ -137,6 +140,9 @@ func (c *v2ClientConn) Close() error {
 func (c *v2ClientConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if c.readClosed.Load() {
+		return 0, net.ErrClosed
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -147,11 +153,34 @@ func (c *v2ClientConn) Read(p []byte) (int, error) {
 			}
 			n, err := c.Conn.Read(p)
 			c.readRemaining -= n
+			if err != nil {
+				if c.readClosed.Load() {
+					c.readRemaining = 0
+					return n, net.ErrClosed
+				}
+				if errors.Is(err, io.EOF) && c.readRemaining > 0 {
+					c.readRemaining = 0
+					return n, io.ErrUnexpectedEOF
+				}
+				var netErr net.Error
+				if !errors.As(err, &netErr) || !netErr.Timeout() {
+					c.readRemaining = 0
+				}
+			}
 			return n, err
 		}
+		hadHeader := c.readHeaderOffset > 0
 		n, err := io.ReadFull(c.Conn, c.readHeader[c.readHeaderOffset:])
 		c.readHeaderOffset += n
 		if err != nil {
+			if c.readClosed.Load() {
+				c.readHeaderOffset = 0
+				return 0, net.ErrClosed
+			}
+			if errors.Is(err, io.EOF) && hadHeader {
+				c.readHeaderOffset = 0
+				return 0, io.ErrUnexpectedEOF
+			}
 			var netErr net.Error
 			if !errors.As(err, &netErr) || !netErr.Timeout() {
 				c.readHeaderOffset = 0

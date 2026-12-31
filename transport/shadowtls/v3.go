@@ -230,6 +230,9 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 	if c.readClosed.Load() {
 		return 0, net.ErrClosed
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if len(c.pending) > 0 {
 		return c.readPending(p), nil
 	}
@@ -239,6 +242,12 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 		}
 		hn, err := io.ReadFull(c.reader, c.readHdr[:tlsHeaderSize])
 		if err != nil {
+			if c.readClosed.Load() {
+				c.releaseReadBufferLocked()
+				c.readOffset = 0
+				c.readTarget = 0
+				return 0, net.ErrClosed
+			}
 			c.readOffset = hn
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
@@ -247,7 +256,7 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			c.releaseReadBufferLocked()
 			c.readOffset = 0
 			c.readTarget = 0
-			if !errors.Is(err, io.EOF) && !c.readClosed.Load() {
+			if !errors.Is(err, io.EOF) {
 				c.sendAlert()
 			}
 			return 0, err
@@ -258,6 +267,12 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 		if c.readHdr[0] == applicationData && c.readHdr[1] == 3 && c.readHdr[2] == 3 && payloadLen > 0 && len(p) >= payloadLen {
 			tn, terr := io.ReadFull(c.reader, c.readHdr[tlsHeaderSize:tlsHMACHeaderSize])
 			if terr != nil {
+				if c.readClosed.Load() {
+					c.releaseReadBufferLocked()
+					c.readOffset = 0
+					c.readTarget = 0
+					return 0, net.ErrClosed
+				}
 				var netErr net.Error
 				if errors.As(terr, &netErr) && netErr.Timeout() {
 					c.readTarget = tlsHeaderSize + length
@@ -266,16 +281,24 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 					c.readOffset = tlsHeaderSize + tn
 					return 0, terr
 				}
+				if errors.Is(terr, io.EOF) {
+					terr = io.ErrUnexpectedEOF
+				}
 				c.releaseReadBufferLocked()
 				c.readOffset = 0
 				c.readTarget = 0
-				if !errors.Is(terr, io.EOF) && !c.readClosed.Load() {
-					c.sendAlert()
-				}
+				c.sendAlert()
 				return 0, terr
 			}
 			pn, perr := io.ReadFull(c.reader, p[:payloadLen])
 			if perr != nil {
+				if c.readClosed.Load() {
+					clear(p[:pn])
+					c.releaseReadBufferLocked()
+					c.readOffset = 0
+					c.readTarget = 0
+					return 0, net.ErrClosed
+				}
 				var netErr net.Error
 				if errors.As(perr, &netErr) && netErr.Timeout() {
 					c.readTarget = tlsHeaderSize + length
@@ -286,13 +309,14 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 					c.readOffset = tlsHMACHeaderSize + pn
 					return 0, perr
 				}
+				if errors.Is(perr, io.EOF) {
+					perr = io.ErrUnexpectedEOF
+				}
 				clear(p[:pn])
 				c.releaseReadBufferLocked()
 				c.readOffset = 0
 				c.readTarget = 0
-				if !errors.Is(perr, io.EOF) && !c.readClosed.Load() {
-					c.sendAlert()
-				}
+				c.sendAlert()
 				return 0, perr
 			}
 			c.readOffset = 0
@@ -319,6 +343,12 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 	for {
 		frame, err := c.readRecord()
 		if err != nil {
+			if c.readClosed.Load() {
+				c.releaseReadBufferLocked()
+				c.readOffset = 0
+				c.readTarget = 0
+				return 0, net.ErrClosed
+			}
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				return 0, err
@@ -326,7 +356,7 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			c.releaseReadBufferLocked()
 			c.readOffset = 0
 			c.readTarget = 0
-			if !errors.Is(err, io.EOF) && !c.readClosed.Load() {
+			if !errors.Is(err, io.EOF) {
 				c.sendAlert()
 			}
 			return 0, err
@@ -370,9 +400,13 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		c.reader = iout.NewAdaptiveReader(c.Conn)
 	}
 	if c.readOffset < tlsHeaderSize {
+		hadOffset := c.readOffset > 0
 		n, err := io.ReadFull(c.reader, c.readHdr[c.readOffset:tlsHeaderSize])
 		c.readOffset += n
 		if err != nil {
+			if errors.Is(err, io.EOF) && hadOffset {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 		length := int(binary.BigEndian.Uint16(c.readHdr[3:]))
@@ -388,6 +422,9 @@ func (c *verifiedConn) readRecord() ([]byte, error) {
 		n, err := io.ReadFull(c.reader, c.readBuffer[c.readOffset:c.readTarget])
 		c.readOffset += n
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 	}
@@ -411,7 +448,13 @@ func (c *verifiedConn) readPending(p []byte) int {
 func (c *verifiedConn) sendAlert() {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	sendAlert(c.Conn)
+	if c.writeBroken || c.readClosed.Load() {
+		return
+	}
+	if err := sendAlert(c.Conn); err != nil {
+		c.writeBroken = true
+		c.writeErr = err
+	}
 }
 
 func (c *verifiedConn) Write(p []byte) (int, error) {
@@ -505,12 +548,20 @@ func xorSlice(data, key []byte) {
 	}
 }
 
-func sendAlert(writer io.Writer) {
+func sendAlert(writer io.Writer) error {
 	const recordSize = 31
 	record := [recordSize]byte{alert, 3, 3, 0, recordSize - tlsHeaderSize}
-	if _, err := rand.Read(record[tlsHeaderSize:]); err == nil {
-		_, _ = writer.Write(record[:])
+	if _, err := rand.Read(record[tlsHeaderSize:]); err != nil {
+		return err
 	}
+	n, err := writer.Write(record[:])
+	if err != nil {
+		return err
+	}
+	if n != len(record) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func hmacReset(h hash.Hash, serverRandom []byte, side byte) {

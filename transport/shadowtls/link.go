@@ -160,10 +160,22 @@ func (l *LinkConfig) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Di
 	if err != nil {
 		return nil, err
 	}
+	version := l.Version
+	if version == 0 {
+		version = 3
+	}
+	sni := l.Sni
+	if sni == "" {
+		if h, _, serr := net.SplitHostPort(l.Host); serr == nil {
+			sni = h
+		} else {
+			sni = l.Host
+		}
+	}
 	return NewDialer(parentDialer, l.Host, Config{
 		Password:       l.Password,
-		Version:        l.Version,
-		Sni:            l.Sni,
+		Version:        version,
+		Sni:            sni,
 		Fingerprint:    fp,
 		ALPN:           l.ALPN,
 		AllowInsecure:  l.AllowInsecure || option.AllowInsecure,

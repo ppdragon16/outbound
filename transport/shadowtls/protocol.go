@@ -8,6 +8,7 @@ package shadowtls
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 )
 
@@ -40,6 +41,9 @@ func readFrame(reader io.Reader) ([]byte, error) {
 	frame := make([]byte, tlsHeaderSize+length)
 	copy(frame, header[:])
 	if _, err := io.ReadFull(reader, frame[tlsHeaderSize:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return frame, nil
@@ -49,16 +53,21 @@ func isServerHelloSupportTLS13(frame []byte) bool {
 	if len(frame) <= sessionIDLengthIndex || frame[0] != handshake || frame[tlsHeaderSize] != serverHello {
 		return false
 	}
+	handshakeLen := int(frame[tlsHeaderSize+1])<<16 | int(frame[tlsHeaderSize+2])<<8 | int(frame[tlsHeaderSize+3])
+	msgEnd := min(len(frame), tlsHeaderSize+4+handshakeLen)
+	if msgEnd <= sessionIDLengthIndex {
+		return false
+	}
 	offset := sessionIDLengthIndex
 	sessionIDLength := int(frame[offset])
 	offset++
-	if offset+sessionIDLength+3+2 > len(frame) {
+	if offset+sessionIDLength+3+2 > msgEnd {
 		return false
 	}
 	offset += sessionIDLength + 3
 	extensionsLength := int(binary.BigEndian.Uint16(frame[offset:]))
 	offset += 2
-	if offset+extensionsLength > len(frame) {
+	if offset+extensionsLength > msgEnd {
 		return false
 	}
 	extensions := frame[offset : offset+extensionsLength]

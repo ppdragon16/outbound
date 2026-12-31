@@ -2,6 +2,7 @@ package shadowtls
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
@@ -20,6 +21,9 @@ type Dialer struct {
 
 // NewDialer returns a ShadowTLS dialer wrapping parent.
 func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error) {
+	if parent == nil {
+		return nil, errors.New("shadow-tls: nil parent dialer")
+	}
 	if _, err := validateConfig(cfg); err != nil {
 		return nil, err
 	}

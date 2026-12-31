@@ -78,7 +78,7 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	// Fragment only during the TLS handshake using TCP-level chunk splitting so
 	// ShadowTLS servers that parse a single ClientHello record still verify it.
 	// Post-handshake framing wraps conn directly.
-	hsConn := wrapHandshakeFragment(conn, cfg.Fragment)
+	hsConn := wrapHandshakeFragment(ctx, conn, cfg.Fragment)
 	if cfg.Version == 2 {
 		return newConnV2(ctx, conn, hsConn, tlsConfig, *clientHelloID, cfg)
 	}
@@ -110,6 +110,16 @@ func newConnV2(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 }
 
 func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Config, clientHelloID utls.ClientHelloID, cfg Config) (net.Conn, error) {
+	if clientHelloID.Client == utls.HelloRandomized.Client ||
+		clientHelloID.Client == utls.HelloRandomizedALPN.Client ||
+		clientHelloID.Client == utls.HelloRandomizedNoALPN.Client {
+		w := utls.DefaultWeights
+		if clientHelloID.Weights != nil {
+			w = *clientHelloID.Weights
+		}
+		w.TLSVersMax_Set_VersionTLS13 = 1.0
+		clientHelloID.Weights = &w
+	}
 	stream := newStreamWrapper(hsConn, cfg.Password)
 	uconn := utls.UClient(stream, tlsConfig, clientHelloID)
 	handshakeOK := false
@@ -156,6 +166,7 @@ func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 	if serverRandom == nil {
 		return nil, errors.New("shadow-tls: traffic hijacked, no ServerHello")
 	}
+	isTLS13 = isTLS13 && uconn.ConnectionState().Version == utls.VersionTLS13
 	if cfg.StrictMode && !isTLS13 {
 		return nil, errors.New("shadow-tls: TLS 1.3 is not supported")
 	}
@@ -179,21 +190,26 @@ func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 // ShadowTLS v2/v3 servers that verify one ClientHello record still succeed.
 type handshakeFragmentConn struct {
 	net.Conn
-	fc tlsx.FragmentConfig
+	ctx context.Context
+	fc  tlsx.FragmentConfig
 }
 
-func wrapHandshakeFragment(conn net.Conn, fc tlsx.FragmentConfig) net.Conn {
+func wrapHandshakeFragment(ctx context.Context, conn net.Conn, fc tlsx.FragmentConfig) net.Conn {
 	if !fc.Enabled {
 		return conn
 	}
-	return &handshakeFragmentConn{Conn: conn, fc: fc}
+	return &handshakeFragmentConn{Conn: conn, ctx: ctx, fc: fc}
 }
 
 func randBetweenInt64(lo, hi int64) int64 {
 	if hi <= lo {
 		return lo
 	}
-	return lo + rand.Int64N(hi-lo+1)
+	span := uint64(hi) - uint64(lo)
+	if span == ^uint64(0) {
+		return int64(uint64(lo) + rand.Uint64())
+	}
+	return int64(uint64(lo) + rand.Uint64N(span+1))
 }
 
 func (f *handshakeFragmentConn) Write(b []byte) (int, error) {
@@ -221,7 +237,17 @@ func (f *handshakeFragmentConn) Write(b []byte) (int, error) {
 		if len(b) > 0 && f.fc.MaxInterval > 0 {
 			d := randBetweenInt64(f.fc.MinInterval, f.fc.MaxInterval)
 			if d > 0 {
-				time.Sleep(time.Duration(d) * time.Millisecond)
+				if f.ctx != nil && f.ctx.Done() != nil {
+					timer := time.NewTimer(time.Duration(d) * time.Millisecond)
+					select {
+					case <-timer.C:
+					case <-f.ctx.Done():
+						timer.Stop()
+						return total, f.ctx.Err()
+					}
+				} else {
+					time.Sleep(time.Duration(d) * time.Millisecond)
+				}
 			}
 		}
 	}
