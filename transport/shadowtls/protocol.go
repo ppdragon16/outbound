@@ -86,7 +86,6 @@ func (c *handshakeConnBase) Write(b []byte) (int, error) {
 }
 
 func (c *handshakeConnBase) Close() error {
-	c.releaseFrame()
 	if c.detached {
 		return nil
 	}

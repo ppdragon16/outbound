@@ -175,17 +175,21 @@ func tunWithinSetupBudget(streamCtx context.Context, streamCloser context.Cancel
 }
 
 func tunWithinSetupBudgetCtx(dialCtx, streamCtx context.Context, streamCloser context.CancelFunc, newStream func(context.Context) (proto.GunService_TunClient, error)) (proto.GunService_TunClient, error) {
+	var closeOnce sync.Once
+	closeStream := func() {
+		closeOnce.Do(streamCloser)
+	}
 	var timedOut atomic.Bool
 	var canceled atomic.Bool
 	timer := time.AfterFunc(grpcStreamSetupTimeout, func() {
 		timedOut.Store(true)
-		streamCloser()
+		closeStream()
 	})
 	var stopCtx func() bool
 	if dialCtx.Done() != nil {
 		stopCtx = context.AfterFunc(dialCtx, func() {
 			canceled.Store(true)
-			streamCloser()
+			closeStream()
 		})
 	}
 	tun, err := newStream(streamCtx)
@@ -195,15 +199,15 @@ func tunWithinSetupBudgetCtx(dialCtx, streamCtx context.Context, streamCloser co
 		ctxStopped = stopCtx()
 	}
 	if !ctxStopped || canceled.Load() {
-		streamCloser()
+		closeStream()
 		return nil, dialCtx.Err()
 	}
 	if !timerStopped || timedOut.Load() {
-		streamCloser()
+		closeStream()
 		return nil, fmt.Errorf("grpc tun stream setup timed out after %v", grpcStreamSetupTimeout)
 	}
 	if err != nil {
-		streamCloser()
+		closeStream()
 		return nil, err
 	}
 	return tun, nil

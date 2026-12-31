@@ -470,6 +470,10 @@ func (c *conn) writeControlBoundedLocked(opcode byte, payload []byte) error {
 		}
 	}
 	c.writeDLMu.Lock()
+	if c.closed.Load() {
+		c.writeDLMu.Unlock()
+		return net.ErrClosed
+	}
 	if wdl := c.userWriteDL.Load(); wdl > 0 {
 		if t := time.Unix(0, wdl); t.Before(dl) {
 			dl = t

@@ -217,6 +217,7 @@ type PacketUpWriter struct {
 	seq         uint64
 	flushing    bool
 	closed      bool
+	aborted     bool
 	flushErr    error
 }
 
@@ -362,7 +363,7 @@ func (w *PacketUpWriter) flushLocked() {
 	if w.timer != nil {
 		w.timer.Stop()
 	}
-	if len(w.buf) == 0 || w.flushErr != nil {
+	if len(w.buf) == 0 || w.flushErr != nil || w.aborted {
 		w.cond.Broadcast()
 		return
 	}
@@ -480,7 +481,7 @@ func (w *PacketUpWriter) Close() error {
 			w.seq++
 		}
 		finalErr := w.flushErr
-		if len(pending) > 0 && !inFlight && finalErr == nil && w.ctx.Err() == nil {
+		if len(pending) > 0 && !inFlight && finalErr == nil && !w.aborted && w.ctx.Err() == nil {
 			rem := time.Until(deadline)
 			if rem > 0 {
 				w.inflightWG.Add(1)
@@ -895,6 +896,9 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	conn.writer = writer
 	conn.reader = wrc
 	conn.onClose = func() {
+		writer.mu.Lock()
+		writer.aborted = true
+		writer.mu.Unlock()
 		writerCancel()
 		reqCancel()
 		go func() {

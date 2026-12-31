@@ -91,6 +91,7 @@ func newConnWithID(ctx context.Context, conn net.Conn, cfg Config, clientHelloID
 
 func newConnV2(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Config, clientHelloID utls.ClientHelloID, cfg Config) (net.Conn, error) {
 	hashConn := newHashReadConn(hsConn, cfg.Password)
+	defer hashConn.releaseFrame()
 	uconn, err := tlsx.NewUClient(hashConn, tlsConfig, clientHelloID)
 	if err != nil {
 		return nil, fmt.Errorf("shadow-tls: %w", err)
@@ -117,6 +118,7 @@ func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 	clientHelloID = tlsx.PinRandomizedTLS13(clientHelloID)
 	pwBytes := []byte(cfg.Password)
 	stream := newStreamWrapper(hsConn, pwBytes)
+	defer stream.releaseFrame()
 	var uconn *utls.UConn
 	if len(cfg.ALPN) > 0 {
 		var err error

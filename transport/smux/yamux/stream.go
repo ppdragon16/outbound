@@ -373,10 +373,14 @@ func (s *Stream) WriteTo(w io.Writer) (int64, error) {
 			s.recvMu.Unlock()
 
 			nw, werr := w.Write(c.buf[c.off:])
+			chunkLen := len(c.buf) - c.off
 			pool.PutBuffer(c.buf)
 			total += int64(nw)
 			if werr != nil {
 				return total, werr
+			}
+			if nw != chunkLen {
+				return total, io.ErrShortWrite
 			}
 			if nw > 0 {
 				s.recvMu.Lock()
