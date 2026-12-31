@@ -86,11 +86,9 @@ type Dialer struct {
 	// fingerprint; empty leaves gRPC's own default in place.
 	UserAgent string
 
-	mu                      sync.Mutex
-	cachedKeys              map[grpcCCCacheKey]struct{}
-	disconnectGen           uint64
-	parentComparableChecked bool
-	parentComparable        bool
+	mu            sync.Mutex
+	cachedKeys    map[grpcCCCacheKey]struct{}
+	disconnectGen uint64
 }
 
 func (d *Dialer) Disconnect() error {
@@ -200,16 +198,10 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 	case "tcp":
 		d.mu.Lock()
 		gen := d.disconnectGen
-		if !d.parentComparableChecked {
-			d.parentComparableChecked = true
-			if d.ParentDialer == nil || reflect.ValueOf(d.ParentDialer).Comparable() {
-				d.parentComparable = true
-			}
-		}
-		parentComparable := d.parentComparable
+		parent := d.ParentDialer
 		d.mu.Unlock()
 
-		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, d.ParentDialer, parentComparable, d.ServerName, address, d.AllowInsecure, d.UserAgent)
+		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, parent, d.ServerName, address, d.AllowInsecure, d.UserAgent)
 		if err != nil {
 			return nil, err
 		}
@@ -300,18 +292,8 @@ func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	}
 }
 
-func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, dialerComparable bool, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
-	var key grpcCCCacheKey
-	cacheable := dialerComparable
-	if cacheable {
-		key = grpcCCCacheKey{
-			dialer:        dialer,
-			address:       address,
-			serverName:    serverName,
-			allowInsecure: allowInsecure,
-			userAgent:     userAgent,
-		}
-	}
+func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
+	key, cacheable := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent)
 	if cacheable {
 		// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
 		globalCCAccess.Lock()

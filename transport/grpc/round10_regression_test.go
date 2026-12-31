@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 type stubParentDialer struct{ id string }
@@ -59,4 +60,41 @@ func TestGrpcCCKeyIsolatesParentDialers(t *testing.T) {
 	if _, ok := grpcCCKey(interfaceWrapDialer{Dialer: nonComparableValDialer{fn: func() {}}}, "1.2.3.4:443", "example.com", false, "ua"); ok {
 		t.Fatal("expected interfaceWrapDialer holding non-comparable value to be marked non-cacheable")
 	}
+}
+
+type errParentDialer struct{ netproxy.Dialer }
+
+func (errParentDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+
+type uncompErrDialer struct{ fn func() }
+
+func (uncompErrDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (uncompErrDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
+	return nil, net.ErrClosed
+}
+func (uncompErrDialer) Connect() error    { return nil }
+func (uncompErrDialer) Disconnect() error { return nil }
+func (uncompErrDialer) Alive() bool       { return true }
+
+func TestGrpcDialerReusesWithUncomparableParentWithoutPanic(t *testing.T) {
+	d := &Dialer{
+		StatelessDialer: protocol.StatelessDialer{
+			ParentDialer: &errParentDialer{},
+		},
+		ServerName: "example.com",
+	}
+	defer func() { _ = d.Disconnect() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Prime the dialer with a comparable ParentDialer, then swap to an
+	// uncomparable one; DialContext must re-check comparability instead of
+	// panicking on globalCCMap lookup.
+	_, _ = d.DialContext(ctx, "tcp", "127.0.0.1:443")
+	d.ParentDialer = uncompErrDialer{fn: func() {}}
+	_, _ = d.DialContext(ctx, "tcp", "127.0.0.1:443")
 }
