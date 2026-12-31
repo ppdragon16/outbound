@@ -21,9 +21,6 @@ var (
 5=500-1000
 6=500-1000
 7=500-1000`)
-	settingsBytes = func(padding *paddingFactory) []byte {
-		return fmt.Appendf(nil, "v=2\nclient=dae\npadding-md5=%s", padding.Md5)
-	}
 )
 
 var DefaultPaddingFactory atomic.Pointer[paddingFactory]
@@ -46,10 +43,11 @@ const (
 type paddingFactory struct {
 	// rules maps a 1-based packet counter to its pre-compiled rule list.
 	// Looked up on the write hot path; values are immutable after construction.
-	rules     map[uint32][]paddingRange
-	RawScheme []byte
-	Stop      uint32
-	Md5       string
+	rules         map[uint32][]paddingRange
+	RawScheme     []byte
+	SettingsBytes []byte
+	Stop          uint32
+	Md5           string
 }
 
 func init() {
@@ -78,9 +76,11 @@ func stringMapFromBytes(b []byte) map[string]string {
 
 func NewPaddingFactory(rawScheme []byte) *paddingFactory {
 	rawScheme = append([]byte(nil), rawScheme...)
+	md5Hex := fmt.Sprintf("%x", md5.Sum(rawScheme))
 	p := &paddingFactory{
-		RawScheme: rawScheme,
-		Md5:       fmt.Sprintf("%x", md5.Sum(rawScheme)),
+		RawScheme:     rawScheme,
+		SettingsBytes: fmt.Appendf(nil, "v=2\nclient=dae\npadding-md5=%s", md5Hex),
+		Md5:           md5Hex,
 	}
 	scheme := stringMapFromBytes(rawScheme)
 	if len(scheme) == 0 {
@@ -147,27 +147,38 @@ func compileRanges(spec string) []paddingRange {
 	return out
 }
 
-// GenerateRecordPayloadSizes returns the payload size sequence for packet
-// number pkt (1-based). Each element is either a positive payload length or
-// CheckMark (-1). Hot path: no string parsing, no crypto/rand syscall.
-func (p *paddingFactory) GenerateRecordPayloadSizes(pkt uint32) (pktSizes []int) {
+// AppendRecordPayloadSizes appends the payload size sequence for packet
+// number pkt (1-based) to dst and returns the extended slice. Each element is
+// either a positive payload length or CheckMark (-1). Hot path: no string
+// parsing, no crypto/rand syscall.
+func (p *paddingFactory) AppendRecordPayloadSizes(dst []int, pkt uint32) []int {
 	ranges, ok := p.rules[pkt]
 	if !ok {
-		return nil
+		return dst
 	}
-	pktSizes = make([]int, len(ranges))
-	for i, r := range ranges {
+	for _, r := range ranges {
 		switch r.kind {
 		case paddingKindFixed:
-			pktSizes[i] = r.min
+			dst = append(dst, r.min)
 		case paddingKindRange:
 			// IntN returns [0, max-min]; offset by min. math/rand/v2 is
 			// concurrent-safe and seeded from the runtime; padding only
 			// needs traffic-shaping randomness, not cryptographic strength.
-			pktSizes[i] = r.min + rand.IntN(r.max-r.min)
+			dst = append(dst, r.min+rand.IntN(r.max-r.min+1))
 		case paddingKindCheckMark:
-			pktSizes[i] = CheckMark
+			dst = append(dst, CheckMark)
 		}
 	}
-	return pktSizes
+	return dst
+}
+
+// GenerateRecordPayloadSizes returns the payload size sequence for packet
+// number pkt (1-based). Each element is either a positive payload length or
+// CheckMark (-1).
+func (p *paddingFactory) GenerateRecordPayloadSizes(pkt uint32) []int {
+	ranges, ok := p.rules[pkt]
+	if !ok {
+		return nil
+	}
+	return p.AppendRecordPayloadSizes(make([]int, 0, len(ranges)), pkt)
 }

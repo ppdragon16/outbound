@@ -673,7 +673,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 			binary.BigEndian.PutUint32(buf[1:], ps.id)
 			binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
 			putUDPFirstHeader(buf[headerOverHeadSize:])
-			if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.id, ps.getWriteDeadline); err != nil {
+			if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.stream); err != nil {
 				return 0, err
 			}
 			ps.udpWriteAddr = true
@@ -705,7 +705,7 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		binary.BigEndian.PutUint16(buf[5:], uint16(udpLen))
 		binary.BigEndian.PutUint16(buf[headerOverHeadSize:], uint16(len(p)))
 		copy(buf[headerOverHeadSize+2:], p)
-		if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.id, ps.getWriteDeadline); err != nil {
+		if _, err := ps.session.writeConnWithStreamDeadline(buf, ps.stream); err != nil {
 			return 0, err
 		}
 		return len(p), nil

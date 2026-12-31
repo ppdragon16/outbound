@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -196,7 +195,6 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	if err != nil {
 		return nil, err
 	}
-	target := net.JoinHostPort("sp.v2.udp-over-tcp.arpa", strconv.Itoa(int(ap.Port())))
 
 	// UDP always runs on the classic stream path: packet streams rely on
 	// the run() dispatch loop for fan-in. In session-as-conn mode the
@@ -209,13 +207,13 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 		if err != nil {
 			return nil, err
 		}
-		return s.newPacketStream(target, addr)
+		return s.newPacketStreamAddrPort(ap)
 	}
 	s, err := d.getSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ps, err := s.newPacketStream(target, addr)
+	ps, err := s.newPacketStreamAddrPort(ap)
 	if err != nil {
 		s.Close()
 		return nil, err

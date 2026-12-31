@@ -142,7 +142,7 @@ func (s *session) writeInitialStreamFrames(sid uint32, tgtAddr []byte) error {
 	var frames []frame
 	if !s.settingsSent {
 		settings := newFrame(cmdSettings, 0)
-		settings.data = settingsBytes(s.GetPadding())
+		settings.data = s.GetPadding().SettingsBytes
 		framesBuf[0] = settings
 		framesBuf[1] = syn
 		framesBuf[2] = initialData
@@ -175,12 +175,18 @@ func (s *session) writeInitialStreamFrames(sid uint32, tgtAddr []byte) error {
 	return nil
 }
 
-func (s *session) newPacketStream(addr, packetAddr string) (*packetStream, error) {
-	ap, err := netip.ParseAddrPort(packetAddr)
-	if err != nil {
-		return nil, err
-	}
-	stream, err := s.newStream(addr)
+const udpOverTCPDomain = "sp.v2.udp-over-tcp.arpa"
+
+func (s *session) newPacketStreamAddrPort(ap netip.AddrPort) (*packetStream, error) {
+	// Fixed SOCKS5 domain target: [ATypDomain(0x03), len(23), domain(23), port(2)].
+	var hdr [2 + len(udpOverTCPDomain) + 2]byte
+	hdr[0] = 0x03
+	hdr[1] = byte(len(udpOverTCPDomain))
+	copy(hdr[2:], udpOverTCPDomain)
+	port := ap.Port()
+	hdr[2+len(udpOverTCPDomain)] = byte(port >> 8)
+	hdr[2+len(udpOverTCPDomain)+1] = byte(port)
+	stream, err := s.newStreamAddr(hdr[:])
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +194,14 @@ func (s *session) newPacketStream(addr, packetAddr string) (*packetStream, error
 		stream: stream,
 		addr:   ap,
 	}, nil
+}
+
+func (s *session) newPacketStream(_, packetAddr string) (*packetStream, error) {
+	ap, err := netip.ParseAddrPort(packetAddr)
+	if err != nil {
+		return nil, err
+	}
+	return s.newPacketStreamAddrPort(ap)
 }
 
 func (s *session) removeStream(sid uint32) {
@@ -488,13 +502,13 @@ func (s *session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, er
 }
 
 // writeConnWithStreamDeadline writes b under connLock while binding the active
-// writer to sid so a concurrent stream.SetWriteDeadline(t) on that same stream
+// writer to st.id so a concurrent st.SetWriteDeadline(t) on that same stream
 // interrupts an in-flight write without disturbing other multiplexed streams.
-func (s *session) writeConnWithStreamDeadline(b []byte, sid uint32, getDeadline func() time.Time) (n int, err error) {
+func (s *session) writeConnWithStreamDeadline(b []byte, st *stream) (n int, err error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	if dl := getDeadline(); !dl.IsZero() && !dl.After(time.Now()) {
+	if dl := st.getWriteDeadline(); !dl.IsZero() && !dl.After(time.Now()) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	s.connLock.Lock()
@@ -503,8 +517,8 @@ func (s *session) writeConnWithStreamDeadline(b []byte, sid uint32, getDeadline 
 		return 0, net.ErrClosed
 	}
 	s.writeDeadlineMu.Lock()
-	s.activeWriterSID = sid
-	dl := getDeadline()
+	s.activeWriterSID = st.id
+	dl := st.getWriteDeadline()
 	if !dl.IsZero() && !dl.After(time.Now()) {
 		s.activeWriterSID = 0
 		s.writeDeadlineMu.Unlock()
@@ -574,7 +588,8 @@ func (s *session) writeConnLocked(b []byte) (n int, err error) {
 		pkt := s.pktCounter.Add(1)
 		paddingF := s.GetPadding()
 		if pkt < paddingF.Stop {
-			pktSizes := paddingF.GenerateRecordPayloadSizes(pkt)
+			var pktSizesBuf [16]int
+			pktSizes := paddingF.AppendRecordPayloadSizes(pktSizesBuf[:0], pkt)
 			for _, l := range pktSizes {
 				remainPayloadLen := len(b)
 				if l == CheckMark {

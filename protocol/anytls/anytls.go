@@ -129,7 +129,7 @@ func writeFrameForStream(session *session, st *stream, frame frame) (int, error)
 	defer pool.PutBuffer(buffer)
 
 	encodeFrame(buffer, frame)
-	if _, err := session.writeConnWithStreamDeadline(buffer, st.id, st.getWriteDeadline); err != nil {
+	if _, err := session.writeConnWithStreamDeadline(buffer, st); err != nil {
 		return 0, err
 	}
 	return len(frame.data), nil

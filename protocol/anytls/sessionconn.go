@@ -267,8 +267,6 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 					return 0, err
 				}
 				if sid == c.id {
-					msg := string(buf)
-					pool.PutBuffer(buf)
 					// Application-level refusal: the server could not dial
 					// the target. The frame was consumed in full, so the
 					// stream stays aligned and the session remains reusable
@@ -283,8 +281,9 @@ func (c *sessionConn) Read(b []byte) (n int, err error) {
 					// behaviour this matches). The server's message is kept at
 					// debug level so the detail is still reachable.
 					if logger.DebugEnabled() {
-						logger.Debugf("anytls: server refused stream: %s", msg)
+						logger.Debugf("anytls: server refused stream: %s", string(buf))
 					}
+					pool.PutBuffer(buf)
 					c.refused = true
 					cleanEOF = true
 					return 0, io.EOF
