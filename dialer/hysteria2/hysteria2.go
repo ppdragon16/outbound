@@ -13,6 +13,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/bandwidth"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -44,6 +45,7 @@ type Hysteria2 struct {
 	HopInterval time.Duration
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
 	QuicV2 bool
+	ECH    ech.Options
 }
 
 func NewHysteria2(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -80,6 +82,7 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 		User:     s.User,
 		Password: s.Password,
 		Flags:    flags,
+		ECH:      dialer.ResolveECH(s.ECH, option),
 	}
 
 	hopInterval := s.HopInterval
@@ -231,6 +234,10 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 			return nil, fmt.Errorf("%w: unknown obfs type %q", dialer.InvalidParameterErr, obfsType)
 		}
 	}
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	conf := &Hysteria2{
 		Name:         u.Fragment,
 		User:         u.User.Username(),
@@ -245,6 +252,7 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		Alpn:         alpn,
 		HopInterval:  hopInterval,
 		QuicV2:       dialer.QuicV2Requested(q),
+		ECH:          echOpts,
 	}
 	conf.Password, _ = u.User.Password()
 	return conf, nil
@@ -293,6 +301,7 @@ func (s *Hysteria2) ExportToURL() string {
 	if s.QuicV2 {
 		q.Set("quic_version", "2")
 	}
+	dialer.ExportECH(&q, s.ECH)
 	t.RawQuery = q.Encode()
 	return t.String()
 }

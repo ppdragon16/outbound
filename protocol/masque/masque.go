@@ -24,6 +24,7 @@ import (
 	"github.com/daeuniverse/quic-go/http3"
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
@@ -56,6 +57,8 @@ type Client struct {
 
 	tlsConf  *utls.Config
 	quicConf *quic.Config
+	echOpts  ech.Options
+	ech      *ech.State
 
 	// dialUDP provides the underlying UDP packet conn for QUIC. When nil,
 	// a local UDP socket is created.
@@ -190,6 +193,17 @@ func WithPacketConnDialer(fn func(ctx context.Context, addr string) (net.PacketC
 	return func(c *Client) { c.dialUDP = fn }
 }
 
+// WithECH configures Encrypted Client Hello (ECH) for the MASQUE QUIC handshake.
+func WithECH(opts ech.Options) Option {
+	return func(c *Client) { c.echOpts = opts }
+}
+
+// WithECHState attaches a pre-constructed *ech.State so cached DNS HTTPS RR
+// and retry_configs survive client reconnects.
+func WithECHState(state *ech.State) Option {
+	return func(c *Client) { c.ech = state }
+}
+
 // NewClient creates a MASQUE client targeting addr ("host:port").
 func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Client, error) {
 	host, _, err := net.SplitHostPort(addr)
@@ -229,6 +243,13 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 		opt(c)
 	}
 
+	if c.ech == nil {
+		echState, err := ech.NewState(c.echOpts)
+		if err != nil {
+			return nil, fmt.Errorf("masque: invalid ech config: %w", err)
+		}
+		c.ech = echState
+	}
 	if c.zeroRTT {
 		// 0-RTT needs a session ticket to resume from; without a cache
 		// DialEarly never resumes and the request is never sent early.
@@ -292,13 +313,15 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 			_ = pconn.Close()
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}
-		quicConf = c.dialQuicConfig(udpAddr)
 		qt := &quic.Transport{Conn: pconn}
-		if zeroRTT {
-			qconn, err = qt.DialEarly(ctx, udpAddr, c.tlsConf, quicConf)
-		} else {
-			qconn, err = qt.Dial(ctx, udpAddr, c.tlsConf, quicConf)
-		}
+		qconn, err = ech.DialRetry(ctx, c.ech, c.tlsConf.ServerName, func(ctx context.Context, echList []byte) (quic.Connection, error) {
+			quicConf = c.dialQuicConfig(udpAddr)
+			tlsCfg, useEarly := c.attemptTLSConfig(zeroRTT, echList)
+			if useEarly {
+				return qt.DialEarly(ctx, udpAddr, tlsCfg, quicConf)
+			}
+			return qt.Dial(ctx, udpAddr, tlsCfg, quicConf)
+		})
 		if err != nil {
 			_ = qt.Close()
 			_ = pconn.Close()
@@ -317,13 +340,15 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}
-		quicConf = c.dialQuicConfig(udpAddr)
 		var qerr error
-		if zeroRTT {
-			qconn, qerr = quic.DialAddrEarly(ctx, udpAddr.String(), c.tlsConf, quicConf)
-		} else {
-			qconn, qerr = quic.DialAddr(ctx, udpAddr.String(), c.tlsConf, quicConf)
-		}
+		qconn, qerr = ech.DialRetry(ctx, c.ech, c.tlsConf.ServerName, func(ctx context.Context, echList []byte) (quic.Connection, error) {
+			quicConf = c.dialQuicConfig(udpAddr)
+			tlsCfg, useEarly := c.attemptTLSConfig(zeroRTT, echList)
+			if useEarly {
+				return quic.DialAddrEarly(ctx, udpAddr.String(), tlsCfg, quicConf)
+			}
+			return quic.DialAddr(ctx, udpAddr.String(), tlsCfg, quicConf)
+		})
 		if qerr != nil {
 			return nil, fmt.Errorf("masque: dial quic: %w", qerr)
 		}
@@ -349,6 +374,19 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 	c.closeUnderlay = closeUnderlay
 	c.mu.Unlock()
 	return h3conn, nil
+}
+
+// attemptTLSConfig returns the utls.Config and effective 0-RTT flag for one
+// QUIC dial attempt. When ECH is active it clones tlsConf, disables session
+// resumption (0-RTT is incompatible with ECH), and applies echList.
+func (c *Client) attemptTLSConfig(zeroRTT bool, echList []byte) (*utls.Config, bool) {
+	if len(echList) == 0 {
+		return c.tlsConf, zeroRTT
+	}
+	cfg := c.tlsConf.Clone()
+	cfg.ClientSessionCache = nil
+	ech.ApplyUTLS(cfg, echList)
+	return cfg, false
 }
 
 // releaseConnLocked clears the cached H3/QUIC connection and tears down any

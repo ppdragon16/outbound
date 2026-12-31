@@ -15,6 +15,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
@@ -33,6 +34,7 @@ var (
 type Dialer struct {
 	protocol.StatelessDialer
 	tlsConfig *utls.Config
+	ech       *ech.State
 	host      string
 	path      string
 	// headers keeps the upgrade handshake's cleartext headers in sync with the
@@ -122,6 +124,13 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 			InsecureSkipVerify: dialer.ParseAllowInsecure(query),
 			NextProtos:         []string{"http/1.1"},
 		}
+		echOpts, err := dialer.ParseECH(query)
+		if err != nil {
+			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
+		}
+		if t.ech, err = ech.NewState(echOpts); err != nil {
+			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
+		}
 	}
 
 	return t, nil
@@ -130,24 +139,39 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		conn, err := t.ParentDialer.DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-
+		var (
+			conn net.Conn
+			err  error
+		)
 		if t.tlsConfig != nil {
-			// The uTLS conn wraps the underlay directly: one underlying write
-			// per TLS record is the browser-shaped pacing this transport's
-			// camouflage depends on. A record coalescer folded bursts into
-			// giant writes no browser produces, and production filters
-			// blackholed exactly those large-response flows.
-			// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-			tlsConn := utls.Client(conn, t.tlsConfig)
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
-				_ = tlsConn.Close()
-				return nil, fmt.Errorf("httpupgrade: %w", err)
+			conn, err = ech.DialRetry(ctx, t.ech, t.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (net.Conn, error) {
+				raw, err := t.ParentDialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				// The uTLS conn wraps the underlay directly: one underlying write
+				// per TLS record is the browser-shaped pacing this transport's
+				// camouflage depends on.
+				cfg := t.tlsConfig
+				if len(echList) > 0 {
+					cfg = cfg.Clone()
+					ech.ApplyUTLS(cfg, echList)
+				}
+				tlsConn := utls.Client(raw, cfg)
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					_ = tlsConn.Close()
+					return nil, fmt.Errorf("httpupgrade: %w", err)
+				}
+				return tlsConn, nil
+			})
+			if err != nil {
+				return nil, err
 			}
-			conn = tlsConn
+		} else {
+			conn, err = t.ParentDialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		reqBytes, err := t.upgradeRequestBytes()

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -60,6 +61,11 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	} else if config.TLSConfig.ServerName == "" {
 		config.TLSConfig.ServerName = host
 	}
+	echState, err := ech.NewState(header.ECH)
+	if err != nil {
+		return nil, err
+	}
+	config.ECH = echState
 	if header.Password != "" {
 		config.Auth = header.User + ":" + header.Password
 	}

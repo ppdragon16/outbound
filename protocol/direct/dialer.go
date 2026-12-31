@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
@@ -31,6 +32,8 @@ var TfoDirect netproxy.Dialer = NewDirectDialer(Option{TFO: true})
 func InitDirectDialers(fallbackDNS string, mptcp bool, mark int) {
 	Direct = NewDirectDialer(Option{FallbackDNS: fallbackDNS, Mptcp: mptcp, Mark: mark})
 	TfoDirect = NewDirectDialer(Option{FallbackDNS: fallbackDNS, Mptcp: mptcp, Mark: mark, TFO: true})
+	ech.SetDefaultDialer(Direct.DialContext)
+	ech.SetDefaultDNS(fallbackDNS)
 }
 
 type Option struct {

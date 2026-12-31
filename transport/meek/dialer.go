@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -49,6 +50,58 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		serverName = u.Hostname()
 	}
 
+	echOpts, err := dialer.ParseECH(query)
+	if err != nil {
+		return nil, fmt.Errorf("NewMeek: %w", err)
+	}
+	echState, err := ech.NewState(echOpts)
+	if err != nil {
+		return nil, fmt.Errorf("NewMeek: %w", err)
+	}
+
+	tlsCfg := &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: dialer.ParseAllowInsecure(query),
+		NextProtos:         alpn,
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			rc, err := d.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
+			}
+			return rc, nil
+		},
+		TLSClientConfig:   tlsCfg,
+		ForceAttemptHTTP2: true,
+		// Without an idle timeout the transport pins its TLS
+		// connections (and their read/write goroutines) for the
+		// process lifetime; nothing reaps transports explicitly.
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	if echState != nil {
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return ech.DialRetry(ctx, echState, serverName, func(ctx context.Context, echList []byte) (net.Conn, error) {
+				rc, err := d.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
+				}
+				cfg := tlsCfg.Clone()
+				ech.ApplyStdTLS(cfg, echList)
+				tc := tls.Client(rc, cfg)
+				hsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err = tc.HandshakeContext(hsCtx)
+				cancel()
+				if err != nil {
+					_ = tc.Close()
+					return nil, err
+				}
+				return tc, nil
+			})
+		}
+	}
+
 	// The HTTP transport is built once per dialer: the meek URL, the TLS
 	// settings and the parent dialer never vary per connection, so no
 	// cross-proxy cache is needed.
@@ -57,27 +110,8 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 			ParentDialer: d,
 		},
 		tripper: &httpTripperClient{
-			url: rawURL,
-			roundTripper: &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					rc, err := d.DialContext(ctx, network, addr)
-					if err != nil {
-						return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
-					}
-					return rc, nil
-				},
-				TLSClientConfig: &tls.Config{
-					ServerName:         serverName,
-					InsecureSkipVerify: dialer.ParseAllowInsecure(query),
-					NextProtos:         alpn,
-				},
-				ForceAttemptHTTP2: true,
-				// Without an idle timeout the transport pins its TLS
-				// connections (and their read/write goroutines) for the
-				// process lifetime; nothing reaps transports explicitly.
-				IdleConnTimeout:     90 * time.Second,
-				TLSHandshakeTimeout: 10 * time.Second,
-			},
+			url:          rawURL,
+			roundTripper: tr,
 		},
 	}, nil
 }

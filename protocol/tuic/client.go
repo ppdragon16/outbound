@@ -16,6 +16,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	C "github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -32,6 +33,7 @@ type ClientOption struct {
 	// the handshake time so the daemon can attribute it to its dialer.
 	ProxyAddress          string
 	TlsConfig             *utls.Config
+	ECH                   *ech.State
 	QuicConfig            *quic.Config
 	Uuid                  [16]byte
 	Password              string
@@ -144,13 +146,24 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	} else {
 		tlsConf.ClientSessionCache = nil
 	}
+	var initialECH []byte
+	if t.ECH != nil {
+		initialECH, err = t.ECH.Resolve(ctx, tlsConf.ServerName)
+		if err != nil {
+			if t.sharedTransportPtr == nil {
+				transport.Close()
+				transport.Conn.Close()
+			}
+			return nil, err
+		}
+	}
 	// Race the QUIC handshake across all resolved addresses (happy-eyeballs).
 	quicConn, err := C.Race(ctx, addrs, func(ctx context.Context, addr net.Addr) (quic.Connection, error) {
-		quicConf := t.dialQuicConfig(addr)
-		if t.ReduceRtt || t.ZeroRTT {
-			return transport.DialEarly(ctx, addr, tlsConf, quicConf)
+		qc, derr := t.dialCandidate(ctx, transport, addr, tlsConf, initialECH)
+		if retryList, ok := t.ECH.HandleRejection(tlsConf.ServerName, derr); ok {
+			return t.dialCandidate(ctx, transport, addr, tlsConf, retryList)
 		}
-		return transport.Dial(ctx, addr, tlsConf, quicConf)
+		return qc, derr
 	}, func(qc quic.Connection) {
 		_ = qc.CloseWithError(0, "")
 	})
@@ -224,6 +237,20 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	t.quicConn = quicConn
 	return quicConn, nil
+}
+
+func (t *clientImpl) dialCandidate(ctx context.Context, transport *quic.Transport, addr net.Addr, tlsConf *utls.Config, echList []byte) (quic.Connection, error) {
+	quicConf := t.dialQuicConfig(addr)
+	if len(echList) > 0 {
+		attemptTLS := tlsConf.Clone()
+		attemptTLS.ClientSessionCache = nil
+		ech.ApplyUTLS(attemptTLS, echList)
+		return transport.Dial(ctx, addr, attemptTLS, quicConf)
+	}
+	if t.ReduceRtt || t.ZeroRTT {
+		return transport.DialEarly(ctx, addr, tlsConf, quicConf)
+	}
+	return transport.Dial(ctx, addr, tlsConf, quicConf)
 }
 
 // dialQuicConfig returns a per-attempt quic.Config clone with a fresh initial

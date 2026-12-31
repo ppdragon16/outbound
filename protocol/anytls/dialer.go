@@ -14,6 +14,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/coalesce"
 	"github.com/daeuniverse/outbound/pool"
@@ -30,6 +31,7 @@ type Dialer struct {
 	proxyAddress string
 	key          []byte
 	tlsConfig    *utls.Config
+	ech          *ech.State
 
 	sessionCounter atomic.Uint64
 
@@ -100,8 +102,6 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	// timeout window, clamped to [10s, 60s].
 	heartbeatInterval := max(10*time.Second, min(60*time.Second, idleTimeout/3))
 
-	ctx, cancel := context.WithCancel(context.Background())
-
 	var serverName string
 	var insecureSkipVerify bool
 	if header.TlsConfig != nil {
@@ -109,12 +109,20 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		insecureSkipVerify = header.TlsConfig.InsecureSkipVerify
 	}
 
+	echState, err := ech.NewState(header.ECH)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
 	d := &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: ParentDialer,
 		},
 		proxyAddress: header.ProxyAddress,
 		key:          sum[:],
+		ech:          echState,
 		tlsConfig: &utls.Config{
 			ServerName:         serverName,
 			InsecureSkipVerify: insecureSkipVerify,
@@ -344,20 +352,35 @@ func (d *Dialer) createSessionWithRun(ctx context.Context) (*session, error) {
 // dialNewSession performs the TCP+TLS dial and the anytls key exchange.
 func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	start := time.Now()
-	conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
+	type tlsCoalesce struct {
+		tlsConn *utls.Conn
+		co      *coalesce.Conn
+	}
+	res, err := ech.DialRetry(ctx, d.ech, d.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (tlsCoalesce, error) {
+		conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
+		if err != nil {
+			return tlsCoalesce{}, err
+		}
+		// Coalesce the TLS records of one write burst into one socket write;
+		// the session drains the coalescer after each framed burst. (Port of
+		// koutbound 723da22.)
+		co := coalesce.New(conn)
+		cfg := d.tlsConfig
+		if len(echList) > 0 {
+			cfg = cfg.Clone()
+			ech.ApplyUTLS(cfg, echList)
+		}
+		tlsConn := utls.Client(co, cfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = tlsConn.Close()
+			return tlsCoalesce{}, err
+		}
+		return tlsCoalesce{tlsConn: tlsConn, co: co}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	// Coalesce the TLS records of one write burst into one socket write;
-	// the session drains the coalescer after each framed burst. (Port of
-	// koutbound 723da22.)
-	co := coalesce.New(conn)
-	tlsConn := utls.Client(co, d.tlsConfig)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
+	tlsConn, co := res.tlsConn, res.co
 
 	if dl, ok := ctx.Deadline(); ok {
 		_ = tlsConn.SetWriteDeadline(dl)

@@ -1,8 +1,12 @@
 package protocol
 
-import "time"
+import (
+	"time"
 
-import utls "github.com/refraction-networking/utls"
+	utls "github.com/refraction-networking/utls"
+
+	"github.com/daeuniverse/outbound/common/ech"
+)
 
 type Header struct {
 	ProxyAddress string
@@ -17,6 +21,7 @@ type Header struct {
 	Feature1  any
 	Feature2  any
 	TlsConfig *utls.Config
+	ECH       ech.Options
 	Cipher    string
 	User      string
 	Password  string

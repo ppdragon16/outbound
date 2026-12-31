@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	masque "github.com/daeuniverse/outbound/protocol/masque"
@@ -28,6 +29,7 @@ type Dialer struct {
 	congestionControl string
 	strict            bool
 	bandwidth         uint64
+	echState          *ech.State
 
 	lifecycleMu sync.Mutex
 	mu          sync.Mutex
@@ -60,6 +62,19 @@ func NewDialer(parent netproxy.Dialer, addr, sni string, allowInsecure, preferV2
 	}, nil
 }
 
+// SetECH validates and attaches ECH options to this dialer before the
+// underlying MASQUE client is established, preserving ECH cache across reconnects.
+func (d *Dialer) SetECH(opts ech.Options) error {
+	state, err := ech.NewState(opts)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.echState = state
+	d.mu.Unlock()
+	return nil
+}
+
 // client lazily builds the shared MASQUE client (one H3 connection).
 func (d *Dialer) client() (*masque.Client, error) {
 	d.mu.Lock()
@@ -88,6 +103,9 @@ func (d *Dialer) client() (*masque.Client, error) {
 	}
 	if d.bandwidth > 0 {
 		opts = append(opts, masque.WithBandwidth(d.bandwidth))
+	}
+	if d.echState != nil {
+		opts = append(opts, masque.WithECHState(d.echState))
 	}
 	c, err := masque.NewClient(d.addr, d.sni, d.allowInsecure, opts...)
 	if err != nil {

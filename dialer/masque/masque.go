@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -40,6 +41,7 @@ type Masque struct {
 	// Zero keeps the safe default (1280), which fits every path; set it only
 	// when the path is known to carry 1500-byte datagrams.
 	MTU int
+	ECH ech.Options
 }
 
 // NewMasque builds a Masque from a link.
@@ -77,6 +79,10 @@ func parseMasqueURL(link string) (*Masque, error) {
 	if name == "" {
 		name = "masque"
 	}
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	return &Masque{
 		link:              link,
 		Name:              name,
@@ -89,6 +95,7 @@ func parseMasqueURL(link string) (*Masque, error) {
 		CongestionControl: strings.ToLower(q.Get("congestion_control")),
 		Strict:            strictRequested(q),
 		Bandwidth:         bandwidthRequested(q),
+		ECH:               echOpts,
 	}, nil
 }
 
@@ -125,5 +132,14 @@ func (s *Masque) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	if option != nil && option.AllowInsecure {
 		insecure = true
 	}
-	return NewDialer(parentDialer, s.Host, s.Sni, insecure, s.QuicV2, s.ZeroRTT, s.MTU, s.CongestionControl, s.Strict, s.Bandwidth)
+	d, err := NewDialer(parentDialer, s.Host, s.Sni, insecure, s.QuicV2, s.ZeroRTT, s.MTU, s.CongestionControl, s.Strict, s.Bandwidth)
+	if err != nil {
+		return nil, err
+	}
+	if s.ECH.IsEnabled() {
+		if err := d.SetECH(dialer.ResolveECH(s.ECH, option)); err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
 }

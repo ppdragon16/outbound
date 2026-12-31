@@ -13,6 +13,7 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	C "github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -56,6 +57,7 @@ type ClientOption struct {
 	// the handshake time so the daemon can attribute it to its dialer.
 	ProxyAddress         string
 	TlsConfig            *utls.Config
+	ECH                  *ech.State
 	QuicConfig           *quic.Config
 	Uuid                 [16]byte
 	Password             string
@@ -130,9 +132,28 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 			return nil, err
 		}
 	}
+	var initialECH []byte
+	var serverName string
+	if t.TlsConfig != nil {
+		serverName = t.TlsConfig.ServerName
+	}
+	if t.ECH != nil {
+		initialECH, err = t.ECH.Resolve(ctx, serverName)
+		if err != nil {
+			if t.sharedTransportPtr == nil {
+				transport.Close()
+				_ = transport.Conn.Close()
+			}
+			return nil, err
+		}
+	}
 	// Race the QUIC handshake across all resolved addresses (happy-eyeballs).
 	quicConn, err := C.Race(ctx, addrs, func(ctx context.Context, addr net.Addr) (quic.Connection, error) {
-		return transport.Dial(ctx, addr, t.TlsConfig, t.dialQuicConfig(addr))
+		qc, derr := t.dialCandidate(ctx, transport, addr, initialECH)
+		if retryList, ok := t.ECH.HandleRejection(serverName, derr); ok {
+			return t.dialCandidate(ctx, transport, addr, retryList)
+		}
+		return qc, derr
 	}, func(qc quic.Connection) {
 		_ = qc.CloseWithError(0, "")
 	})
@@ -170,6 +191,15 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	}
 	t.quicConn = quicConn
 	return quicConn, nil
+}
+
+func (t *clientImpl) dialCandidate(ctx context.Context, transport *quic.Transport, addr net.Addr, echList []byte) (quic.Connection, error) {
+	tlsConf := t.TlsConfig
+	if len(echList) > 0 && tlsConf != nil {
+		tlsConf = tlsConf.Clone()
+		ech.ApplyUTLS(tlsConf, echList)
+	}
+	return transport.Dial(ctx, addr, tlsConf, t.dialQuicConfig(addr))
 }
 
 // dialQuicConfig returns a per-attempt quic.Config clone with a fresh initial

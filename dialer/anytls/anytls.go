@@ -1,6 +1,7 @@
 package anytls
 
 import (
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -36,6 +38,7 @@ type Anytls struct {
 	// only an explicit `mode=stream` query parameter opts back into the
 	// classic stream path.
 	SessionAsConn bool
+	ECH           ech.Options
 }
 
 func NewAnytls(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -65,7 +68,8 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	if len(sni) == 0 {
 		sni = q.Get("sni")
 	}
-	if len(sni) == 0 {
+	explicitSNI := len(sni) > 0
+	if !explicitSNI {
 		// disable the SNI
 		sni = "127.0.0.1"
 	}
@@ -96,6 +100,20 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	// The session-as-conn fast path is the default; an explicit
 	// `mode=stream` opts back into the classic stream path.
 	sessionAsConn := q.Get("mode") != "stream"
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
+	// When no explicit SNI was set, sni defaults to "127.0.0.1" which cannot be
+	// queried for DNS HTTPS records. Fall back to the proxy hostname so ?ech=1
+	// works out of the box on domain-addressed anytls links.
+	if !explicitSNI && echOpts.IsEnabled() && echOpts.Config == "" && echOpts.QueryServerName == "" {
+		if host := u.Hostname(); host != "" {
+			if _, ipErr := netip.ParseAddr(host); ipErr != nil {
+				echOpts.QueryServerName = host
+			}
+		}
+	}
 
 	antls := &Anytls{
 		link:                     link,
@@ -108,6 +126,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		IdleSessionTimeout:       idleTimeout,
 		MinIdleSession:           minIdleSession,
 		SessionAsConn:            sessionAsConn,
+		ECH:                      echOpts,
 	}
 
 	return antls, nil
@@ -130,5 +149,6 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				ServerName:         s.Sni,
 				InsecureSkipVerify: s.Insecure || (option != nil && option.AllowInsecure),
 			},
+			ECH: dialer.ResolveECH(s.ECH, option),
 		})
 }

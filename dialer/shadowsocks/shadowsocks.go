@@ -10,6 +10,7 @@ import (
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -27,15 +28,16 @@ func init() {
 }
 
 type Shadowsocks struct {
-	Name      string `json:"name"`
-	Server    string `json:"server"`
-	Port      int    `json:"port"`
-	Password  string `json:"password"`
-	Cipher    string `json:"cipher"`
-	Plugin    Sip003 `json:"plugin"`
-	UDP       bool   `json:"udp"`
-	Multiplex bool   `json:"multiplex"`
-	UoT       bool   `json:"uot,omitempty"`
+	Name      string      `json:"name"`
+	Server    string      `json:"server"`
+	Port      int         `json:"port"`
+	Password  string      `json:"password"`
+	Cipher    string      `json:"cipher"`
+	Plugin    Sip003      `json:"plugin"`
+	UDP       bool        `json:"udp"`
+	Multiplex bool        `json:"multiplex"`
+	UoT       bool        `json:"uot,omitempty"`
+	ECH       ech.Options `json:"ech,omitzero"`
 }
 
 func NewShadowsocksFromLink(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -89,6 +91,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 					Alpn:           "http/1.1",
 					AllowInsecure:  option.AllowInsecure,
 					PassthroughUdp: true,
+					ECH:            dialer.ResolveECH(s.ECH, option),
 				}
 				if parentDialer, err = tlsConfig.Dialer(option, parentDialer); err != nil {
 					return nil, err
@@ -159,6 +162,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 }
 
 func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
+	var echErr error
 	// parse attempts to parse ss:// links
 	parse := func(content string) (v *Shadowsocks, ok bool) {
 		// semicolon is not allowed in query, otherwise u.Query() will return empty map.
@@ -196,6 +200,11 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		if err != nil {
 			return nil, false
 		}
+		echOpts, perr := dialer.ParseECH(q)
+		if perr != nil {
+			echErr = perr
+			return nil, false
+		}
 		uotEnabled := dialer.ParseBoolQuery(q, "uot", "udp_over_tcp", "udp-over-tcp")
 		ss := Shadowsocks{
 			Cipher:   strings.ToLower(cipher),
@@ -206,6 +215,7 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 			Plugin:   sip003,
 			UDP:      sip003.Name == "" || uotEnabled,
 			UoT:      uotEnabled,
+			ECH:      echOpts,
 		}
 		ss.Multiplex, _ = strconv.ParseBool(q.Get("multiplex"))
 		return &ss, true
@@ -217,6 +227,9 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 	content := ssurl
 	// try to parse the ss:// link, if it fails, base64 decode first
 	if v, ok = parse(content); !ok {
+		if echErr != nil {
+			return nil, echErr
+		}
 		// 进行base64解码，并unmarshal到VmessInfo上
 		_, t, hasScheme := strings.Cut(content, "://")
 		if !hasScheme {
@@ -243,6 +256,9 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		v, ok = parse(t)
 	}
 	if !ok {
+		if echErr != nil {
+			return nil, echErr
+		}
 		return nil, fmt.Errorf("%w: unrecognized ss address", dialer.InvalidParameterErr)
 	}
 	return v, nil
@@ -347,6 +363,7 @@ func (s *Shadowsocks) ExportToURL() string {
 	if s.UoT {
 		q.Set("uot", "1")
 	}
+	dialer.ExportECH(&q, s.ECH)
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}

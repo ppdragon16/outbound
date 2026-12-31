@@ -60,13 +60,17 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 		if alpn == "" {
 			alpn = "h2,http/1.1"
 		}
+		echOpts, err := dialer.ParseECH(q)
+		if err != nil {
+			return nil, err
+		}
 		tlsConfig := tls2.TLSConfig{
 			Host:          u.Host,
 			Alpn:          alpn,
 			Sni:           q.Get("sni"),
 			AllowInsecure: dialer.ParseAllowInsecure(q),
+			ECH:           echOpts,
 		}
-		var err error
 		if s.ParentDialer, err = tlsConfig.Dialer(option, s.ParentDialer); err != nil {
 			return nil, err
 		}

@@ -107,19 +107,64 @@ func FingerprintUserAgent(name string) string {
 	return ua.UserAgent(id)
 }
 
+// ensureECHExtension guarantees exts contains an EncryptedClientHelloExtension
+// slot so uTLS can replace it with the real outer ECH extension during
+// MarshalClientHello even on older presets that omit GREASE ECH.
+func ensureECHExtension(exts []utls.TLSExtension) []utls.TLSExtension {
+	for _, ext := range exts {
+		if _, ok := ext.(utls.EncryptedClientHelloExtension); ok {
+			return exts
+		}
+	}
+	insertAt := len(exts)
+	for insertAt > 0 {
+		switch exts[insertAt-1].(type) {
+		case utls.PreSharedKeyExtension, *utls.UtlsPaddingExtension, *utls.UtlsGREASEExtension:
+			insertAt--
+		default:
+			goto insert
+		}
+	}
+insert:
+	exts = append(exts, nil)
+	copy(exts[insertAt+1:], exts[insertAt:])
+	exts[insertAt] = utls.BoringGREASEECH()
+	return exts
+}
+
 // NewUClient wraps conn in a uTLS client impersonating id, rewriting any preset
-// ALPN extension to match cfg.NextProtos when cfg.NextProtos is non-empty. On
-// error, uConn is closed before returning so pooled ClientHello buffers cannot
-// leak. Caller owns cfg (clone before passing if shared).
+// ALPN extension to match cfg.NextProtos when cfg.NextProtos is non-empty and
+// ensuring an ECH extension slot exists when ECH is configured. On error, uConn
+// is closed before returning so pooled ClientHello buffers cannot leak. Caller
+// owns cfg (clone before passing if shared).
 func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
-	if cfg == nil || len(cfg.NextProtos) == 0 {
+	needALPN := cfg != nil && len(cfg.NextProtos) > 0
+	needECH := cfg != nil && len(cfg.EncryptedClientHelloConfigList) > 0
+	if (!needALPN && !needECH) || id == utls.HelloGolang {
 		return utls.UClient(conn, cfg, id), nil
 	}
+	if needECH && (id.Client == utls.HelloRandomized.Client ||
+		id.Client == utls.HelloRandomizedALPN.Client ||
+		id.Client == utls.HelloRandomizedNoALPN.Client) {
+		// ECH requires TLS 1.3; pin the randomized spec generator so it never
+		// rolls a TLS 1.2-only ClientHello.
+		w := utls.DefaultWeights
+		if id.Weights != nil {
+			w = *id.Weights
+		}
+		w.TLSVersMax_Set_VersionTLS13 = 1.0
+		id.Weights = &w
+	}
 	if spec, specErr := utls.UTLSIdToSpec(id); specErr == nil {
-		for _, ext := range spec.Extensions {
-			if alpn, ok := ext.(*utls.ALPNExtension); ok {
-				alpn.AlpnProtocols = cfg.NextProtos
+		if needALPN {
+			for _, ext := range spec.Extensions {
+				if alpn, ok := ext.(*utls.ALPNExtension); ok {
+					alpn.AlpnProtocols = cfg.NextProtos
+				}
 			}
+		}
+		if needECH {
+			spec.Extensions = ensureECHExtension(spec.Extensions)
 		}
 		uConn := utls.UClient(conn, cfg, utls.HelloCustom)
 		if err := uConn.ApplyPreset(&spec); err != nil {
@@ -128,15 +173,33 @@ func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.U
 		}
 		return uConn, nil
 	}
+	// Fallback for ClientHelloIDs that UTLSIdToSpec does not expand (e.g.
+	// HelloGolang): build the state first with ECH cleared so
+	// BuildHandshakeState does not fail on a missing ECH slot, then inject
+	// BoringGREASEECH and marshal with real ECH.
+	var savedECH []byte
+	if needECH {
+		savedECH = cfg.EncryptedClientHelloConfigList
+		cfg.EncryptedClientHelloConfigList = nil
+	}
 	uConn := utls.UClient(conn, cfg, id)
 	if err := uConn.BuildHandshakeState(); err != nil {
+		if needECH {
+			cfg.EncryptedClientHelloConfigList = savedECH
+		}
 		_ = uConn.Close()
 		return nil, err
 	}
-	for _, ext := range uConn.Extensions {
-		if alpn, ok := ext.(*utls.ALPNExtension); ok {
-			alpn.AlpnProtocols = cfg.NextProtos
+	if needALPN {
+		for _, ext := range uConn.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = cfg.NextProtos
+			}
 		}
+	}
+	if needECH {
+		cfg.EncryptedClientHelloConfigList = savedECH
+		uConn.Extensions = ensureECHExtension(uConn.Extensions)
 	}
 	if err := uConn.MarshalClientHello(); err != nil {
 		_ = uConn.Close()

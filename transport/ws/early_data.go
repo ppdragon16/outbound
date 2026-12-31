@@ -93,7 +93,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 		deadline = wdl
 	}
 	dctx, dcancel := context.WithDeadline(c.ctx, deadline)
-	rc, _, err := c.ws.wsDialer.DialContext(dctx, c.ws.wsAddr, hdr)
+	rc, err := c.ws.dialWS(dctx, hdr)
 	dcancel()
 	if err != nil {
 		werr := fmt.Errorf("[Ws]: dial to %s: %w", c.ws.wsAddr, err)

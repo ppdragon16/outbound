@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/bandwidth"
+	"github.com/daeuniverse/outbound/common/ech"
 )
 
 var allowInsecureKeys = [...]string{"allowInsecure", "allow_insecure", "allowinsecure", "skipVerify", "insecure"}
@@ -141,4 +142,64 @@ func ResolveQuicRx(linkRx uint64, linkRTT time.Duration, opt *ExtraOption) (uint
 		rtt = opt.BandwidthRTT
 	}
 	return rx, rtt, nil
+}
+
+// ParseECH extracts ECH parameters from URL query values. Supported keys:
+//   - ech: "1"/"true" (DNS HTTPS RR), "<domain>+<dns>" (Xray form), or base64/PEM ECHConfigList
+//   - ech_config / ech-config / echConfig: static base64 or PEM ECHConfigList
+//   - ech_query_server_name / ech-query-server-name / ech_domain: HTTPS RR query domain override
+//   - ech_dns / ech-dns: DoH (https://...) or DNS (host:port) server override
+func ParseECH(q url.Values) (ech.Options, error) {
+	opts, err := ech.ParseQueryValue(q.Get("ech"))
+	if err != nil {
+		return ech.Options{}, fmt.Errorf("%w: %v", InvalidParameterErr, err)
+	}
+	if cfg := FirstNonEmptyQuery(q, "ech_config", "ech-config", "echConfig"); cfg != "" {
+		if _, err := ech.DecodeConfigList(cfg); err != nil {
+			return ech.Options{}, fmt.Errorf("%w: %v", InvalidParameterErr, err)
+		}
+		opts.Enabled = true
+		opts.Config = cfg
+	}
+	if qsn := FirstNonEmptyQuery(q, "ech_query_server_name", "ech-query-server-name", "ech_domain"); qsn != "" {
+		opts.Enabled = true
+		opts.QueryServerName = qsn
+	}
+	if dnsAddr := FirstNonEmptyQuery(q, "ech_dns", "ech-dns"); dnsAddr != "" {
+		if err := ech.ValidateDNS(dnsAddr); err != nil {
+			return ech.Options{}, fmt.Errorf("%w: %v", InvalidParameterErr, err)
+		}
+		opts.DNS = dnsAddr
+	}
+	return opts, nil
+}
+
+// ResolveECH merges per-link ECH options with global ExtraOption defaults
+// (global ECHDNS fills in when the link enabled ECH without a per-link DNS).
+func ResolveECH(opts ech.Options, opt *ExtraOption) ech.Options {
+	if !opts.IsEnabled() {
+		return ech.Options{}
+	}
+	if opts.DNS == "" && opt != nil && opt.ECHDNS != "" {
+		opts.DNS = opt.ECHDNS
+	}
+	return opts
+}
+
+// ExportECH writes non-empty ECH options into query values for ExportToURL.
+func ExportECH(q *url.Values, opts ech.Options) {
+	if !opts.IsEnabled() {
+		return
+	}
+	if opts.Config != "" {
+		q.Set("ech_config", opts.Config)
+	} else {
+		q.Set("ech", "1")
+	}
+	if opts.QueryServerName != "" {
+		q.Set("ech_query_server_name", opts.QueryServerName)
+	}
+	if opts.DNS != "" {
+		q.Set("ech_dns", opts.DNS)
+	}
 }

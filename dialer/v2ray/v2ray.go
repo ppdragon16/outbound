@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -67,6 +68,7 @@ type V2Ray struct {
 	MuxMinSpare         FlexibleInt    `json:"muxMinSpare,omitempty"`
 	MuxMaxDialing       FlexibleInt    `json:"muxMaxDialing,omitempty"`
 	Smux                FlexibleBool   `json:"smux,omitempty"`
+	ECH                 ech.Options    `json:"ech,omitzero"`
 }
 
 func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -148,6 +150,8 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 	}
 
+	echOpts := dialer.ResolveECH(s.ECH, option)
+
 	switch strings.ToLower(s.Net) {
 	case "ws":
 		scheme := "ws"
@@ -157,6 +161,10 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		sni := s.SNI
 		if sni == "" {
 			sni = s.Host
+		}
+		var wsECH ech.Options
+		if scheme == "wss" {
+			wsECH = echOpts
 		}
 		wsConfig := &ws.WsConfig{
 			Scheme:              scheme,
@@ -168,6 +176,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			AllowInsecure:       bool(s.AllowInsecure) || option.AllowInsecure,
 			MaxEarlyData:        int(s.MaxEarlyData),
 			EarlyDataHeaderName: s.EarlyDataHeaderName,
+			ECH:                 wsECH,
 		}
 		d, err = wsConfig.Dialer(option, d)
 		if err != nil {
@@ -198,6 +207,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 					Sni:           sni,
 					Alpn:          s.Alpn,
 					AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+					ECH:           echOpts,
 				}
 				d, err = tlsConfig.Dialer(option, d)
 			}
@@ -223,6 +233,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			ServerName:      sni,
 			AllowInsecure:   bool(s.AllowInsecure) || option.AllowInsecure,
 			UserAgent:       tls.FingerprintUserAgent(option.UtlsImitate),
+			ECH:             echOpts,
 		}
 	case "http", "http2", "h2":
 		sni := s.SNI
@@ -233,17 +244,21 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if s.TLS == "tls" {
 			scheme = "https"
 		}
+		q := url.Values{
+			"sni":           []string{sni},
+			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
+			"host":          []string{s.Host},
+			"alpn":          []string{s.Alpn},
+			"transport":     []string{"1"},
+		}
+		if scheme == "https" {
+			dialer.ExportECH(&q, echOpts)
+		}
 		u := url.URL{
-			Scheme: scheme,
-			Host:   net.JoinHostPort(s.Add, string(s.Port)),
-			Path:   s.Path,
-			RawQuery: url.Values{
-				"sni":           []string{sni},
-				"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-				"host":          []string{s.Host},
-				"alpn":          []string{s.Alpn},
-				"transport":     []string{"1"},
-			}.Encode(),
+			Scheme:   scheme,
+			Host:     net.JoinHostPort(s.Add, string(s.Port)),
+			Path:     s.Path,
+			RawQuery: q.Encode(),
 		}
 		d, err = http.NewHTTPProxy(&u, option, d)
 		if err != nil {
@@ -254,15 +269,17 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			return nil, fmt.Errorf("%w: meek: tls should be enabled", dialer.InvalidParameterErr)
 		}
 
+		q := url.Values{
+			"url":           []string{s.Path},
+			"alpn":          []string{s.Alpn},
+			"serverName":    []string{s.SNI},
+			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
+		}
+		dialer.ExportECH(&q, echOpts)
 		u := url.URL{
-			Scheme: "meek",
-			Host:   net.JoinHostPort(s.Add, string(s.Port)),
-			RawQuery: url.Values{
-				"url":           []string{s.Path},
-				"alpn":          []string{s.Alpn},
-				"serverName":    []string{s.SNI},
-				"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-			}.Encode(),
+			Scheme:   "meek",
+			Host:     net.JoinHostPort(s.Add, string(s.Port)),
+			RawQuery: q.Encode(),
 		}
 
 		d, err = meek.NewDialer(u.String(), d)
@@ -274,15 +291,19 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if s.TLS == "tls" {
 			scheme = "https"
 		}
+		q := url.Values{
+			"host":          []string{s.Host},
+			"path":          []string{s.Path},
+			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
+			"serverName":    []string{s.SNI},
+		}
+		if scheme == "https" {
+			dialer.ExportECH(&q, echOpts)
+		}
 		u := url.URL{
-			Scheme: scheme,
-			Host:   net.JoinHostPort(s.Add, string(s.Port)),
-			RawQuery: url.Values{
-				"host":          []string{s.Host},
-				"path":          []string{s.Path},
-				"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-				"serverName":    []string{s.SNI},
-			}.Encode(),
+			Scheme:   scheme,
+			Host:     net.JoinHostPort(s.Add, string(s.Port)),
+			RawQuery: q.Encode(),
 		}
 		d, err = httpupgrade.NewDialer(u.String(), d)
 		if err != nil {
@@ -377,6 +398,10 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		return nil, err
 	}
 	q := u.Query()
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	maxED, edHeader := dialer.ParseEarlyDataParams(q)
 	data = &V2Ray{
 		Ps:                  u.Fragment,
@@ -405,6 +430,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		SpiderX:             q.Get("spx"),
 		V:                   "2",
 		Protocol:            "vless",
+		ECH:                 echOpts,
 	}
 	data.parseMuxQuery(q)
 	if data.Net == "" {
@@ -479,6 +505,10 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			aid = q.Get("aid")
 		}
 		sni := q.Get("peer")
+		echOpts, echErr := dialer.ParseECH(q)
+		if echErr != nil {
+			return nil, echErr
+		}
 		maxED, edHeader := dialer.ParseEarlyDataParams(q)
 		info = V2Ray{
 			ID:                  subMatch[1],
@@ -494,6 +524,7 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
 			MaxEarlyData:        FlexibleInt(maxED),
 			EarlyDataHeaderName: edHeader,
+			ECH:                 echOpts,
 		}
 		info.parseMuxQuery(q)
 		if info.Net == "websocket" {
@@ -503,6 +534,11 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 		err = json.Unmarshal([]byte(raw), &info)
 		if err != nil {
 			return
+		}
+		if info.ECH.IsEnabled() {
+			if _, echErr := ech.NewState(info.ECH); echErr != nil {
+				return nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, echErr)
+			}
 		}
 	}
 	// correct the wrong vmess as much as possible
@@ -577,6 +613,10 @@ func (s *V2Ray) ExportToURL() string {
 			if s.AllowInsecure {
 				common.SetValue(&query, "allowInsecure", "1")
 			}
+			dialer.ExportECH(&query, s.ECH)
+		} else if strings.EqualFold(s.Net, "grpc") {
+			// gRPC always enables TLS even when security is omitted.
+			dialer.ExportECH(&query, s.ECH)
 		}
 		if s.Mux && !s.Smux {
 			common.SetValue(&query, "mux", "1")

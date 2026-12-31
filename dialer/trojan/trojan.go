@@ -10,6 +10,7 @@ import (
 	"github.com/daeuniverse/outbound/transport/tls"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -24,18 +25,19 @@ func init() {
 }
 
 type Trojan struct {
-	Name          string `json:"name"`
-	Server        string `json:"server"`
-	Port          int    `json:"port"`
-	Password      string `json:"password"`
-	Sni           string `json:"sni"`
-	Type          string `json:"type"`
-	Encryption    string `json:"encryption"`
-	Host          string `json:"host"`
-	Path          string `json:"path"`
-	ServiceName   string `json:"serviceName"`
-	AllowInsecure bool   `json:"allowInsecure"`
-	Protocol      string `json:"protocol"`
+	Name          string      `json:"name"`
+	Server        string      `json:"server"`
+	Port          int         `json:"port"`
+	Password      string      `json:"password"`
+	Sni           string      `json:"sni"`
+	Type          string      `json:"type"`
+	Encryption    string      `json:"encryption"`
+	Host          string      `json:"host"`
+	Path          string      `json:"path"`
+	ServiceName   string      `json:"serviceName"`
+	AllowInsecure bool        `json:"allowInsecure"`
+	Protocol      string      `json:"protocol"`
+	ECH           ech.Options `json:"ech,omitzero"`
 }
 
 func NewTrojan(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -55,6 +57,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	if option == nil {
 		option = &dialer.ExtraOption{}
 	}
+	echOpts := dialer.ResolveECH(s.ECH, option)
 	var err error
 	if s.Type != "grpc" { // grpc contains tls
 		var alpn string
@@ -66,6 +69,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			Sni:           s.Sni,
 			Alpn:          alpn,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
+			ECH:           echOpts,
 		}
 		if parentDialer, err = tlsConfig.Dialer(option, parentDialer); err != nil {
 			return nil, err
@@ -102,6 +106,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			ServerName:    s.Sni,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 			UserAgent:     tls.FingerprintUserAgent(option.UtlsImitate),
+			ECH:           echOpts,
 		}
 	case "httpupgrade":
 		u := url.URL{
@@ -158,6 +163,10 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 	if err != nil {
 		return nil, dialer.InvalidParameterErr
 	}
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	data = &Trojan{
 		Name:          t.Fragment,
 		Server:        t.Hostname(),
@@ -166,6 +175,7 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		Sni:           sni,
 		AllowInsecure: allowInsecure,
 		Protocol:      "trojan",
+		ECH:           echOpts,
 	}
 	if q.Get("type") != "" {
 		t.Scheme = "trojan-go"
@@ -196,6 +206,7 @@ func (t *Trojan) ExportToURL() string {
 		q.Set("allowInsecure", "1")
 	}
 	common.SetValue(&q, "sni", t.Sni)
+	dialer.ExportECH(&q, t.ECH)
 
 	if t.Protocol == "trojan-go" {
 		u.Scheme = "trojan-go"

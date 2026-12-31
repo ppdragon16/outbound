@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/http"
@@ -18,14 +19,15 @@ func init() {
 }
 
 type HTTP struct {
-	Name          string `json:"name"`
-	Server        string `json:"server"`
-	Port          int    `json:"port"`
-	Username      string `json:"username"`
-	Password      string `json:"password"`
-	SNI           string `json:"sni"`
-	Protocol      string `json:"protocol"`
-	AllowInsecure bool   `json:"allowInsecure"`
+	Name          string      `json:"name"`
+	Server        string      `json:"server"`
+	Port          int         `json:"port"`
+	Username      string      `json:"username"`
+	Password      string      `json:"password"`
+	SNI           string      `json:"sni"`
+	Protocol      string      `json:"protocol"`
+	AllowInsecure bool        `json:"allowInsecure"`
+	ECH           ech.Options `json:"ech,omitzero"`
 }
 
 func NewHTTP(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -60,6 +62,10 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 		return nil, fmt.Errorf("error when parsing port: %w", err)
 	}
 	q := u.Query()
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	return &HTTP{
 		Name:          u.Fragment,
 		Server:        u.Hostname(),
@@ -69,6 +75,7 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 		SNI:           q.Get("sni"),
 		Protocol:      u.Scheme,
 		AllowInsecure: dialer.ParseAllowInsecure(q),
+		ECH:           echOpts,
 	}, nil
 }
 
@@ -90,6 +97,7 @@ func (s *HTTP) URL() url.URL {
 	if s.AllowInsecure || s.SNI != "" {
 		q.Set("allowInsecure", common.BoolToString(s.AllowInsecure))
 	}
+	dialer.ExportECH(&q, s.ECH)
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}

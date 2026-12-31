@@ -6,6 +6,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/oops"
@@ -43,6 +44,7 @@ type Config struct {
 	NextDialer      netproxy.Dialer
 	Auth            string
 	TLSConfig       utls.Config
+	ECH             *ech.State
 	QUICConfig      quic.Config
 	BandwidthConfig BandwidthConfig
 	UDPHopInterval  time.Duration

@@ -23,6 +23,7 @@ type ExtraOption struct {
 	BandwidthMaxRx      string
 	BandwidthRTT        time.Duration
 	UDPHopInterval      time.Duration
+	ECHDNS              string
 }
 
 type Property struct {

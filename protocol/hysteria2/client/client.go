@@ -12,6 +12,7 @@ import (
 	"github.com/daeuniverse/outbound/pkg/oops"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	outproto "github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/hysteria2/internal/protocol"
@@ -377,30 +378,32 @@ func (c *Client) connectSinglePort(ctx context.Context, addrs []net.Addr) (dialO
 // dialSinglePortAddr performs one handshake on one non-port-hopping address.
 // On error it closes its own pktConn before returning.
 func (c *Client) dialSinglePortAddr(ctx context.Context, addr net.Addr) (dialOutcome, error) {
-	attemptCtx, attemptCancel := context.WithTimeout(ctx, handshakeAttemptTimeout)
-	defer attemptCancel()
+	return ech.DialRetry(ctx, c.config.ECH, c.config.TLSConfig.ServerName, func(ctx context.Context, echList []byte) (dialOutcome, error) {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, handshakeAttemptTimeout)
+		defer attemptCancel()
 
-	pktConn, err := c.config.NextDialer.ListenPacket(attemptCtx, addr.String())
-	if err != nil {
-		return dialOutcome{}, err
-	}
-	if c.config.ObfsPassword != "" {
-		wrapped, werr := obfs.WrapPacketConnSalamander(pktConn, []byte(c.config.ObfsPassword))
-		if werr != nil {
-			pktConn.Close()
-			return dialOutcome{}, werr
+		pktConn, err := c.config.NextDialer.ListenPacket(attemptCtx, addr.String())
+		if err != nil {
+			return dialOutcome{}, err
 		}
-		pktConn = wrapped
-	}
+		if c.config.ObfsPassword != "" {
+			wrapped, werr := obfs.WrapPacketConnSalamander(pktConn, []byte(c.config.ObfsPassword))
+			if werr != nil {
+				pktConn.Close()
+				return dialOutcome{}, werr
+			}
+			pktConn = wrapped
+		}
 
-	hsStart := time.Now()
-	conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, addr)
-	if herr != nil {
-		pktConn.Close()
-		return dialOutcome{}, herr
-	}
+		hsStart := time.Now()
+		conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, addr, echList)
+		if herr != nil {
+			pktConn.Close()
+			return dialOutcome{}, herr
+		}
 
-	return dialOutcome{pktConn: pktConn, conn: conn, resp: resp, hsDuration: time.Since(hsStart)}, nil
+		return dialOutcome{pktConn: pktConn, conn: conn, resp: resp, hsDuration: time.Since(hsStart)}, nil
+	})
 }
 
 // connectPortHopping races the port-hopping handshake across all candidate
@@ -432,9 +435,19 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 		return c.config.NextDialer.DialContext(context.Background(), "udp", addr.String())
 	}
 
+	var echList []byte
+	if c.config.ECH != nil {
+		var err error
+		echList, err = c.config.ECH.Resolve(ctx, c.config.TLSConfig.ServerName)
+		if err != nil {
+			return dialOutcome{}, err
+		}
+	}
+	echRetried := false
+
 	var pktConn net.PacketConn
 	var lastErr error
-	for range handshakeMaxAttempts {
+	for attempt := 0; attempt < handshakeMaxAttempts; attempt++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if lastErr == nil {
 				lastErr = ctxErr
@@ -474,12 +487,22 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 		}
 
 		hsStart := time.Now()
-		conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, udpHopAddr)
+		conn, resp, herr := c.tryHandshake(attemptCtx, pktConn, udpHopAddr, echList)
 		attemptCancel()
 		if herr != nil {
 			lastErr = herr
 			pktConn.Close()
 			pktConn = nil
+			if retryList, ok := c.config.ECH.HandleRejection(c.config.TLSConfig.ServerName, herr); ok {
+				if echRetried {
+					break
+				}
+				echRetried = true
+				echList = retryList
+				if attempt == handshakeMaxAttempts-1 {
+					attempt--
+				}
+			}
 			continue
 		}
 
@@ -513,7 +536,7 @@ func (c *Client) dialPortHoppingAddr(ctx context.Context, udpHopAddr *udphop.UDP
 // `established` instead, because a return statement assigns the named results
 // (nil on every failure path) *before* the deferred cleanup runs, which would
 // hide the handle exactly when it is needed.
-func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remoteAddr net.Addr) (_ quic.EarlyConnection, resp *http.Response, err error) {
+func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remoteAddr net.Addr, echList []byte) (_ quic.EarlyConnection, resp *http.Response, err error) {
 	var (
 		estMu       sync.Mutex
 		established quic.EarlyConnection
@@ -572,6 +595,10 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 
 			if len(c.config.TLSConfig.NextProtos) > 0 {
 				tlsCfg.NextProtos = c.config.TLSConfig.NextProtos
+			}
+			if len(echList) > 0 {
+				tlsCfg = tlsCfg.Clone()
+				ech.ApplyUTLS(tlsCfg, echList)
 			}
 			qc, derr := quic.DialEarly(dctx, pktConn, remoteAddr, tlsCfg, cfg)
 			if derr != nil {

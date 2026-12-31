@@ -16,6 +16,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/bandwidth"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -44,6 +45,7 @@ type Juicity struct {
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
 	QuicV2   bool
 	Protocol string
+	ECH      ech.Options
 }
 
 func NewJuicity(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -103,6 +105,7 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 		User:              s.User,
 		Password:          s.Password,
 		Flags:             flags,
+		ECH:               dialer.ResolveECH(s.ECH, option),
 	}); err != nil {
 		return nil, err
 	}
@@ -158,6 +161,10 @@ func ParseJuicityURL(u string) (data *Juicity, err error) {
 	if err != nil {
 		return nil, err
 	}
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	password, _ := t.User.Password()
 	data = &Juicity{
 		Name:                  t.Fragment,
@@ -174,6 +181,7 @@ func ParseJuicityURL(u string) (data *Juicity, err error) {
 		MaxRx:                 maxRx,
 		RTT:                   rtt,
 		Protocol:              "juicity",
+		ECH:                   echOpts,
 	}
 	return data, nil
 }
@@ -204,6 +212,7 @@ func (t *Juicity) ExportToURL() string {
 	if t.QuicV2 {
 		common.SetValue(&q, "quic_version", "2")
 	}
+	dialer.ExportECH(&q, t.ECH)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

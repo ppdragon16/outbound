@@ -9,6 +9,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -24,6 +25,7 @@ type Tls struct {
 
 	tlsConfig *utls.Config
 	utlsID    *utls.ClientHelloID
+	ech       *ech.State
 }
 
 type TLSConfig struct {
@@ -31,8 +33,8 @@ type TLSConfig struct {
 	Sni            string
 	Alpn           string
 	PassthroughUdp bool
-
-	AllowInsecure bool
+	AllowInsecure  bool
+	ECH            ech.Options
 }
 
 // NewTls returns a Tls infra.
@@ -71,6 +73,9 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 	if t.fragment, err = ParseFragmentConfig(true, option); err != nil {
 		return nil, err
 	}
+	if t.ech, err = ech.NewState(dialer.ResolveECH(s.ECH, option)); err != nil {
+		return nil, err
+	}
 	if option.TlsImplementation == "utls" {
 		utlsID, err := nameToUtlsClientHelloID(option.UtlsImitate)
 		if err != nil {
@@ -91,45 +96,59 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 	switch network {
 	case "tcp":
 		hsStart := time.Now()
-		rc, err := s.ParentDialer.DialContext(ctx, network, s.addr)
-		if err != nil {
-			return nil, fmt.Errorf("[Tls]: dial to %s: %w", s.addr, err)
-		}
-
-		rc = s.fragment.Wrap(rc)
-
-		// The TLS conn wraps the underlay directly, so each record leaves as
-		// its own underlying write: that pacing is the camouflage contract of
-		// every TLS-emitting transport. A record coalescer folds a write burst
-		// into one giant socket write, a pattern no browser produces, and
-		// production filters were observed (2026-10) blackholing exactly those
-		// large-response flows while small ones passed.
-		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-		var tlsConn interface {
-			net.Conn
-			HandshakeContext(context.Context) error
-		}
-
-		switch s.tlsImplentation {
-		case "tls":
-			tlsConn = utls.Client(rc, s.tlsConfig)
-
-		case "utls":
-			uConn, err := NewUClient(rc, s.tlsConfig.Clone(), *s.utlsID)
+		tlsConn, err := ech.DialRetry(ctx, s.ech, s.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (net.Conn, error) {
+			rc, err := s.ParentDialer.DialContext(ctx, network, s.addr)
 			if err != nil {
+				return nil, fmt.Errorf("[Tls]: dial to %s: %w", s.addr, err)
+			}
+			rc = s.fragment.Wrap(rc)
+
+			// The TLS conn wraps the underlay directly, so each record leaves as
+			// its own underlying write: that pacing is the camouflage contract of
+			// every TLS-emitting transport. A record coalescer folds a write burst
+			// into one giant socket write, a pattern no browser produces, and
+			// production filters were observed (2026-10) blackholing exactly those
+			// large-response flows while small ones passed.
+			// (Revert of koutbound e3596a5, matching koutbound 131419a.)
+			var hc interface {
+				net.Conn
+				HandshakeContext(context.Context) error
+			}
+
+			switch s.tlsImplentation {
+			case "tls":
+				cfg := s.tlsConfig
+				if len(echList) > 0 {
+					cfg = cfg.Clone()
+					ech.ApplyUTLS(cfg, echList)
+				}
+				hc = utls.Client(rc, cfg)
+
+			case "utls":
+				cfg := s.tlsConfig.Clone()
+				if len(echList) > 0 {
+					ech.ApplyUTLS(cfg, echList)
+				}
+				uConn, err := NewUClient(rc, cfg, *s.utlsID)
+				if err != nil {
+					rc.Close()
+					return nil, err
+				}
+				hc = uConn
+
+			default:
+				rc.Close()
+				return nil, fmt.Errorf("unknown tls implementation: %v", s.tlsImplentation)
+			}
+
+			if err := hc.HandshakeContext(ctx); err != nil {
+				hc.Close()
 				rc.Close()
 				return nil, err
 			}
-			tlsConn = uConn
-
-		default:
-			rc.Close()
-			return nil, fmt.Errorf("unknown tls implementation: %v", s.tlsImplentation)
-		}
-
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			tlsConn.Close()
-			rc.Close()
+			return hc, nil
+		})
+		if err != nil {
 			return nil, err
 		}
 		protocol.ReportHandshake(s.addr, time.Since(hsStart))

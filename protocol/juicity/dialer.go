@@ -11,6 +11,7 @@ import (
 	"time"
 
 	C "github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -68,6 +69,10 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	if reservedStreamsCapability > 5 {
 		reservedStreamsCapability = 5
 	}
+	echState, err := ech.NewState(header.ECH)
+	if err != nil {
+		return nil, err
+	}
 	// Pre-resolve proxy addresses (IPv4-first) to seed the candidate cache;
 	// the cache re-resolves when stale or after a failed connect and races
 	// the QUIC handshake across the candidates.
@@ -111,6 +116,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 			ClientOption: &ClientOption{
 				ProxyAddress: header.ProxyAddress,
 				TlsConfig:    header.TlsConfig,
+				ECH:          echState,
 				QuicConfig: &quic.Config{
 					InitialStreamReceiveWindow:     win.InitialStream,
 					MaxStreamReceiveWindow:         win.MaxStream,

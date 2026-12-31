@@ -12,6 +12,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/bandwidth"
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -50,6 +51,7 @@ type Tuic struct {
 	Protocol      string
 	UdpRelayMode  string
 	UDPOverStream bool
+	ECH           ech.Options
 }
 
 func NewTuic(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -101,6 +103,7 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 		User:     s.User,
 		Password: s.Password,
 		Flags:    flags,
+		ECH:      dialer.ResolveECH(s.ECH, option),
 	}); err != nil {
 		return nil, err
 	}
@@ -144,6 +147,10 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 	if err != nil {
 		return nil, err
 	}
+	echOpts, err := dialer.ParseECH(q)
+	if err != nil {
+		return nil, err
+	}
 	password, _ := t.User.Password()
 	data = &Tuic{
 		Name:              t.Fragment,
@@ -164,6 +171,7 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 		UdpRelayMode:      strings.ToLower(q.Get("udp_relay_mode")),
 		UDPOverStream:     dialer.ParseBoolQuery(q, "udp_over_stream", "udp-over-stream", "uos"),
 		Protocol:          "tuic",
+		ECH:               echOpts,
 	}
 	return data, nil
 }
@@ -210,6 +218,7 @@ func (t *Tuic) ExportToURL() string {
 	if t.ZeroRTT {
 		common.SetValue(&q, "zero_rtt", "1")
 	}
+	dialer.ExportECH(&q, t.ECH)
 
 	u.RawQuery = q.Encode()
 	return u.String()

@@ -5,6 +5,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 )
@@ -38,26 +39,30 @@ type interfaceWrapDialer struct{ netproxy.Dialer }
 func TestGrpcCCKeyIsolatesParentDialers(t *testing.T) {
 	d1 := &stubParentDialer{id: "a"}
 	d2 := &stubParentDialer{id: "b"}
-	k1, ok1 := grpcCCKey(d1, "1.2.3.4:443", "example.com", false, "ua")
-	k2, ok2 := grpcCCKey(d2, "1.2.3.4:443", "example.com", false, "ua")
+	k1, ok1 := grpcCCKey(d1, "1.2.3.4:443", "example.com", false, "ua", ech.Options{})
+	k2, ok2 := grpcCCKey(d2, "1.2.3.4:443", "example.com", false, "ua", ech.Options{})
 	if !ok1 || !ok2 {
 		t.Fatalf("expected comparable keys for pointer dialers: ok1=%v ok2=%v", ok1, ok2)
 	}
 	if k1 == k2 {
 		t.Fatalf("expected distinct cache keys for distinct ParentDialers: %+v vs %+v", k1, k2)
 	}
-	k1Again, ok1Again := grpcCCKey(d1, "1.2.3.4:443", "example.com", false, "ua")
+	k1Again, ok1Again := grpcCCKey(d1, "1.2.3.4:443", "example.com", false, "ua", ech.Options{})
 	if !ok1Again || k1 != k1Again {
 		t.Fatal("same ParentDialer must produce identical cache key")
+	}
+	k1ECH, ok1ECH := grpcCCKey(d1, "1.2.3.4:443", "example.com", false, "ua", ech.Options{Enabled: true})
+	if !ok1ECH || k1 == k1ECH {
+		t.Fatal("distinct ECH options must produce distinct cache keys")
 	}
 
 	// Non-comparable dialers (including interface-bearing structs whose dynamic
 	// value is non-comparable) must report ok == false rather than panicking on
 	// map lookup or colliding via %p.
-	if _, ok := grpcCCKey(nonComparableValDialer{fn: func() {}}, "1.2.3.4:443", "example.com", false, "ua"); ok {
+	if _, ok := grpcCCKey(nonComparableValDialer{fn: func() {}}, "1.2.3.4:443", "example.com", false, "ua", ech.Options{}); ok {
 		t.Fatal("expected nonComparableValDialer to be marked non-cacheable")
 	}
-	if _, ok := grpcCCKey(interfaceWrapDialer{Dialer: nonComparableValDialer{fn: func() {}}}, "1.2.3.4:443", "example.com", false, "ua"); ok {
+	if _, ok := grpcCCKey(interfaceWrapDialer{Dialer: nonComparableValDialer{fn: func() {}}}, "1.2.3.4:443", "example.com", false, "ua", ech.Options{}); ok {
 		t.Fatal("expected interfaceWrapDialer holding non-comparable value to be marked non-cacheable")
 	}
 }
