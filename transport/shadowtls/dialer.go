@@ -5,11 +5,27 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	utls "github.com/refraction-networking/utls"
 )
+
+// WrapDialer parses versionStr (empty defaults to 2) and wraps parent in a
+// ShadowTLS v2/v3 dialer using cfg.
+func WrapDialer(parent netproxy.Dialer, addr, versionStr string, cfg Config) (*Dialer, error) {
+	version := 2
+	if versionStr != "" {
+		v, err := strconv.Atoi(versionStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
+		}
+		version = v
+	}
+	cfg.Version = version
+	return NewDialer(parent, addr, cfg)
+}
 
 // Dialer composes a ShadowTLS v2/v3 stream on top of the parent dialer.
 // Any net.Conn-speaking outbound (shadowsocks, vless, vmess, trojan, anytls, ...)

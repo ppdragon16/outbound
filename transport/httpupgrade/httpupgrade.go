@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
@@ -88,46 +89,36 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 	return NewDialerWithOption(s, d, nil)
 }
 
-func NewDialerWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Dialer, error) {
-	u, err := url.Parse(s)
-	if err != nil {
-		return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
-	}
-	query := u.Query()
+// Config carries structured parameters for NewFromConfig without URL encoding.
+type Config struct {
+	Host          string
+	Path          string
+	HTTPS         bool
+	ServerName    string
+	AllowInsecure bool
+	ECH           ech.Options
+}
 
-	path := query.Get("path")
+// NewFromConfig constructs an HTTPUpgrade dialer directly from structured config.
+func NewFromConfig(cfg Config, d netproxy.Dialer, option *dialer.ExtraOption) (*Dialer, error) {
+	path := cfg.Path
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-
-	host := query.Get("host")
-	if host == "" {
-		host = u.Hostname()
-	}
-
 	t := &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: d,
 		},
-		host: host,
+		host: cfg.Host,
 		path: path,
 	}
-
-	if u.Scheme == "https" {
-		serverName := query.Get("serverName")
-		if serverName == "" {
-			serverName = u.Hostname()
-		}
-		echOpts, err := dialer.ParseECH(query)
-		if err != nil {
-			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
-		}
+	if cfg.HTTPS {
 		tlsCfg := &transportTls.TLSConfig{
 			// Host left empty so DialContext forwards addr to ParentDialer.
-			Sni:           serverName,
+			Sni:           cfg.ServerName,
 			Alpn:          "http/1.1",
-			AllowInsecure: dialer.ParseAllowInsecure(query),
-			ECH:           echOpts,
+			AllowInsecure: cfg.AllowInsecure,
+			ECH:           cfg.ECH,
 		}
 		tlsDialer, err := tlsCfg.Dialer(option, d)
 		if err != nil {
@@ -135,8 +126,36 @@ func NewDialerWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption
 		}
 		t.ParentDialer = tlsDialer
 	}
-
 	return t, nil
+}
+
+func NewDialerWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Dialer, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
+	}
+	query := u.Query()
+	host := query.Get("host")
+	if host == "" {
+		host = u.Hostname()
+	}
+	cfg := Config{
+		Host:          host,
+		Path:          query.Get("path"),
+		HTTPS:         u.Scheme == "https",
+		AllowInsecure: dialer.ParseAllowInsecure(query),
+	}
+	if cfg.HTTPS {
+		cfg.ServerName = query.Get("serverName")
+		if cfg.ServerName == "" {
+			cfg.ServerName = u.Hostname()
+		}
+		cfg.ECH, err = dialer.ParseECH(query)
+		if err != nil {
+			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
+		}
+	}
+	return NewFromConfig(cfg, d, option)
 }
 
 func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {

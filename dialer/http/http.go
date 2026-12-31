@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -33,6 +34,9 @@ type HTTP struct {
 func NewHTTP(link string) (dialer.Dialer, *dialer.Property, error) {
 	s, err := ParseHTTPURL(link)
 	if err != nil {
+		if errors.Is(err, dialer.InvalidParameterErr) {
+			return nil, nil, err
+		}
 		return nil, nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, err)
 	}
 	return s, &dialer.Property{
@@ -45,8 +49,11 @@ func NewHTTP(link string) (dialer.Dialer, *dialer.Property, error) {
 
 func ParseHTTPURL(link string) (data *HTTP, err error) {
 	u, err := url.Parse(link)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("%w: unsupported scheme %q", dialer.InvalidParameterErr, u.Scheme)
 	}
 	pwd, _ := u.User.Password()
 	strPort := u.Port()
@@ -72,7 +79,7 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 		Port:          port,
 		Username:      u.User.Username(),
 		Password:      pwd,
-		SNI:           q.Get("sni"),
+		SNI:           dialer.FirstNonEmptyQuery(q, "peer", "sni"),
 		Protocol:      u.Scheme,
 		AllowInsecure: dialer.ParseAllowInsecure(q),
 		ECH:           echOpts,
@@ -80,8 +87,15 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 }
 
 func (s *HTTP) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
-	u := s.URL()
-	return http.NewHTTPProxy(&u, option, parentDialer)
+	return http.NewFromConfig(http.Config{
+		Addr:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+		HTTPS:         s.Protocol == "https",
+		SNI:           s.SNI,
+		AllowInsecure: s.AllowInsecure,
+		Username:      s.Username,
+		Password:      s.Password,
+		ECH:           s.ECH,
+	}, option, parentDialer)
 }
 
 func (s *HTTP) URL() url.URL {

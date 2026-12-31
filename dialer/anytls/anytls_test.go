@@ -76,3 +76,9 @@ func TestParseAnytlsURLFingerprintAndDialer(t *testing.T) {
 		t.Fatal("expected error for unknown fp")
 	}
 }
+
+func TestParseAnytlsURLEmptyHost(t *testing.T) {
+	if _, err := parseAnytlsURL("anytls://pass@/?sni=example.com"); err == nil {
+		t.Fatal("expected error for empty anytls host")
+	}
+}

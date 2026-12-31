@@ -62,6 +62,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 	if option == nil {
 		option = &dialer.ExtraOption{}
 	}
+	proxyAddr := net.JoinHostPort(s.Server, strconv.Itoa(s.Port))
 	var err error
 	switch s.Plugin.Name {
 	case "simple-obfs":
@@ -77,7 +78,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			StatelessDialer: protocol.StatelessDialer{
 				ParentDialer: parentDialer,
 			},
-			Addr:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+			Addr:     proxyAddr,
 			ObfsType: obfsType,
 			Host:     host,
 			Path:     s.Plugin.Opts.Path,
@@ -88,7 +89,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 		case "", "websocket":
 			if s.Plugin.Opts.Tls == "tls" {
 				tlsConfig := tls.TLSConfig{
-					Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+					Host:           proxyAddr,
 					Sni:            s.Plugin.Opts.Host,
 					Alpn:           "http/1.1",
 					AllowInsecure:  s.Plugin.Opts.AllowInsecure || option.AllowInsecure,
@@ -105,7 +106,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			}
 			wsConfig := ws.WsConfig{
 				Scheme:         "ws",
-				Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+				Host:           proxyAddr,
 				Path:           wsPath,
 				Hostname:       s.Plugin.Opts.Host,
 				PassthroughUdp: true,
@@ -118,7 +119,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 					StatelessDialer: protocol.StatelessDialer{
 						ParentDialer: parentDialer,
 					},
-					Addr:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+					Addr:           proxyAddr,
 					PassthroughUdp: true,
 				}
 			}
@@ -126,40 +127,19 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			return nil, fmt.Errorf("unsupported mode %v of plugin %v", s.Plugin.Opts.Obfs, s.Plugin.Name)
 		}
 	case "shadow-tls":
-		version := 2
-		if s.Plugin.Opts.Version != "" {
-			v, err := strconv.Atoi(s.Plugin.Opts.Version)
-			if err != nil {
-				return nil, fmt.Errorf("parse shadow-tls version: %w", err)
-			}
-			version = v
-		}
 		sni := s.Plugin.Opts.Host
 		if sni == "" {
 			sni = s.Server
-		}
-		fp := s.Plugin.Opts.Fingerprint
-		if fp == "" {
-			fp = option.UtlsImitate
-		}
-		var alpn []string
-		if s.Plugin.Opts.Alpn != "" {
-			for _, part := range strings.Split(s.Plugin.Opts.Alpn, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					alpn = append(alpn, p)
-				}
-			}
 		}
 		frag, err := tls.ParseFragmentConfig(true, option)
 		if err != nil {
 			return nil, err
 		}
-		parentDialer, err = shadowtls.NewDialer(parentDialer, net.JoinHostPort(s.Server, strconv.Itoa(s.Port)), shadowtls.Config{
+		parentDialer, err = shadowtls.WrapDialer(parentDialer, proxyAddr, s.Plugin.Opts.Version, shadowtls.Config{
 			Password:       s.Plugin.Opts.Password,
-			Version:        version,
 			Sni:            sni,
-			Fingerprint:    fp,
-			ALPN:           alpn,
+			Fingerprint:    option.EffectiveFingerprint(s.Plugin.Opts.Fingerprint),
+			ALPN:           dialer.SplitCSV(s.Plugin.Opts.Alpn),
 			AllowInsecure:  s.Plugin.Opts.AllowInsecure || option.AllowInsecure,
 			StrictMode:     s.Plugin.Opts.Strict,
 			PassthroughUdp: true,
@@ -188,7 +168,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 		}
 	}
 	dialer, err := protocol.NewDialer(typeName, parentDialer, protocol.Header{
-		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+		ProxyAddress: proxyAddr,
 		Cipher:       s.Cipher,
 		Password:     s.Password,
 	})
@@ -362,18 +342,6 @@ func indexUnescaped(s string, sep byte) int {
 	return -1
 }
 
-func splitSip003(s string) []string {
-	var parts []string
-	for {
-		i := indexUnescaped(s, ';')
-		if i < 0 {
-			return append(parts, s)
-		}
-		parts = append(parts, s[:i])
-		s = s[i+1:]
-	}
-}
-
 func unescapeSip003(s string) string {
 	if !strings.ContainsRune(s, '\\') {
 		return s
@@ -397,7 +365,7 @@ func splitSip003KV(field string) (k, v string, hasEq bool) {
 }
 
 func escapeSip003(s string) string {
-	if !strings.ContainsAny(s, `\;=` ) {
+	if !strings.ContainsAny(s, `\;=`) {
 		return s
 	}
 	var b strings.Builder
@@ -414,12 +382,21 @@ func escapeSip003(s string) string {
 
 func ParseSip003Opts(opts string) Sip003Opts {
 	var sip003Opts Sip003Opts
-	fields := splitSip003(opts)
-	for i := range fields {
-		k, v, hasEq := splitSip003KV(fields[i])
+	for opts != "" {
+		var field string
+		if i := indexUnescaped(opts, ';'); i >= 0 {
+			field, opts = opts[:i], opts[i+1:]
+		} else {
+			field, opts = opts, ""
+		}
+		k, v, hasEq := splitSip003KV(field)
 		switch k {
 		case "tls":
-			sip003Opts.Tls = "tls"
+			if parseSip003Bool(v, hasEq) {
+				sip003Opts.Tls = "tls"
+			} else {
+				sip003Opts.Tls = ""
+			}
 		case "obfs", "mode":
 			sip003Opts.Obfs = v
 		case "obfs-path", "obfs-uri", "path":
@@ -479,53 +456,59 @@ func ParseSip003(plugin string) Sip003 {
 }
 
 func (s *Sip003) String() string {
+	var b strings.Builder
+	b.WriteString(escapeSip003(s.Name))
+	addKV := func(k, v string) {
+		b.WriteByte(';')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(escapeSip003(v))
+	}
 	if s.Name == "shadow-tls" {
-		list := []string{escapeSip003(s.Name)}
 		if s.Opts.Host != "" {
-			list = append(list, "host="+escapeSip003(s.Opts.Host))
+			addKV("host", s.Opts.Host)
 		}
 		if s.Opts.Password != "" {
-			list = append(list, "password="+escapeSip003(s.Opts.Password))
+			addKV("password", s.Opts.Password)
 		}
 		if s.Opts.Version != "" {
-			list = append(list, "version="+escapeSip003(s.Opts.Version))
+			addKV("version", s.Opts.Version)
 		}
 		if s.Opts.Fingerprint != "" {
-			list = append(list, "fp="+escapeSip003(s.Opts.Fingerprint))
+			addKV("fp", s.Opts.Fingerprint)
 		}
 		if s.Opts.Alpn != "" {
-			list = append(list, "alpn="+escapeSip003(s.Opts.Alpn))
+			addKV("alpn", s.Opts.Alpn)
 		}
 		if s.Opts.Strict {
-			list = append(list, "strict=1")
+			b.WriteString(";strict=1")
 		}
 		if s.Opts.AllowInsecure {
-			list = append(list, "allowInsecure=1")
+			b.WriteString(";allowInsecure=1")
 		}
-		return strings.Join(list, ";")
+		return b.String()
 	}
-	list := []string{escapeSip003(s.Name)}
 	if s.Opts.Obfs != "" {
-		list = append(list, "obfs="+escapeSip003(s.Opts.Obfs))
+		addKV("obfs", s.Opts.Obfs)
 	}
 	if s.Opts.Host != "" {
-		list = append(list, "obfs-host="+escapeSip003(s.Opts.Host))
+		addKV("obfs-host", s.Opts.Host)
 	}
 	if s.Opts.Path != "" {
-		list = append(list, "obfs-uri="+escapeSip003(s.Opts.Path))
+		addKV("obfs-uri", s.Opts.Path)
 	}
 	if s.Opts.Tls != "" {
 		// Parsed as "tls" (a bare option); without this the round trip through
 		// String() dropped it and the exported link lost TLS.
-		list = append(list, "tls")
+		b.WriteString(";tls")
 	}
 	if s.Opts.AllowInsecure {
-		list = append(list, "allowInsecure=1")
+		b.WriteString(";allowInsecure=1")
 	}
 	if s.Opts.NoMux {
-		list = append(list, "mux=0")
+		b.WriteString(";mux=0")
 	}
-	return strings.Join(list, ";")
+	return b.String()
 }
 
 func (s *Shadowsocks) ExportToURL() string {

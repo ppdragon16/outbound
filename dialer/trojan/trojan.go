@@ -71,18 +71,13 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		option = &dialer.ExtraOption{}
 	}
 	echOpts := dialer.ResolveECH(s.ECH, option)
+	proxyAddr := net.JoinHostPort(s.Server, strconv.Itoa(s.Port))
+	typ := strings.ToLower(s.Type)
 	var err error
 	isReality := strings.EqualFold(s.Security, "reality")
 	isNone := strings.EqualFold(s.Security, "none")
-	fp := s.Fingerprint
-	if fp == "" {
-		fp = option.UtlsImitate
-	}
+	fp := option.EffectiveFingerprint(s.Fingerprint)
 	if s.Stls != "" {
-		version, err := strconv.Atoi(s.Stls)
-		if err != nil {
-			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
-		}
 		stlsSni := s.StlsSni
 		if stlsSni == "" {
 			stlsSni = s.Sni
@@ -91,9 +86,8 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if err != nil {
 			return nil, err
 		}
-		if parentDialer, err = shadowtls.NewDialer(parentDialer, net.JoinHostPort(s.Server, strconv.Itoa(s.Port)), shadowtls.Config{
+		if parentDialer, err = shadowtls.WrapDialer(parentDialer, proxyAddr, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
-			Version:       version,
 			Sni:           stlsSni,
 			Fingerprint:   fp,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
@@ -102,63 +96,47 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		}); err != nil {
 			return nil, err
 		}
-		optNoFrag := *option
-		optNoFrag.TlsFragment = false
-		option = &optNoFrag
+		option = option.WithoutTLSFragment()
 	}
 	if isReality {
 		if fp == "" {
 			fp = "chrome"
 		}
 		alpn := s.Alpn
-		if alpn == "" && (s.Type == "ws" || s.Type == "httpupgrade") {
+		if alpn == "" && (typ == "ws" || typ == "httpupgrade") {
 			alpn = "http/1.1"
 		}
-		q := url.Values{
-			"sni": []string{s.Sni},
-			"fp":  []string{fp},
-			"sid": []string{s.ShortId},
-			"pbk": []string{s.PublicKey},
-			"spx": []string{s.SpiderX},
-		}
-		if alpn != "" {
-			q.Set("alpn", alpn)
-		}
-		u := url.URL{
-			Scheme:   "reality",
-			Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-			RawQuery: q.Encode(),
-		}
-		if parentDialer, err = tls.NewRealityWithOption(u.String(), parentDialer, option); err != nil {
+		if parentDialer, err = tls.NewRealityFromConfig(tls.RealityConfig{
+			Host:        s.Server,
+			ServerName:  s.Sni,
+			ALPN:        dialer.SplitCSV(alpn),
+			ShortID:     s.ShortId,
+			PublicKey:   s.PublicKey,
+			SpiderX:     s.SpiderX,
+			Fingerprint: fp,
+		}, parentDialer, option); err != nil {
 			return nil, err
 		}
 	} else if !isNone {
 		alpn := s.Alpn
-		if s.Type == "ws" || s.Type == "httpupgrade" {
+		if typ == "ws" || typ == "httpupgrade" {
 			alpn = "http/1.1"
-		} else if s.Type == "grpc" {
+		} else if typ == "grpc" {
 			alpn = "h2"
 		}
-		tlsOpt := option
-		if s.Fingerprint != "" {
-			optCopy := *option
-			optCopy.TlsImplementation = "utls"
-			optCopy.UtlsImitate = s.Fingerprint
-			tlsOpt = &optCopy
-		}
 		tlsConfig := tls.TLSConfig{
-			Host:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+			Host:          proxyAddr,
 			Sni:           s.Sni,
 			Alpn:          alpn,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 			ECH:           echOpts,
 		}
-		if parentDialer, err = tlsConfig.Dialer(tlsOpt, parentDialer); err != nil {
+		if parentDialer, err = tlsConfig.Dialer(option.WithFingerprint(s.Fingerprint), parentDialer); err != nil {
 			return nil, err
 		}
 	}
 	// "tls,ws,ss,trojanc"
-	switch s.Type {
+	switch typ {
 	case "ws":
 		host := s.Host
 		if host == "" {
@@ -172,7 +150,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		}
 		ws := &ws.WsConfig{
 			Scheme:        "ws",
-			Host:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+			Host:          proxyAddr,
 			Path:          s.Path,
 			Hostname:      host,
 			Sni:           s.Sni,
@@ -196,16 +174,14 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			TLSHandled:  true,
 		}
 	case "httpupgrade":
-		u := url.URL{
-			Scheme: "http",
-			Host:   net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-			RawQuery: url.Values{
-				"host": []string{s.Host},
-				"path": []string{s.Path},
-			}.Encode(),
+		host := s.Host
+		if host == "" {
+			host = s.Server
 		}
-
-		httpUpgradeDialer, err := httpupgrade.NewDialer(u.String(), parentDialer)
+		httpUpgradeDialer, err := httpupgrade.NewFromConfig(httpupgrade.Config{
+			Host: host,
+			Path: s.Path,
+		}, parentDialer, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +193,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			return nil, fmt.Errorf("invalid trojan ss encryption format: %q", s.Encryption)
 		}
 		if parentDialer, err = protocol.NewDialer("shadowsocks", parentDialer, protocol.Header{
-			ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+			ProxyAddress: proxyAddr,
 			Cipher:       fields[1],
 			Password:     fields[2],
 		}); err != nil {
@@ -225,7 +201,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		}
 	}
 	d, err := protocol.NewDialer("trojanc", parentDialer, protocol.Header{
-		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+		ProxyAddress: proxyAddr,
 		Password:     s.Password,
 	})
 	if err != nil {
@@ -265,6 +241,7 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 	if err != nil {
 		return nil, err
 	}
+	stls := dialer.ParseShadowTLS(q)
 	data = &Trojan{
 		Name:          t.Fragment,
 		Server:        t.Hostname(),
@@ -279,10 +256,10 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		PublicKey:     q.Get("pbk"),
 		ShortId:       q.Get("sid"),
 		SpiderX:       q.Get("spx"),
-		Stls:          q.Get("stls"),
-		StlsPass:      q.Get("stlspass"),
-		StlsSni:       q.Get("stlsni"),
-		StlsStrict:    dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict"),
+		Stls:          stls.Version,
+		StlsPass:      stls.Pass,
+		StlsSni:       stls.SNI,
+		StlsStrict:    stls.Strict,
 		Smux:          smuxOpts,
 		ECH:           echOpts,
 	}
@@ -323,16 +300,12 @@ func (t *Trojan) ExportToURL() string {
 	common.SetValue(&q, "pbk", t.PublicKey)
 	common.SetValue(&q, "sid", t.ShortId)
 	common.SetValue(&q, "spx", t.SpiderX)
-	if t.Stls != "" {
-		common.SetValue(&q, "stls", t.Stls)
-		common.SetValue(&q, "stlspass", t.StlsPass)
-		if t.StlsSni != "" && t.StlsSni != t.Sni {
-			common.SetValue(&q, "stlsni", t.StlsSni)
-		}
-		if t.StlsStrict {
-			q.Set("stlsstrict", "1")
-		}
-	}
+	dialer.ExportShadowTLS(&q, dialer.ShadowTLSOptions{
+		Version: t.Stls,
+		Pass:    t.StlsPass,
+		SNI:     t.StlsSni,
+		Strict:  t.StlsStrict,
+	}, t.Sni)
 	dialer.ExportSmux(&q, t.Smux)
 	dialer.ExportECH(&q, t.ECH)
 

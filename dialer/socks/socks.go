@@ -46,13 +46,10 @@ func NewSocks(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *Socks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
-	link := s.ExportToURL()
 	switch s.Protocol {
 	case "", "socks", "socks5":
-		d, err := socks5.NewSocks5Dialer(link, parentDialer) // Socks5 Proxy supports full-cone.
-		if err != nil {
-			return nil, err
-		}
+		var d netproxy.Dialer = socks5.New(parentDialer, net.JoinHostPort(s.Server, strconv.Itoa(s.Port)), s.Username, s.Password) // Socks5 Proxy supports full-cone.
+		var err error
 		if s.Smux.Enabled {
 			if d, err = smux.New(d, s.Smux); err != nil {
 				return nil, err

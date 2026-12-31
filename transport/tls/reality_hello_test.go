@@ -2,6 +2,7 @@ package tls
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -230,5 +231,20 @@ func TestPreStrippedHybridKeyShareSkipsMLKEM(t *testing.T) {
 		if ks := uConn.HandshakeState.State13.KeyShareKeys; ks == nil || ks.Ecdhe == nil || ks.Mlkem != nil {
 			t.Fatalf("%s/%s: unexpected KeyShareKeys=%+v", id.Client, id.Version, ks)
 		}
+	}
+}
+
+func TestNewRealityWithOptionNoDoubleUnescapeSPX(t *testing.T) {
+	// "%2520" decodes once in url.ParseQuery to "%20"; a second QueryUnescape
+	// would turn it into a literal space " ". "%2B" decodes once to "+"; a
+	// second QueryUnescape would turn "+" into a space " ".
+	pbk := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	u := "reality://1.2.3.4:443?sni=example.com&fp=chrome&pbk=" + pbk + "&spx=%2Fpath%2B1%2520x"
+	r, err := NewRealityWithOption(u, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRealityWithOption: %v", err)
+	}
+	if r.spiderX != "/path+1%20x" {
+		t.Fatalf("spiderX = %q, want %q (double-unescaped?)", r.spiderX, "/path+1%20x")
 	}
 }

@@ -119,17 +119,25 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 
 	if s.PinSHA256 != "" {
 		nHash := normalizeCertHash(s.PinSHA256)
+		var wantHash [sha256.Size]byte
+		raw, derr := hex.DecodeString(nHash)
+		validHex := derr == nil && len(raw) == sha256.Size
+		if validHex {
+			copy(wantHash[:], raw)
+		}
 		header.TlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if validHex {
+				for _, cert := range rawCerts {
+					if sha256.Sum256(cert) == wantHash {
+						return nil
+					}
+				}
+			}
 			certHashes := make([]string, 0, len(rawCerts))
 			for _, cert := range rawCerts {
 				hash := sha256.Sum256(cert)
-				hashHex := hex.EncodeToString(hash[:])
-				certHashes = append(certHashes, hashHex)
-				if hashHex == nHash {
-					return nil
-				}
+				certHashes = append(certHashes, hex.EncodeToString(hash[:]))
 			}
-			// No match
 			return fmt.Errorf("no matching certificate found, %s not in %v", nHash, certHashes)
 		}
 	}
@@ -205,18 +213,13 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 	if err != nil {
 		return nil, err
 	}
-	var maxTx, maxRx uint64
-	if v := q.Get("maxTx"); v != "" {
-		maxTx, err = bandwidth.Parse(v)
-		if err != nil {
-			return nil, dialer.InvalidParameterErr
-		}
+	maxTx, err := bandwidth.FromQuery(q, "maxTx")
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid maxTx: %v", dialer.InvalidParameterErr, err)
 	}
-	if v := q.Get("maxRx"); v != "" {
-		maxRx, err = bandwidth.Parse(v)
-		if err != nil {
-			return nil, dialer.InvalidParameterErr
-		}
+	maxRx, err := bandwidth.FromQuery(q, "maxRx")
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid maxRx: %v", dialer.InvalidParameterErr, err)
 	}
 	rtt, err := dialer.ParseRTT(q)
 	if err != nil {
@@ -243,7 +246,7 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		User:         u.User.Username(),
 		Server:       u.Host,
 		Insecure:     insecure,
-		Sni:          q.Get("sni"),
+		Sni:          dialer.FirstNonEmptyQuery(q, "peer", "sni"),
 		PinSHA256:    q.Get("pinSHA256"),
 		MaxTx:        maxTx,
 		MaxRx:        maxRx,

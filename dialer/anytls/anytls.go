@@ -73,11 +73,11 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := u.Query()
-	sni := q.Get("peer")
-	if len(sni) == 0 {
-		sni = q.Get("sni")
+	if u.Host == "" {
+		return nil, fmt.Errorf("%w: empty anytls host", dialer.InvalidParameterErr)
 	}
+	q := u.Query()
+	sni := dialer.FirstNonEmptyQuery(q, "peer", "sni")
 	explicitSNI := len(sni) > 0
 	if !explicitSNI {
 		// disable the SNI
@@ -125,6 +125,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		}
 	}
 
+	stls := dialer.ParseShadowTLS(q)
 	antls := &Anytls{
 		link:                     link,
 		Name:                     name,
@@ -138,10 +139,10 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		SessionAsConn:            sessionAsConn,
 		Fingerprint:              q.Get("fp"),
 		Security:                 q.Get("security"),
-		Stls:                     q.Get("stls"),
-		StlsPass:                 q.Get("stlspass"),
-		StlsSni:                  q.Get("stlsni"),
-		StlsStrict:               dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict"),
+		Stls:                     stls.Version,
+		StlsPass:                 stls.Pass,
+		StlsSni:                  stls.SNI,
+		StlsStrict:               stls.Strict,
 		ECH:                      echOpts,
 	}
 
@@ -149,19 +150,11 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 }
 
 func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
-	var tlsOpt dialer.ExtraOption
-	if option != nil {
-		tlsOpt = *option
-	}
-	if s.Fingerprint != "" {
-		tlsOpt.TlsImplementation = "utls"
-		tlsOpt.UtlsImitate = s.Fingerprint
+	tlsOpt := option.WithFingerprint(s.Fingerprint)
+	if tlsOpt == nil {
+		tlsOpt = &dialer.ExtraOption{}
 	}
 	if s.Stls != "" {
-		version, err := strconv.Atoi(s.Stls)
-		if err != nil {
-			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
-		}
 		stlsSni := s.StlsSni
 		if stlsSni == "" {
 			if s.Sni != "" && s.Sni != "127.0.0.1" {
@@ -170,26 +163,21 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				stlsSni = host
 			}
 		}
-		fp := s.Fingerprint
-		if fp == "" {
-			fp = tlsOpt.UtlsImitate
-		}
-		frag, err := tlsx.ParseFragmentConfig(true, &tlsOpt)
+		frag, err := tlsx.ParseFragmentConfig(true, tlsOpt)
 		if err != nil {
 			return nil, err
 		}
-		if parentDialer, err = shadowtls.NewDialer(parentDialer, s.Host, shadowtls.Config{
+		if parentDialer, err = shadowtls.WrapDialer(parentDialer, s.Host, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
-			Version:       version,
 			Sni:           stlsSni,
-			Fingerprint:   fp,
+			Fingerprint:   tlsOpt.EffectiveFingerprint(s.Fingerprint),
 			AllowInsecure: s.Insecure || tlsOpt.AllowInsecure,
 			StrictMode:    s.StlsStrict,
 			Fragment:      frag,
 		}); err != nil {
 			return nil, err
 		}
-		tlsOpt.TlsFragment = false
+		tlsOpt = tlsOpt.WithoutTLSFragment()
 	}
 	return protocol.NewDialer(
 		"anytls",
@@ -202,13 +190,13 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				IdleSessionTimeout:       s.IdleSessionTimeout,
 				MinIdleSession:           s.MinIdleSession,
 				SessionAsConn:            s.SessionAsConn,
-				TlsOption:                &tlsOpt,
+				TlsOption:                tlsOpt,
 				SkipTLS:                  strings.EqualFold(s.Security, "none"),
 			},
 			TlsConfig: &utls.Config{
 				ServerName:         s.Sni,
 				InsecureSkipVerify: s.Insecure || tlsOpt.AllowInsecure,
 			},
-			ECH: dialer.ResolveECH(s.ECH, &tlsOpt),
+			ECH: dialer.ResolveECH(s.ECH, tlsOpt),
 		})
 }

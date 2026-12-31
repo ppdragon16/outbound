@@ -88,6 +88,12 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 	if err != nil {
 		return nil, err
 	}
+	sni := s.Sni
+	insecure := s.AllowInsecure || option.AllowInsecure
+	if s.DisableSni {
+		sni = ""
+		insecure = true
+	}
 	if d, err = protocol.NewDialer("tuic", d, protocol.Header{
 		ProxyAddress:      net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		QuicRxBytesPerSec: rxBytesPerSec,
@@ -97,8 +103,8 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 		TlsConfig: &utls.Config{
 			NextProtos:         s.Alpn,
 			MinVersion:         utls.VersionTLS13,
-			ServerName:         s.Sni,
-			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
+			ServerName:         sni,
+			InsecureSkipVerify: insecure,
 		},
 		User:     s.User,
 		Password: s.Password,

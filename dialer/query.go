@@ -40,10 +40,8 @@ func ParseCWND(q url.Values) int {
 	return cwnd
 }
 
-// ParseALPN parses a comma-separated "alpn" query parameter, trimming whitespace
-// and dropping empty tokens.
-func ParseALPN(q url.Values) []string {
-	raw := q.Get("alpn")
+// SplitCSV splits raw on commas, trims whitespace, and drops empty tokens.
+func SplitCSV(raw string) []string {
 	if raw == "" {
 		return nil
 	}
@@ -58,6 +56,48 @@ func ParseALPN(q url.Values) []string {
 		return nil
 	}
 	return out
+}
+
+// ParseALPN parses a comma-separated "alpn" query parameter, trimming whitespace
+// and dropping empty tokens.
+func ParseALPN(q url.Values) []string {
+	return SplitCSV(q.Get("alpn"))
+}
+
+// ShadowTLSOptions holds ShadowTLS query parameters shared across URI dialers.
+type ShadowTLSOptions struct {
+	Version string
+	Pass    string
+	SNI     string
+	Strict  bool
+}
+
+// ParseShadowTLS parses stls / stlspass / stlsni / stlsstrict query parameters.
+func ParseShadowTLS(q url.Values) ShadowTLSOptions {
+	return ShadowTLSOptions{
+		Version: q.Get("stls"),
+		Pass:    q.Get("stlspass"),
+		SNI:     q.Get("stlsni"),
+		Strict:  ParseBoolQuery(q, "stlsstrict", "stls_strict"),
+	}
+}
+
+// ExportShadowTLS writes non-empty ShadowTLS options to q. When opts.SNI equals
+// primarySNI, stlsni is omitted to keep exported links concise.
+func ExportShadowTLS(q *url.Values, opts ShadowTLSOptions, primarySNI string) {
+	if opts.Version == "" {
+		return
+	}
+	q.Set("stls", opts.Version)
+	if opts.Pass != "" {
+		q.Set("stlspass", opts.Pass)
+	}
+	if opts.SNI != "" && opts.SNI != primarySNI {
+		q.Set("stlsni", opts.SNI)
+	}
+	if opts.Strict {
+		q.Set("stlsstrict", "1")
+	}
 }
 
 // FirstNonEmptyQuery returns the first non-empty query parameter value among keys.

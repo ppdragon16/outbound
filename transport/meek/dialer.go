@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
@@ -22,41 +21,35 @@ type Dialer struct {
 	tripper *httpTripperClient
 }
 
-func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
-	u, err := url.Parse(s)
-	if err != nil {
-		return nil, fmt.Errorf("NewMeek: %w", err)
-	}
+// Config carries structured parameters for NewFromConfig without URL encoding.
+type Config struct {
+	Host          string
+	URL           string
+	ALPN          []string
+	ServerName    string
+	AllowInsecure bool
+	ECH           ech.Options
+}
 
-	query := u.Query()
-	rawURL := query.Get("url")
-	if rawURL == "" {
+// NewFromConfig constructs a meek Dialer directly from structured config.
+func NewFromConfig(cfg Config, d netproxy.Dialer) (*Dialer, error) {
+	if cfg.URL == "" {
 		return nil, fmt.Errorf("NewMeek: url is empty")
 	}
-
-	meekUrl, err := url.Parse(rawURL)
+	meekUrl, err := url.Parse(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("NewMeek: %w", err)
 	}
 	if meekUrl.Scheme != "https" {
 		return nil, fmt.Errorf("NewMeek: unimplemented backdrop")
 	}
-
-	alpn := []string{"h2", "http/1.1"}
-	if qAlpn := query.Get("alpn"); qAlpn != "" {
-		var filtered []string
-		for _, tok := range strings.Split(qAlpn, ",") {
-			if tok = strings.TrimSpace(tok); tok != "" {
-				filtered = append(filtered, tok)
-			}
-		}
-		if len(filtered) > 0 {
-			alpn = filtered
-		}
+	alpn := cfg.ALPN
+	if len(alpn) == 0 {
+		alpn = []string{"h2", "http/1.1"}
 	}
-	serverName := query.Get("serverName")
+	serverName := cfg.ServerName
 	if serverName == "" {
-		uHost, mHost := u.Hostname(), meekUrl.Hostname()
+		uHost, mHost := cfg.Host, meekUrl.Hostname()
 		_, uIsIP := netip.ParseAddr(uHost)
 		_, mIsIP := netip.ParseAddr(mHost)
 		if uHost != "" && (uIsIP != nil || mHost == "" || mIsIP == nil) {
@@ -65,19 +58,14 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 			serverName = mHost
 		}
 	}
-
-	echOpts, err := dialer.ParseECH(query)
-	if err != nil {
-		return nil, fmt.Errorf("NewMeek: %w", err)
-	}
-	echState, err := ech.NewState(echOpts)
+	echState, err := ech.NewState(cfg.ECH)
 	if err != nil {
 		return nil, fmt.Errorf("NewMeek: %w", err)
 	}
 
 	tlsCfg := &tls.Config{
 		ServerName:         serverName,
-		InsecureSkipVerify: dialer.ParseAllowInsecure(query),
+		InsecureSkipVerify: cfg.AllowInsecure,
 		NextProtos:         alpn,
 	}
 	tr := &http.Transport{
@@ -131,11 +119,32 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 			ParentDialer: d,
 		},
 		tripper: &httpTripperClient{
-			url:          rawURL,
+			url:          cfg.URL,
 			parsedURL:    meekUrl,
 			roundTripper: tr,
 		},
 	}, nil
+}
+
+func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("NewMeek: %w", err)
+	}
+
+	query := u.Query()
+	echOpts, err := dialer.ParseECH(query)
+	if err != nil {
+		return nil, fmt.Errorf("NewMeek: %w", err)
+	}
+	return NewFromConfig(Config{
+		Host:          u.Hostname(),
+		URL:           query.Get("url"),
+		ALPN:          dialer.ParseALPN(query),
+		ServerName:    query.Get("serverName"),
+		AllowInsecure: dialer.ParseAllowInsecure(query),
+		ECH:           echOpts,
+	}, d)
 }
 
 var defaultClientConfig = &config{

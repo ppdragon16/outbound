@@ -339,39 +339,39 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	return NewRealityWithOption(s, d, nil)
 }
 
-func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Reality, error) {
-	u, err := url.Parse(s)
-	if err != nil {
-		return nil, fmt.Errorf("NewReality: %w", err)
-	}
+// RealityConfig carries structured parameters for NewRealityFromConfig.
+type RealityConfig struct {
+	Host        string
+	ServerName  string
+	ALPN        []string
+	ShortID     string
+	PublicKey   string
+	SpiderX     string
+	Fingerprint string
+}
 
+// NewRealityFromConfig constructs a REALITY dialer directly from structured
+// config without URL round-tripping.
+func NewRealityFromConfig(cfg RealityConfig, d netproxy.Dialer, option *dialer.ExtraOption) (*Reality, error) {
 	x := &Reality{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: d,
 		},
+		serverName: cfg.ServerName,
+		alpn:       cfg.ALPN,
+		spiderX:    cfg.SpiderX,
 	}
-
-	query := u.Query()
-	x.serverName = query.Get("sni")
-	if alpnStr := query.Get("alpn"); alpnStr != "" {
-		for part := range strings.SplitSeq(alpnStr, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				x.alpn = append(x.alpn, p)
-			}
-		}
-	}
-	if sidStr := query.Get("sid"); sidStr != "" {
+	if cfg.ShortID != "" {
 		// hex.Decode into a fixed-size array panics when the sid is longer
 		// than the array, so decode into a fresh slice and bound it first.
-		rawShortID, err := hex.DecodeString(sidStr)
+		rawShortID, err := hex.DecodeString(cfg.ShortID)
 		if err != nil || len(rawShortID) > len(x.shortId) {
 			return nil, fmt.Errorf("invalid reality sid")
 		}
 		copy(x.shortId[:], rawShortID)
 	}
-	_publicKey := query.Get("pbk")
 	const x25519ScalarSize = 32
-	rawPublicKey, err := base64.RawURLEncoding.DecodeString(_publicKey)
+	rawPublicKey, err := base64.RawURLEncoding.DecodeString(cfg.PublicKey)
 	if err != nil || len(rawPublicKey) != x25519ScalarSize {
 		return nil, fmt.Errorf("invalid reality pbk")
 	}
@@ -379,19 +379,16 @@ func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOptio
 	if err != nil {
 		return nil, fmt.Errorf("REALITY: publicKey == nil: %w", err)
 	}
-	x.spiderX, _ = url.QueryUnescape(query.Get("spx"))
-	_fingerprint := query.Get("fp")
-	if _fingerprint == "" && option != nil && option.UtlsImitate != "" {
-		_fingerprint = option.UtlsImitate
+	fp := cfg.Fingerprint
+	if fp == "" && option != nil && option.UtlsImitate != "" {
+		fp = option.UtlsImitate
 	}
-
 	if x.serverName == "" {
-		x.serverName = u.Hostname()
+		x.serverName = cfg.Host
 	} else if strings.ToLower(x.serverName) == "nosni" { // If ServerName is set to "nosni", we set it empty.
 		x.serverName = ""
 	}
-
-	x.fingerprint, err = nameToUtlsClientHelloID(_fingerprint)
+	x.fingerprint, err = nameToUtlsClientHelloID(fp)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get fingerprint: %w", err)
 	}
@@ -442,6 +439,27 @@ func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOptio
 	tmpU.RawQuery = q.Encode()
 	x.spiderX = tmpU.String()
 	return x, nil
+}
+
+func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Reality, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("NewReality: %w", err)
+	}
+	query := u.Query()
+	var alpn []string
+	if alpnStr := query.Get("alpn"); alpnStr != "" {
+		alpn = dialer.SplitCSV(alpnStr)
+	}
+	return NewRealityFromConfig(RealityConfig{
+		Host:        u.Hostname(),
+		ServerName:  query.Get("sni"),
+		ALPN:        alpn,
+		ShortID:     query.Get("sid"),
+		PublicKey:   query.Get("pbk"),
+		SpiderX:     query.Get("spx"),
+		Fingerprint: query.Get("fp"),
+	}, d, option)
 }
 
 func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {

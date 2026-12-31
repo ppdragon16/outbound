@@ -6,10 +6,10 @@
 package v2ray
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 )
 
 // FlexibleBool unmarshals a JSON value that may be a bool, a number
@@ -19,17 +19,30 @@ import (
 type FlexibleBool bool
 
 func (b *FlexibleBool) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	switch {
-	case s == "null":
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		*b = false
-	case s == "true":
-		*b = true
-	case s == "false":
-		*b = false
-	case len(s) >= 2 && s[0] == '"': // string
+		return nil
+	}
+	switch trimmed[0] {
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			*b = false
+			return nil
+		}
+	case 't':
+		if bytes.Equal(trimmed, []byte("true")) {
+			*b = true
+			return nil
+		}
+	case 'f':
+		if bytes.Equal(trimmed, []byte("false")) {
+			*b = false
+			return nil
+		}
+	case '"':
 		var str string
-		if err := json.Unmarshal(data, &str); err != nil {
+		if err := json.Unmarshal(trimmed, &str); err != nil {
 			return err
 		}
 		switch str {
@@ -38,13 +51,13 @@ func (b *FlexibleBool) UnmarshalJSON(data []byte) error {
 		default:
 			*b = true
 		}
-	default: // number
-		var f float64
-		if err := json.Unmarshal(data, &f); err != nil {
-			return fmt.Errorf("fuzzy bool: %v", err)
-		}
-		*b = FlexibleBool(f != 0)
+		return nil
 	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err != nil {
+		return fmt.Errorf("fuzzy bool: %v", err)
+	}
+	*b = FlexibleBool(f != 0)
 	return nil
 }
 
@@ -54,17 +67,30 @@ func (b *FlexibleBool) UnmarshalJSON(data []byte) error {
 type FlexibleInt int
 
 func (i *FlexibleInt) UnmarshalJSON(data []byte) error {
-	s := strings.TrimSpace(string(data))
-	switch {
-	case s == "null":
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		*i = 0
-	case s == "true":
-		*i = 1
-	case s == "false":
-		*i = 0
-	case len(s) >= 2 && s[0] == '"': // string
+		return nil
+	}
+	switch trimmed[0] {
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			*i = 0
+			return nil
+		}
+	case 't':
+		if bytes.Equal(trimmed, []byte("true")) {
+			*i = 1
+			return nil
+		}
+	case 'f':
+		if bytes.Equal(trimmed, []byte("false")) {
+			*i = 0
+			return nil
+		}
+	case '"':
 		var str string
-		if err := json.Unmarshal(data, &str); err != nil {
+		if err := json.Unmarshal(trimmed, &str); err != nil {
 			return err
 		}
 		if str == "" {
@@ -76,13 +102,13 @@ func (i *FlexibleInt) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("fuzzy int: invalid string %q", str)
 		}
 		*i = FlexibleInt(int(v))
-	default: // number (int or float)
-		var f float64
-		if err := json.Unmarshal(data, &f); err != nil {
-			return fmt.Errorf("fuzzy int: %v", err)
-		}
-		*i = FlexibleInt(int(f))
+		return nil
 	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err != nil {
+		return fmt.Errorf("fuzzy int: %v", err)
+	}
+	*i = FlexibleInt(int(f))
 	return nil
 }
 
@@ -92,31 +118,30 @@ func (i *FlexibleInt) UnmarshalJSON(data []byte) error {
 type FlexibleString string
 
 func (s *FlexibleString) UnmarshalJSON(data []byte) error {
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		*s = FlexibleString(str)
-		return nil
-	}
-	var n json.Number
-	if err := json.Unmarshal(data, &n); err == nil {
-		*s = FlexibleString(n.String())
-		return nil
-	}
-	if strings.TrimSpace(string(data)) == "null" {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		*s = ""
 		return nil
 	}
+	switch trimmed[0] {
+	case '"':
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = FlexibleString(str)
+		return nil
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			*s = ""
+			return nil
+		}
+	default:
+		var n json.Number
+		if err := json.Unmarshal(trimmed, &n); err == nil {
+			*s = FlexibleString(n.String())
+			return nil
+		}
+	}
 	return fmt.Errorf("fuzzy string: invalid value %s", data)
-}
-
-// parseFlexibleBool parses a boolean string, returning false on parse failure.
-func parseFlexibleBool(s string) FlexibleBool {
-	b, _ := strconv.ParseBool(s)
-	return FlexibleBool(b)
-}
-
-// parseFlexibleInt parses an integer string, returning 0 on parse failure.
-func parseFlexibleInt(s string) FlexibleInt {
-	n, _ := strconv.Atoi(s)
-	return FlexibleInt(n)
 }

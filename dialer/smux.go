@@ -168,7 +168,10 @@ func ParseSmux(q url.Values, allowMultiplexAlias bool) (SmuxOptions, error) {
 	if opts.BrutalUp != "" && opts.BrutalDown != "" && !smuxExplicitFalse && !brutalExplicitFalse {
 		opts.Brutal = true
 	}
-	if opts.Brutal && !smuxExplicitFalse {
+	if smuxExplicitFalse {
+		opts.Brutal = false
+	}
+	if opts.Brutal {
 		opts.Enabled = true
 		if upBPS < BrutalMinSpeedBPS || downBPS < BrutalMinSpeedBPS {
 			return SmuxOptions{}, fmt.Errorf("%w: smux brutal up/down bandwidth must be >= %d bytes/s", InvalidParameterErr, BrutalMinSpeedBPS)
@@ -203,11 +206,11 @@ func ExportSmux(q *url.Values, opts SmuxOptions) {
 	}
 	if opts.Brutal {
 		q.Set("smux_brutal", "1")
-	}
-	if opts.BrutalUp != "" {
-		q.Set("brutal_up", opts.BrutalUp)
-	}
-	if opts.BrutalDown != "" {
-		q.Set("brutal_down", opts.BrutalDown)
+		if opts.BrutalUp != "" {
+			q.Set("brutal_up", opts.BrutalUp)
+		}
+		if opts.BrutalDown != "" {
+			q.Set("brutal_down", opts.BrutalDown)
+		}
 	}
 }

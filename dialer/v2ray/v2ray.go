@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,8 +26,6 @@ import (
 	"github.com/daeuniverse/outbound/transport/ws"
 	"github.com/daeuniverse/outbound/transport/xhttp"
 )
-
-var vmessLegacyRe = regexp.MustCompile(`.*:(.+)@(.+):(\d+)`)
 
 func init() {
 	dialer.FromLinkRegister("vmess", NewV2Ray)
@@ -127,17 +124,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	}
 
 	security := strings.ToLower(strings.TrimSpace(s.TLS))
+	proxyAddr := net.JoinHostPort(s.Add, string(s.Port))
+	netType := strings.ToLower(s.Net)
 
 	// ShadowTLS v2/v3 is a middle layer: it wraps the raw tcp dialer so the
 	// whole transport stack (tls/ws/grpc/...) and the protocol ride inside
 	// its authenticated stream.
 	if s.Stls != "" {
-		if strings.ToLower(s.Net) != "tcp" {
+		if netType != "tcp" {
 			return nil, fmt.Errorf("shadow-tls only supports tcp transport, got %v", s.Net)
-		}
-		version, err := strconv.Atoi(s.Stls)
-		if err != nil {
-			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
 		}
 		sni := s.StlsSni
 		if sni == "" {
@@ -150,11 +145,10 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if err != nil {
 			return nil, err
 		}
-		d, err = shadowtls.NewDialer(d, net.JoinHostPort(s.Add, string(s.Port)), shadowtls.Config{
+		d, err = shadowtls.WrapDialer(d, proxyAddr, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
-			Version:       version,
 			Sni:           sni,
-			Fingerprint:   effectiveFP(s.Fingerprint, option),
+			Fingerprint:   option.EffectiveFingerprint(s.Fingerprint),
 			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 			StrictMode:    bool(s.StlsStrict),
 			Fragment:      frag,
@@ -162,22 +156,20 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if err != nil {
 			return nil, err
 		}
-		optNoFrag := *option
-		optNoFrag.TlsFragment = false
-		option = &optNoFrag
+		option = option.WithoutTLSFragment()
 	}
 
 	echOpts := dialer.ResolveECH(s.ECH, option)
 
-	switch strings.ToLower(s.Net) {
-	case "ws":
+	switch netType {
+	case "ws", "websocket":
 		scheme := "ws"
 		sni := s.SNI
 		if sni == "" {
 			sni = s.Host
 		}
 		var wsECH ech.Options
-		wsOpt := tlsOptionWithFingerprint(option, s.Fingerprint)
+		wsOpt := option.WithFingerprint(s.Fingerprint)
 		switch security {
 		case "reality":
 			alpn := s.Alpn
@@ -193,7 +185,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			wsOptCopy := *wsOpt
 			wsOptCopy.TlsFragment = false
 			wsOptCopy.TlsImplementation = "utls"
-			if fp := effectiveFP(s.Fingerprint, option); fp != "" {
+			if fp := option.EffectiveFingerprint(s.Fingerprint); fp != "" {
 				wsOptCopy.UtlsImitate = fp
 			} else {
 				wsOptCopy.UtlsImitate = "chrome"
@@ -205,7 +197,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 		wsConfig := &ws.WsConfig{
 			Scheme:              scheme,
-			Host:                net.JoinHostPort(s.Add, string(s.Port)),
+			Host:                proxyAddr,
 			Path:                s.Path,
 			Hostname:            s.Host,
 			Alpn:                s.Alpn,
@@ -229,13 +221,13 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 				d, err = s.buildRealityDialer(d, option, s.Alpn)
 			} else {
 				tlsConfig := &tls.TLSConfig{
-					Host:          net.JoinHostPort(s.Add, string(s.Port)),
+					Host:          proxyAddr,
 					Sni:           sni,
 					Alpn:          s.Alpn,
 					AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 					ECH:           echOpts,
 				}
-				d, err = tlsConfig.Dialer(tlsOptionWithFingerprint(option, s.Fingerprint), d)
+				d, err = tlsConfig.Dialer(option.WithFingerprint(s.Fingerprint), d)
 			}
 			if err != nil {
 				return nil, err
@@ -253,7 +245,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if serviceName == "" {
 			serviceName = "GunService"
 		}
-		fp := effectiveFP(s.Fingerprint, option)
+		fp := option.EffectiveFingerprint(s.Fingerprint)
 		if security == "reality" {
 			if fp == "" {
 				fp = "chrome"
@@ -265,13 +257,13 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		} else {
 			// Legacy behavior: gRPC always enables TLS even when security is omitted.
 			tlsConfig := &tls.TLSConfig{
-				Host:          net.JoinHostPort(s.Add, string(s.Port)),
+				Host:          proxyAddr,
 				Sni:           sni,
 				Alpn:          "h2",
 				AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 				ECH:           echOpts,
 			}
-			d, err = tlsConfig.Dialer(tlsOptionWithFingerprint(option, s.Fingerprint), d)
+			d, err = tlsConfig.Dialer(option.WithFingerprint(s.Fingerprint), d)
 			if err != nil {
 				return nil, err
 			}
@@ -288,74 +280,65 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if sni == "" {
 			sni = s.Add
 		}
-		scheme := "http"
 		httpOpt := option
-		q := url.Values{
-			"sni":           []string{sni},
-			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-			"host":          []string{s.Host},
-			"alpn":          []string{s.Alpn},
-			"transport":     []string{"1"},
+		cfg := http.Config{
+			Addr:          proxyAddr,
+			Transport:     true,
+			Host:          s.Host,
+			Path:          s.Path,
+			SNI:           sni,
+			ALPN:          s.Alpn,
+			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 		}
 		switch security {
 		case "reality":
-			scheme = "https"
+			cfg.HTTPS = true
+			cfg.TLSWrapped = true
 			d, err = s.buildRealityDialer(d, option, s.Alpn)
 			if err != nil {
 				return nil, err
 			}
-			q.Set("tlsWrapped", "1")
 		case "tls":
-			scheme = "https"
-			httpOpt = tlsOptionWithFingerprint(option, s.Fingerprint)
-			dialer.ExportECH(&q, echOpts)
+			cfg.HTTPS = true
+			httpOpt = option.WithFingerprint(s.Fingerprint)
+			cfg.ECH = echOpts
 		}
-		u := url.URL{
-			Scheme:   scheme,
-			Host:     net.JoinHostPort(s.Add, string(s.Port)),
-			Path:     s.Path,
-			RawQuery: q.Encode(),
-		}
-		d, err = http.NewHTTPProxy(&u, httpOpt, d)
+		d, err = http.NewFromConfig(cfg, httpOpt, d)
 		if err != nil {
 			return nil, err
 		}
 	case "meek":
-		if strings.HasPrefix(s.Path, "https://") && s.TLS != "tls" && s.TLS != "utls" {
+		if strings.HasPrefix(s.Path, "https://") && security != "tls" && security != "utls" {
 			return nil, fmt.Errorf("%w: meek: tls should be enabled", dialer.InvalidParameterErr)
 		}
-
-		q := url.Values{
-			"url":           []string{s.Path},
-			"alpn":          []string{s.Alpn},
-			"serverName":    []string{s.SNI},
-			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-		}
-		dialer.ExportECH(&q, echOpts)
-		u := url.URL{
-			Scheme:   "meek",
-			Host:     net.JoinHostPort(s.Add, string(s.Port)),
-			RawQuery: q.Encode(),
-		}
-
-		d, err = meek.NewDialer(u.String(), d)
+		d, err = meek.NewFromConfig(meek.Config{
+			Host:          s.Add,
+			URL:           s.Path,
+			ALPN:          dialer.SplitCSV(s.Alpn),
+			ServerName:    s.SNI,
+			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+			ECH:           echOpts,
+		}, d)
 		if err != nil {
 			return nil, err
 		}
 	case "httpupgrade":
-		scheme := "http"
 		var upgradeOpt *dialer.ExtraOption
 		sni := s.SNI
 		if sni == "" {
 			sni = s.Host
 		}
-		q := url.Values{
-			"host":          []string{s.Host},
-			"path":          []string{s.Path},
-			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-			"serverName":    []string{sni},
+		host := s.Host
+		if host == "" {
+			host = s.Add
 		}
-		upgradeFP := effectiveFP(s.Fingerprint, option)
+		cfg := httpupgrade.Config{
+			Host:          host,
+			Path:          s.Path,
+			ServerName:    sni,
+			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+		}
+		upgradeFP := option.EffectiveFingerprint(s.Fingerprint)
 		switch security {
 		case "reality":
 			alpn := s.Alpn
@@ -370,22 +353,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 				return nil, err
 			}
 		case "tls":
-			scheme = "https"
-			upgradeOpt = tlsOptionWithFingerprint(option, s.Fingerprint)
-			dialer.ExportECH(&q, echOpts)
+			cfg.HTTPS = true
+			upgradeOpt = option.WithFingerprint(s.Fingerprint)
+			cfg.ECH = echOpts
 		}
-		u := url.URL{
-			Scheme:   scheme,
-			Host:     net.JoinHostPort(s.Add, string(s.Port)),
-			RawQuery: q.Encode(),
-		}
-		d, err = httpupgrade.NewDialerWithOption(u.String(), d, upgradeOpt)
+		httpUpgradeDialer, err := httpupgrade.NewFromConfig(cfg, d, upgradeOpt)
 		if err != nil {
 			return nil, err
 		}
-		if httpUpgradeDialer, ok := d.(*httpupgrade.Dialer); ok {
-			d = httpUpgradeDialer.UseFingerprintName(upgradeFP)
-		}
+		d = httpUpgradeDialer.UseFingerprintName(upgradeFP)
 	case "xhttp", "splithttp":
 		d, err = s.buildXHTTPDialer(d, option, echOpts)
 		if err != nil {
@@ -417,7 +393,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 	}
 	if d, err = protocol.NewDialer(s.Protocol, d, protocol.Header{
-		ProxyAddress: net.JoinHostPort(s.Add, string(s.Port)),
+		ProxyAddress: proxyAddr,
 		Cipher:       getAutoCipher(),
 		Password:     s.ID,
 		Feature1:     s.Flow,
@@ -458,7 +434,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 		return &mux.Mux{
 			StatelessDialer: protocol.StatelessDialer{ParentDialer: d},
-			Addr:            net.JoinHostPort(s.Add, string(s.Port)),
+			Addr:            proxyAddr,
 			PassthroughUdp:  true,
 			Concurrency:     concurrency,
 			IdleTimeout:     time.Duration(idleTimeout) * time.Second,
@@ -468,7 +444,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 }
 
 func (s *V2Ray) parseMuxQuery(q url.Values) error {
-	s.Mux = parseFlexibleBool(q.Get("mux")) || parseFlexibleBool(q.Get("multiplex"))
+	s.Mux = FlexibleBool(dialer.ParseBoolQuery(q, "mux", "multiplex"))
 	opts, err := dialer.ParseSmux(q, false)
 	if err != nil {
 		return err
@@ -505,6 +481,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		return nil, err
 	}
 	maxED, edHeader := dialer.ParseEarlyDataParams(q)
+	stls := dialer.ParseShadowTLS(q)
 	data = &V2Ray{
 		Ps:                  u.Fragment,
 		Add:                 u.Hostname(),
@@ -513,7 +490,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		Net:                 q.Get("type"),
 		Type:                q.Get("headerType"),
 		Host:                q.Get("host"),
-		SNI:                 q.Get("sni"),
+		SNI:                 dialer.FirstNonEmptyQuery(q, "peer", "sni"),
 		Path:                q.Get("path"),
 		TLS:                 q.Get("security"),
 		Flow:                q.Get("flow"),
@@ -521,10 +498,10 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		PacketEncoding:      dialer.FirstNonEmptyQuery(q, "packet_encoding", "packetEncoding"),
 		MaxEarlyData:        FlexibleInt(maxED),
 		EarlyDataHeaderName: edHeader,
-		Stls:                q.Get("stls"),
-		StlsPass:            q.Get("stlspass"),
-		StlsSni:             q.Get("stlsni"),
-		StlsStrict:          FlexibleBool(dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict")),
+		Stls:                stls.Version,
+		StlsPass:            stls.Pass,
+		StlsSni:             stls.SNI,
+		StlsStrict:          FlexibleBool(stls.Strict),
 		Alpn:                q.Get("alpn"),
 		AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
 		Fingerprint:         q.Get("fp"),
@@ -588,39 +565,35 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			return
 		}
 		s, _, _ := strings.Cut(body, "?")
+		s, _, _ = strings.Cut(s, "#")
 		s, err = common.Base64StdDecode(s)
 		if err != nil {
 			s, _ = common.Base64UrlDecode(s)
 		}
-		subMatch := vmessLegacyRe.FindStringSubmatch(s)
-		if subMatch == nil {
+		legacyID, legacyAdd, legacyPort, okLegacy := parseVMessLegacy(s)
+		if !okLegacy {
 			err = fmt.Errorf("unrecognized vmess address")
 			return
 		}
 		q := u.Query()
-		ps := q.Get("remarks")
-		if ps == "" {
-			ps = q.Get("remark")
-		}
+		ps := dialer.FirstNonEmptyQuery(q, "remarks", "remark")
 		obfs := q.Get("obfs")
 		obfsParam := q.Get("obfsParam")
 		path := q.Get("path")
+		var host string
 		if obfs == "kcp" || obfs == "mkcp" {
-			m := make(map[string]string)
-			//cater to v2rayN definition
-			_ = json.Unmarshal([]byte(obfsParam), &m)
-			path = m["seed"]
-			obfsParam = ""
+			if obfsParam != "" {
+				path = jsonStringField([]byte(obfsParam), "seed")
+			}
+		} else if obfsParam != "" {
+			host = jsonStringField([]byte(obfsParam), "host")
 		}
-		aid := q.Get("alterId")
-		if aid == "" {
-			aid = q.Get("aid")
+		aid := dialer.FirstNonEmptyQuery(q, "alterId", "aid")
+		sni := dialer.FirstNonEmptyQuery(q, "peer", "sni")
+		tlsMode := ""
+		if q.Get("tls") == "1" {
+			tlsMode = "tls"
 		}
-		sni := q.Get("peer")
-		if sni == "" {
-			sni = q.Get("sni")
-		}
-		tlsMode := map[string]string{"1": "tls"}[q.Get("tls")]
 		isReality := strings.EqualFold(q.Get("security"), "reality") || strings.EqualFold(q.Get("tls"), "reality")
 		if isReality {
 			tlsMode = "reality"
@@ -630,17 +603,19 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			return nil, echErr
 		}
 		maxED, edHeader := dialer.ParseEarlyDataParams(q)
+		stls := dialer.ParseShadowTLS(q)
 		info = V2Ray{
-			ID:                  subMatch[1],
-			Add:                 subMatch[2],
-			Port:                FlexibleString(subMatch[3]),
+			ID:                  legacyID,
+			Add:                 legacyAdd,
+			Port:                FlexibleString(legacyPort),
 			Ps:                  ps,
-			Host:                jsonStringField([]byte(obfsParam), "host"),
+			Host:                host,
 			Path:                path,
 			Net:                 obfs,
 			Aid:                 FlexibleString(aid),
 			TLS:                 tlsMode,
 			SNI:                 sni,
+			Alpn:                q.Get("alpn"),
 			AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
 			MaxEarlyData:        FlexibleInt(maxED),
 			EarlyDataHeaderName: edHeader,
@@ -648,16 +623,15 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			Mode:                q.Get("mode"),
 			Extra:               q.Get("extra"),
 			Fingerprint:         q.Get("fp"),
-			Stls:                q.Get("stls"),
-			StlsPass:            q.Get("stlspass"),
-			StlsSni:             q.Get("stlsni"),
-			StlsStrict:          FlexibleBool(dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict")),
+			Stls:                stls.Version,
+			StlsPass:            stls.Pass,
+			StlsSni:             stls.SNI,
+			StlsStrict:          FlexibleBool(stls.Strict),
 		}
 		if isReality {
 			info.PublicKey = q.Get("pbk")
 			info.ShortId = q.Get("sid")
 			info.SpiderX = q.Get("spx")
-			info.Alpn = q.Get("alpn")
 		}
 		if err := info.parseMuxQuery(q); err != nil {
 			return nil, err
@@ -701,7 +675,7 @@ func (s *V2Ray) ExportToURL() string {
 		common.SetValue(&query, "type", s.Net)
 		common.SetValue(&query, "security", s.TLS)
 		switch strings.ToLower(s.Net) {
-		case "websocket", "ws", "http", "h2", "httpupgrade":
+		case "websocket", "ws", "http", "http2", "h2", "httpupgrade":
 			common.SetValue(&query, "path", s.Path)
 			common.SetValue(&query, "host", s.Host)
 		case "xhttp", "splithttp":
@@ -725,23 +699,19 @@ func (s *V2Ray) ExportToURL() string {
 		//TODO: QUIC
 		common.SetValue(&query, "encryption", s.Encryption)
 		common.SetValue(&query, "packet_encoding", s.PacketEncoding)
-		if strings.EqualFold(s.Net, "ws") {
+		if strings.EqualFold(s.Net, "ws") || strings.EqualFold(s.Net, "websocket") {
 			if s.MaxEarlyData > 0 {
 				common.SetValue(&query, "ed", strconv.Itoa(int(s.MaxEarlyData)))
 			}
 			common.SetValue(&query, "eh", s.EarlyDataHeaderName)
 		}
 		if s.Stls != "" {
-			common.SetValue(&query, "stls", s.Stls)
-			if s.StlsPass != "" {
-				common.SetValue(&query, "stlspass", s.StlsPass)
-			}
-			if s.StlsSni != "" && s.StlsSni != s.SNI {
-				common.SetValue(&query, "stlsni", s.StlsSni)
-			}
-			if s.StlsStrict {
-				common.SetValue(&query, "stlsstrict", "1")
-			}
+			dialer.ExportShadowTLS(&query, dialer.ShadowTLSOptions{
+				Version: s.Stls,
+				Pass:    s.StlsPass,
+				SNI:     s.StlsSni,
+				Strict:  bool(s.StlsStrict),
+			}, s.SNI)
 			if s.TLS == "none" {
 				common.SetValue(&query, "sni", s.SNI)
 				common.SetValue(&query, "fp", s.Fingerprint)
@@ -829,27 +799,34 @@ func jsonStringField(data []byte, key string) string {
 	return v
 }
 
-func effectiveFP(fp string, option *dialer.ExtraOption) string {
-	if fp != "" {
-		return fp
+func parseVMessLegacy(s string) (id, host, port string, ok bool) {
+	at := strings.LastIndexByte(s, '@')
+	if at < 0 {
+		return "", "", "", false
 	}
-	if option != nil {
-		return option.UtlsImitate
+	userInfo, hostPort := s[:at], s[at+1:]
+	colon := strings.IndexByte(userInfo, ':')
+	if colon < 0 || colon+1 >= len(userInfo) {
+		return "", "", "", false
 	}
-	return ""
-}
-
-func tlsOptionWithFingerprint(option *dialer.ExtraOption, fp string) *dialer.ExtraOption {
-	if fp == "" {
-		return option
+	id = userInfo[colon+1:]
+	portSep := strings.LastIndexByte(hostPort, ':')
+	if portSep <= 0 || portSep+1 >= len(hostPort) {
+		return "", "", "", false
 	}
-	var optCopy dialer.ExtraOption
-	if option != nil {
-		optCopy = *option
+	host, port = hostPort[:portSep], hostPort[portSep+1:]
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
-	optCopy.TlsImplementation = "utls"
-	optCopy.UtlsImitate = fp
-	return &optCopy
+	if host == "" {
+		return "", "", "", false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", "", "", false
+		}
+	}
+	return id, host, port, true
 }
 
 func (s *V2Ray) buildRealityDialer(parent netproxy.Dialer, option *dialer.ExtraOption, alpn string) (netproxy.Dialer, error) {
@@ -857,47 +834,23 @@ func (s *V2Ray) buildRealityDialer(parent netproxy.Dialer, option *dialer.ExtraO
 	if sni == "" {
 		sni = s.Host
 	}
-	fp := effectiveFP(s.Fingerprint, option)
+	fp := option.EffectiveFingerprint(s.Fingerprint)
 	if fp == "" {
 		fp = "chrome"
 	}
-	q := url.Values{
-		"sni": []string{sni},
-		"fp":  []string{fp},
-		"sid": []string{s.ShortId},
-		"pbk": []string{s.PublicKey},
-		"spx": []string{s.SpiderX},
-	}
-	if alpn != "" {
-		q.Set("alpn", alpn)
-	}
-	u := url.URL{
-		Scheme:   "reality",
-		Host:     net.JoinHostPort(s.Add, string(s.Port)),
-		RawQuery: q.Encode(),
-	}
-	return tls.NewRealityWithOption(u.String(), parent, option)
+	return tls.NewRealityFromConfig(tls.RealityConfig{
+		Host:        s.Add,
+		ServerName:  sni,
+		ALPN:        dialer.SplitCSV(alpn),
+		ShortID:     s.ShortId,
+		PublicKey:   s.PublicKey,
+		SpiderX:     s.SpiderX,
+		Fingerprint: fp,
+	}, parent, option)
 }
 
 func isXHTTPNet(netName string) bool {
 	return strings.EqualFold(netName, "xhttp") || strings.EqualFold(netName, "splithttp")
-}
-
-func splitCSVTrim(raw string) []string {
-	if raw == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := parts[:0]
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOption, echOpts ech.Options) (netproxy.Dialer, error) {
@@ -919,7 +872,7 @@ func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOpt
 		Path:          s.Path,
 		Security:      s.TLS,
 		SNI:           sni,
-		ALPN:          splitCSVTrim(s.Alpn),
+		ALPN:          dialer.SplitCSV(s.Alpn),
 		AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 		Fingerprint:   s.Fingerprint,
 		PublicKey:     s.PublicKey,

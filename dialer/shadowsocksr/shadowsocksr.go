@@ -83,14 +83,14 @@ func (s *ShadowsocksR) Dialer(option *dialer.ExtraOption, parentDialer netproxy.
 func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 	// parse attempts to parse ss:// links
 	parse := func(content string) (v ShadowsocksR, ok bool) {
-		arr := strings.Split(content, "/?")
-		if strings.Contains(content, ":") && len(arr) < 2 {
-			content += "/?remarks=&protoparam=&obfsparam="
-			arr = strings.Split(content, "/?")
-		} else if len(arr) != 2 {
-			return v, false
+		head, queryStr, hasQuery := strings.Cut(content, "/?")
+		if !hasQuery {
+			if !strings.Contains(content, ":") {
+				return v, false
+			}
+			head = content
 		}
-		pre := strings.Split(arr[0], ":")
+		pre := strings.Split(head, ":")
 		if len(pre) > 6 {
 			//if the length is more than 6, it means that the host contains the characters:,
 			//re-merge the first few groups into the host
@@ -99,9 +99,13 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 		} else if len(pre) < 6 {
 			return v, false
 		}
-		q, err := url.ParseQuery(arr[1])
-		if err != nil {
-			return v, false
+		var q url.Values
+		if queryStr != "" {
+			var err error
+			q, err = url.ParseQuery(queryStr)
+			if err != nil {
+				return v, false
+			}
 		}
 		pswd, _ := common.Base64UrlDecode(pre[5])
 		add := strings.TrimSuffix(strings.TrimPrefix(pre[0], "["), "]")
@@ -155,17 +159,24 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 
 func (s *ShadowsocksR) ExportToURL() string {
 	/* ssr://server:port:proto:method:obfs:URLBASE64(password)/?remarks=URLBASE64(remarks)&protoparam=URLBASE64(protoparam)&obfsparam=URLBASE64(obfsparam)) */
-	return fmt.Sprintf("ssr://%v", base64.RawURLEncoding.EncodeToString([]byte(
-		fmt.Sprintf(
-			"%v:%v:%v:%v:%v/?remarks=%v&protoparam=%v&obfsparam=%v",
-			net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-			s.Proto,
-			s.Cipher,
-			s.Obfs,
-			base64.RawURLEncoding.EncodeToString([]byte(s.Password)),
-			base64.RawURLEncoding.EncodeToString([]byte(s.Name)),
-			base64.RawURLEncoding.EncodeToString([]byte(s.ProtoParam)),
-			base64.RawURLEncoding.EncodeToString([]byte(s.ObfsParam)),
-		),
-	)))
+	buf := make([]byte, 0, 128+len(s.Password)+len(s.Name)+len(s.ProtoParam)+len(s.ObfsParam))
+	buf = append(buf, net.JoinHostPort(s.Server, strconv.Itoa(s.Port))...)
+	buf = append(buf, ':')
+	buf = append(buf, s.Proto...)
+	buf = append(buf, ':')
+	buf = append(buf, s.Cipher...)
+	buf = append(buf, ':')
+	buf = append(buf, s.Obfs...)
+	buf = append(buf, ':')
+	buf = base64.RawURLEncoding.AppendEncode(buf, []byte(s.Password))
+	buf = append(buf, "/?remarks="...)
+	buf = base64.RawURLEncoding.AppendEncode(buf, []byte(s.Name))
+	buf = append(buf, "&protoparam="...)
+	buf = base64.RawURLEncoding.AppendEncode(buf, []byte(s.ProtoParam))
+	buf = append(buf, "&obfsparam="...)
+	buf = base64.RawURLEncoding.AppendEncode(buf, []byte(s.ObfsParam))
+	out := make([]byte, 0, 6+base64.RawURLEncoding.EncodedLen(len(buf)))
+	out = append(out, "ssr://"...)
+	out = base64.RawURLEncoding.AppendEncode(out, buf)
+	return string(out)
 }

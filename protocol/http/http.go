@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/oops"
@@ -30,54 +31,97 @@ type HttpProxy struct {
 	basicAuth string
 }
 
-func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
-	q := u.Query()
+// Config carries structured settings for NewFromConfig without URL encoding.
+type Config struct {
+	Addr          string
+	HTTPS         bool
+	TLSWrapped    bool
+	Transport     bool
+	Host          string
+	Path          string
+	SNI           string
+	ALPN          string
+	AllowInsecure bool
+	Username      string
+	Password      string
+	ECH           ech.Options
+}
+
+// NewFromConfig constructs an HttpProxy directly from structured config.
+func NewFromConfig(cfg Config, option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
 	s := &HttpProxy{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: parentDialer,
 		},
-		Addr: u.Host,
-		Path: u.Path,
-		Host: q.Get("host"),
+		Addr:      cfg.Addr,
+		Path:      cfg.Path,
+		Host:      cfg.Host,
+		transport: cfg.Transport,
 	}
 	if !strings.HasPrefix(s.Path, "/") {
 		s.Path = "/" + s.Path
 	}
-
-	if u.User != nil {
+	if cfg.Username != "" || cfg.Password != "" {
 		s.HaveAuth = true
-		s.Username = u.User.Username()
-		s.Password, _ = u.User.Password()
+		s.Username = cfg.Username
+		s.Password = cfg.Password
 		s.basicAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(s.Username+":"+s.Password))
 	}
-
-	s.transport, _ = strconv.ParseBool(q.Get("transport"))
-
-	if u.Scheme == "https" {
+	if cfg.HTTPS {
 		s.https = true
 		s.h2Pool = newH2ConnsPool()
-		if wrapped, _ := strconv.ParseBool(q.Get("tlsWrapped")); !wrapped {
-			alpn := q.Get("alpn")
+		if !cfg.TLSWrapped {
+			alpn := cfg.ALPN
 			if alpn == "" {
 				alpn = "h2,http/1.1"
 			}
-			echOpts, err := dialer.ParseECH(q)
-			if err != nil {
-				return nil, err
-			}
 			tlsConfig := tls2.TLSConfig{
-				Host:          u.Host,
+				Host:          cfg.Addr,
 				Alpn:          alpn,
-				Sni:           q.Get("sni"),
-				AllowInsecure: dialer.ParseAllowInsecure(q),
-				ECH:           echOpts,
+				Sni:           cfg.SNI,
+				AllowInsecure: cfg.AllowInsecure,
+				ECH:           cfg.ECH,
 			}
+			var err error
 			if s.ParentDialer, err = tlsConfig.Dialer(option, s.ParentDialer); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return s, nil
+}
+
+func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	q := u.Query()
+	var user, pass string
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	transport, _ := strconv.ParseBool(q.Get("transport"))
+	tlsWrapped, _ := strconv.ParseBool(q.Get("tlsWrapped"))
+	var echOpts ech.Options
+	var err error
+	if u.Scheme == "https" && !tlsWrapped {
+		echOpts, err = dialer.ParseECH(q)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return NewFromConfig(Config{
+		Addr:          u.Host,
+		HTTPS:         u.Scheme == "https",
+		TLSWrapped:    tlsWrapped,
+		Transport:     transport,
+		Host:          q.Get("host"),
+		Path:          u.Path,
+		SNI:           q.Get("sni"),
+		ALPN:          q.Get("alpn"),
+		AllowInsecure: dialer.ParseAllowInsecure(q),
+		Username:      user,
+		Password:      pass,
+		ECH:           echOpts,
+	}, option, parentDialer)
 }
 
 func (s *HttpProxy) Connect() error {

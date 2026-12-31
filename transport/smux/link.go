@@ -194,12 +194,12 @@ func (l *LinkConfig) ExportToURL() string {
 	}
 	if l.Options.Brutal {
 		q.Set("brutal", "1")
-	}
-	if l.Options.BrutalUp != "" {
-		q.Set("up", l.Options.BrutalUp)
-	}
-	if l.Options.BrutalDown != "" {
-		q.Set("down", l.Options.BrutalDown)
+		if l.Options.BrutalUp != "" {
+			q.Set("up", l.Options.BrutalUp)
+		}
+		if l.Options.BrutalDown != "" {
+			q.Set("down", l.Options.BrutalDown)
+		}
 	}
 	u := url.URL{
 		RawQuery: q.Encode(),

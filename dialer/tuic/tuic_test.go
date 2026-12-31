@@ -3,6 +3,9 @@ package tuic
 import (
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 )
 
 func TestTuicURLQuicV2(t *testing.T) {
@@ -166,5 +169,42 @@ func TestTuicURLUDPOverStreamAndQuicModeRoundTrip(t *testing.T) {
 	}
 	if !reparsed.UDPOverStream || reparsed.UdpRelayMode != "quic" {
 		t.Fatalf("round trip = %+v (%q)", reparsed, parsed.ExportToURL())
+	}
+}
+
+func TestTuicDisableSniHonoredInDialer(t *testing.T) {
+	prev, hadPrev := protocol.Mapper["tuic"]
+	t.Cleanup(func() {
+		if hadPrev {
+			protocol.Mapper["tuic"] = prev
+		} else {
+			delete(protocol.Mapper, "tuic")
+		}
+	})
+	var gotHeader protocol.Header
+	protocol.Register("tuic", func(parent netproxy.Dialer, h protocol.Header) (netproxy.Dialer, error) {
+		gotHeader = h
+		return parent, nil
+	})
+	parsed := &Tuic{
+		Server:     "127.0.0.1",
+		Port:       443,
+		User:       "00000000-0000-0000-0000-000000000000",
+		Password:   "pass",
+		Sni:        "should-be-cleared.example",
+		DisableSni: true,
+		Protocol:   "tuic",
+	}
+	if _, err := parsed.Dialer(nil, nil); err != nil {
+		t.Fatalf("Dialer() error: %v", err)
+	}
+	if gotHeader.TlsConfig == nil {
+		t.Fatal("expected non-nil TlsConfig")
+	}
+	if gotHeader.TlsConfig.ServerName != "" {
+		t.Fatalf("ServerName = %q, want empty when DisableSni=true", gotHeader.TlsConfig.ServerName)
+	}
+	if !gotHeader.TlsConfig.InsecureSkipVerify {
+		t.Fatal("expected InsecureSkipVerify=true when DisableSni=true")
 	}
 }

@@ -64,3 +64,52 @@ func TestParseVlessPacketEncodingVisionUDP443AndEarlyData(t *testing.T) {
 		t.Fatalf("round trip failed: %+v (%q)", reparsed, v.ExportToURL())
 	}
 }
+
+func TestVlessHTTP2AndWebSocketRoundTripAndSmuxBrutalOmitted(t *testing.T) {
+	// http2 must preserve path & host across ExportToURL.
+	h2Link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=http2&security=tls&path=%2Fh2&host=h2.example&smux=0&brutal_up=100&brutal_down=100"
+	v, err := ParseVlessURL(h2Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Smux || v.SmuxBrutal {
+		t.Fatalf("expected smux=0 to disable smux and brutal, got %+v", v)
+	}
+	exported := v.ExportToURL()
+	if strings.Contains(exported, "brutal_up=") || strings.Contains(exported, "brutal_down=") {
+		t.Fatalf("exported URL leaked stale brutal params: %q", exported)
+	}
+	reparsed, err := ParseVlessURL(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.Path != "/h2" || reparsed.Host != "h2.example" {
+		t.Fatalf("http2 round trip lost path/host: %+v (%q)", reparsed, exported)
+	}
+
+	// websocket alias with ed/eh must survive ExportToURL.
+	wsLink := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=websocket&security=tls&path=%2Fws&ed=1024&eh=X-ED"
+	w, err := ParseVlessURL(wsLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wExp := w.ExportToURL()
+	if !strings.Contains(wExp, "ed=1024") || !strings.Contains(wExp, "eh=X-ED") {
+		t.Fatalf("websocket export dropped ed/eh: %q", wExp)
+	}
+}
+
+func TestParseVMessLegacyIPv6AndFragment(t *testing.T) {
+	id, host, port, ok := parseVMessLegacy("auto:11111111-2222-3333-4444-555555555555@[2001:db8::1]:443")
+	if !ok || id != "11111111-2222-3333-4444-555555555555" || host != "2001:db8::1" || port != "443" {
+		t.Fatalf("parseVMessLegacy IPv6 = (%q, %q, %q, %v)", id, host, port, ok)
+	}
+	raw := base64.RawStdEncoding.EncodeToString([]byte("auto:11111111-2222-3333-4444-555555555555@[2001:db8::1]:443"))
+	v, err := ParseVmessURL("vmess://" + raw + "#frag")
+	if err != nil {
+		t.Fatalf("ParseVmessURL legacy with fragment: %v", err)
+	}
+	if v.Add != "2001:db8::1" || string(v.Port) != "443" {
+		t.Fatalf("unexpected legacy vmess: add=%q port=%q", v.Add, v.Port)
+	}
+}
