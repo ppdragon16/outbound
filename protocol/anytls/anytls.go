@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -26,6 +27,8 @@ type Feature1 struct {
 	// path for programmatic callers; the anytls URL parser defaults to true
 	// and only `mode=stream` clears it.
 	SessionAsConn bool
+	// TlsOption carries optional uTLS and ClientHello fragmentation settings.
+	TlsOption *dialer.ExtraOption
 }
 
 const ( // cmds

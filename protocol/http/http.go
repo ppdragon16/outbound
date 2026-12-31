@@ -56,23 +56,25 @@ func NewHTTPProxy(u *url.URL, option *dialer.ExtraOption, parentDialer netproxy.
 	if u.Scheme == "https" {
 		s.https = true
 		s.h2Pool = newH2ConnsPool()
-		alpn := q.Get("alpn")
-		if alpn == "" {
-			alpn = "h2,http/1.1"
-		}
-		echOpts, err := dialer.ParseECH(q)
-		if err != nil {
-			return nil, err
-		}
-		tlsConfig := tls2.TLSConfig{
-			Host:          u.Host,
-			Alpn:          alpn,
-			Sni:           q.Get("sni"),
-			AllowInsecure: dialer.ParseAllowInsecure(q),
-			ECH:           echOpts,
-		}
-		if s.ParentDialer, err = tlsConfig.Dialer(option, s.ParentDialer); err != nil {
-			return nil, err
+		if wrapped, _ := strconv.ParseBool(q.Get("tlsWrapped")); !wrapped {
+			alpn := q.Get("alpn")
+			if alpn == "" {
+				alpn = "h2,http/1.1"
+			}
+			echOpts, err := dialer.ParseECH(q)
+			if err != nil {
+				return nil, err
+			}
+			tlsConfig := tls2.TLSConfig{
+				Host:          u.Host,
+				Alpn:          alpn,
+				Sni:           q.Get("sni"),
+				AllowInsecure: dialer.ParseAllowInsecure(q),
+				ECH:           echOpts,
+			}
+			if s.ParentDialer, err = tlsConfig.Dialer(option, s.ParentDialer); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return s, nil

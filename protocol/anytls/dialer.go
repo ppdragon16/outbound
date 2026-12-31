@@ -15,11 +15,13 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/coalesce"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
+	transportTls "github.com/daeuniverse/outbound/transport/tls"
 )
 
 func init() {
@@ -31,6 +33,8 @@ type Dialer struct {
 	proxyAddress string
 	key          []byte
 	tlsConfig    *utls.Config
+	utlsID       *utls.ClientHelloID
+	fragment     transportTls.FragmentConfig
 	ech          *ech.State
 
 	sessionCounter atomic.Uint64
@@ -79,6 +83,7 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	idleTimeout := defaultIdleSessionTimeout
 	minIdle := defaultMinIdleSession
 	sessionAsConn := false
+	var tlsOpt *dialer.ExtraOption
 	if f, ok := header.Feature1.(*Feature1); ok && f != nil {
 		if f.IdleSessionCheckInterval > 0 {
 			checkInterval = f.IdleSessionCheckInterval
@@ -96,6 +101,25 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 			}
 		}
 		sessionAsConn = f.SessionAsConn
+		tlsOpt = f.TlsOption
+	}
+
+	fragment, err := transportTls.ParseFragmentConfig(true, tlsOpt)
+	if err != nil {
+		return nil, err
+	}
+	var utlsID *utls.ClientHelloID
+	if tlsOpt != nil {
+		switch tlsOpt.TlsImplementation {
+		case "", "tls":
+		case "utls":
+			utlsID, err = transportTls.NameToUtlsClientHelloID(tlsOpt.UtlsImitate)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unknown tls implementation: %v", tlsOpt.TlsImplementation)
+		}
 	}
 
 	// Heartbeat at a rate that ensures at least 2 probes within the idle
@@ -116,24 +140,32 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	tlsCfg := &utls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: insecureSkipVerify,
+		// Only use X25519 for key exchange. The default includes
+		// X25519MLKEM768 which triggers expensive ML-KEM-768
+		// post-quantum key generation (~1184-byte key share and
+		// heavy lattice-based computation). For anytls, TLS is an
+		// obfuscation layer; security comes from the anytls key.
+		CurvePreferences: []utls.CurveID{utls.X25519},
+	}
+	// Only attach a session cache for standard TLS mode; uTLS presets carry
+	// static extensions that conflict with PSK resumption entries.
+	if utlsID == nil {
+		tlsCfg.ClientSessionCache = utls.NewLRUClientSessionCache(32)
+	}
+
 	d := &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: ParentDialer,
 		},
-		proxyAddress: header.ProxyAddress,
-		key:          sum[:],
-		ech:          echState,
-		tlsConfig: &utls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: insecureSkipVerify,
-			// Only use X25519 for key exchange. The default includes
-			// X25519MLKEM768 which triggers expensive ML-KEM-768
-			// post-quantum key generation (~1184-byte key share and
-			// heavy lattice-based computation). For anytls, TLS is an
-			// obfuscation layer; security comes from the anytls key.
-			CurvePreferences:   []utls.CurveID{utls.X25519},
-			ClientSessionCache: utls.NewLRUClientSessionCache(32),
-		},
+		proxyAddress:             header.ProxyAddress,
+		key:                      sum[:],
+		ech:                      echState,
+		utlsID:                   utlsID,
+		fragment:                 fragment,
+		tlsConfig:                tlsCfg,
 		sessions:                 make(map[uint64]*session),
 		idleSessions:             make(map[uint64]*session),
 		idleSessionCheckInterval: checkInterval,
@@ -353,7 +385,7 @@ func (d *Dialer) createSessionWithRun(ctx context.Context) (*session, error) {
 func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 	start := time.Now()
 	type tlsCoalesce struct {
-		tlsConn *utls.Conn
+		tlsConn net.Conn
 		co      *coalesce.Conn
 	}
 	res, err := ech.DialRetry(ctx, d.ech, d.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (tlsCoalesce, error) {
@@ -361,13 +393,30 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 		if err != nil {
 			return tlsCoalesce{}, err
 		}
-		// Coalesce the TLS records of one write burst into one socket write;
-		// the session drains the coalescer after each framed burst. (Port of
-		// koutbound 723da22.)
-		co := coalesce.New(conn)
+		// Keep FragmentConn below coalesce.Conn so ClientHello fragments are
+		// never re-coalesced, while post-handshake AppData records still batch
+		// into one socket write.
+		co := coalesce.New(d.fragment.Wrap(conn))
+		if d.utlsID != nil {
+			cfg := d.tlsConfig.Clone()
+			if len(echList) > 0 {
+				ech.ApplyUTLS(cfg, echList)
+			}
+			uConn, err := transportTls.NewUClient(co, cfg, *d.utlsID)
+			if err != nil {
+				_ = co.Close()
+				return tlsCoalesce{}, err
+			}
+			if err := uConn.HandshakeContext(ctx); err != nil {
+				_ = uConn.Close()
+				return tlsCoalesce{}, err
+			}
+			return tlsCoalesce{tlsConn: uConn, co: co}, nil
+		}
 		cfg := d.tlsConfig
 		if len(echList) > 0 {
 			cfg = cfg.Clone()
+			cfg.ClientSessionCache = nil
 			ech.ApplyUTLS(cfg, echList)
 		}
 		tlsConn := utls.Client(co, cfg)

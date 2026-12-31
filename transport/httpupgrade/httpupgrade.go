@@ -13,9 +13,6 @@ import (
 	"sync"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
-
-	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
@@ -33,10 +30,8 @@ var (
 
 type Dialer struct {
 	protocol.StatelessDialer
-	tlsConfig *utls.Config
-	ech       *ech.State
-	host      string
-	path      string
+	host string
+	path string
 	// headers keeps the upgrade handshake's cleartext headers in sync with the
 	// impersonated TLS fingerprint. nil means "no fingerprint context" and
 	// falls back to the default browser headers at request time.
@@ -90,6 +85,10 @@ func (t *Dialer) UseFingerprintName(name string) *Dialer {
 }
 
 func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
+	return NewDialerWithOption(s, d, nil)
+}
+
+func NewDialerWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Dialer, error) {
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
@@ -119,18 +118,22 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		if serverName == "" {
 			serverName = u.Hostname()
 		}
-		t.tlsConfig = &utls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: dialer.ParseAllowInsecure(query),
-			NextProtos:         []string{"http/1.1"},
-		}
 		echOpts, err := dialer.ParseECH(query)
 		if err != nil {
 			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
 		}
-		if t.ech, err = ech.NewState(echOpts); err != nil {
+		tlsCfg := &transportTls.TLSConfig{
+			// Host left empty so DialContext forwards addr to ParentDialer.
+			Sni:           serverName,
+			Alpn:          "http/1.1",
+			AllowInsecure: dialer.ParseAllowInsecure(query),
+			ECH:           echOpts,
+		}
+		tlsDialer, err := tlsCfg.Dialer(option, d)
+		if err != nil {
 			return nil, fmt.Errorf("NewHTTPUpgrade: %w", err)
 		}
+		t.ParentDialer = tlsDialer
 	}
 
 	return t, nil
@@ -139,39 +142,9 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
-		var (
-			conn net.Conn
-			err  error
-		)
-		if t.tlsConfig != nil {
-			conn, err = ech.DialRetry(ctx, t.ech, t.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (net.Conn, error) {
-				raw, err := t.ParentDialer.DialContext(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				// The uTLS conn wraps the underlay directly: one underlying write
-				// per TLS record is the browser-shaped pacing this transport's
-				// camouflage depends on.
-				cfg := t.tlsConfig
-				if len(echList) > 0 {
-					cfg = cfg.Clone()
-					ech.ApplyUTLS(cfg, echList)
-				}
-				tlsConn := utls.Client(raw, cfg)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					_ = tlsConn.Close()
-					return nil, fmt.Errorf("httpupgrade: %w", err)
-				}
-				return tlsConn, nil
-			})
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			conn, err = t.ParentDialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
+		conn, err := t.ParentDialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
 		}
 
 		reqBytes, err := t.upgradeRequestBytes()

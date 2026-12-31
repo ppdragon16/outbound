@@ -120,11 +120,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		return nil, fmt.Errorf("V2Ray.Dialer: unexpected protocol: %v", s.Protocol)
 	}
 
-	if s.TLS == "reality" {
-		if s.Protocol != "vless" {
-			return nil, fmt.Errorf("only VLESS supports reality")
-		}
-	}
+	security := strings.ToLower(strings.TrimSpace(s.TLS))
 
 	// ShadowTLS v3 is a middle layer: it wraps the raw tcp dialer so the
 	// whole transport stack (tls/ws/grpc/...) and the protocol ride inside
@@ -158,15 +154,35 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	switch strings.ToLower(s.Net) {
 	case "ws":
 		scheme := "ws"
-		if s.TLS == "tls" || s.TLS == "reality" {
-			scheme = "wss"
-		}
 		sni := s.SNI
 		if sni == "" {
 			sni = s.Host
 		}
 		var wsECH ech.Options
-		if scheme == "wss" {
+		wsOpt := tlsOptionWithFingerprint(option, s.Fingerprint)
+		switch security {
+		case "reality":
+			alpn := s.Alpn
+			if alpn == "" {
+				alpn = "http/1.1"
+			}
+			d, err = s.buildRealityDialer(d, option, alpn)
+			if err != nil {
+				return nil, err
+			}
+			// ws sits above REALITY: disable fragment so it does not double-wrap
+			// and keep matching browser headers via UtlsImitate.
+			wsOptCopy := *wsOpt
+			wsOptCopy.TlsFragment = false
+			wsOptCopy.TlsImplementation = "utls"
+			if fp := effectiveFP(s.Fingerprint, option); fp != "" {
+				wsOptCopy.UtlsImitate = fp
+			} else {
+				wsOptCopy.UtlsImitate = "chrome"
+			}
+			wsOpt = &wsOptCopy
+		case "tls":
+			scheme = "wss"
 			wsECH = echOpts
 		}
 		wsConfig := &ws.WsConfig{
@@ -181,29 +197,18 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			EarlyDataHeaderName: s.EarlyDataHeaderName,
 			ECH:                 wsECH,
 		}
-		d, err = wsConfig.Dialer(option, d)
+		d, err = wsConfig.Dialer(wsOpt, d)
 		if err != nil {
 			return nil, err
 		}
 	case "tcp":
-		if s.TLS == "tls" || s.TLS == "reality" {
+		if security == "tls" || security == "reality" {
 			sni := s.SNI
 			if sni == "" {
 				sni = s.Host
 			}
-			if s.TLS == "reality" {
-				u := url.URL{
-					Scheme: "reality",
-					Host:   net.JoinHostPort(s.Add, string(s.Port)),
-					RawQuery: url.Values{
-						"sni": []string{sni},
-						"fp":  []string{s.Fingerprint},
-						"sid": []string{s.ShortId},
-						"pbk": []string{s.PublicKey},
-						"spx": []string{s.SpiderX},
-					}.Encode(),
-				}
-				d, err = tls.NewReality(u.String(), d)
+			if security == "reality" {
+				d, err = s.buildRealityDialer(d, option, s.Alpn)
 			} else {
 				tlsConfig := &tls.TLSConfig{
 					Host:          net.JoinHostPort(s.Add, string(s.Port)),
@@ -212,7 +217,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 					AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 					ECH:           echOpts,
 				}
-				d, err = tlsConfig.Dialer(option, d)
+				d, err = tlsConfig.Dialer(tlsOptionWithFingerprint(option, s.Fingerprint), d)
 			}
 			if err != nil {
 				return nil, err
@@ -230,13 +235,35 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if serviceName == "" {
 			serviceName = "GunService"
 		}
+		fp := effectiveFP(s.Fingerprint, option)
+		if security == "reality" {
+			if fp == "" {
+				fp = "chrome"
+			}
+			d, err = s.buildRealityDialer(d, option, s.Alpn)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			// Legacy behavior: gRPC always enables TLS even when security is omitted.
+			tlsConfig := &tls.TLSConfig{
+				Host:          net.JoinHostPort(s.Add, string(s.Port)),
+				Sni:           sni,
+				Alpn:          "h2",
+				AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+				ECH:           echOpts,
+			}
+			d, err = tlsConfig.Dialer(tlsOptionWithFingerprint(option, s.Fingerprint), d)
+			if err != nil {
+				return nil, err
+			}
+		}
 		d = &grpc.Dialer{
 			StatelessDialer: protocol.StatelessDialer{ParentDialer: d},
 			ServiceName:     serviceName,
 			ServerName:      sni,
-			AllowInsecure:   bool(s.AllowInsecure) || option.AllowInsecure,
-			UserAgent:       tls.FingerprintUserAgent(option.UtlsImitate),
-			ECH:             echOpts,
+			UserAgent:       tls.FingerprintUserAgent(fp),
+			TLSHandled:      true,
 		}
 	case "http", "http2", "h2":
 		sni := s.SNI
@@ -244,9 +271,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			sni = s.Add
 		}
 		scheme := "http"
-		if s.TLS == "tls" {
-			scheme = "https"
-		}
+		httpOpt := option
 		q := url.Values{
 			"sni":           []string{sni},
 			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
@@ -254,7 +279,17 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			"alpn":          []string{s.Alpn},
 			"transport":     []string{"1"},
 		}
-		if scheme == "https" {
+		switch security {
+		case "reality":
+			scheme = "https"
+			d, err = s.buildRealityDialer(d, option, s.Alpn)
+			if err != nil {
+				return nil, err
+			}
+			q.Set("tlsWrapped", "1")
+		case "tls":
+			scheme = "https"
+			httpOpt = tlsOptionWithFingerprint(option, s.Fingerprint)
 			dialer.ExportECH(&q, echOpts)
 		}
 		u := url.URL{
@@ -263,7 +298,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			Path:     s.Path,
 			RawQuery: q.Encode(),
 		}
-		d, err = http.NewHTTPProxy(&u, option, d)
+		d, err = http.NewHTTPProxy(&u, httpOpt, d)
 		if err != nil {
 			return nil, err
 		}
@@ -291,16 +326,30 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 	case "httpupgrade":
 		scheme := "http"
-		if s.TLS == "tls" {
-			scheme = "https"
-		}
+		var upgradeOpt *dialer.ExtraOption
 		q := url.Values{
 			"host":          []string{s.Host},
 			"path":          []string{s.Path},
 			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
 			"serverName":    []string{s.SNI},
 		}
-		if scheme == "https" {
+		upgradeFP := effectiveFP(s.Fingerprint, option)
+		switch security {
+		case "reality":
+			alpn := s.Alpn
+			if alpn == "" {
+				alpn = "http/1.1"
+			}
+			if upgradeFP == "" {
+				upgradeFP = "chrome"
+			}
+			d, err = s.buildRealityDialer(d, option, alpn)
+			if err != nil {
+				return nil, err
+			}
+		case "tls":
+			scheme = "https"
+			upgradeOpt = tlsOptionWithFingerprint(option, s.Fingerprint)
 			dialer.ExportECH(&q, echOpts)
 		}
 		u := url.URL{
@@ -308,12 +357,12 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			Host:     net.JoinHostPort(s.Add, string(s.Port)),
 			RawQuery: q.Encode(),
 		}
-		d, err = httpupgrade.NewDialer(u.String(), d)
+		d, err = httpupgrade.NewDialerWithOption(u.String(), d, upgradeOpt)
 		if err != nil {
 			return nil, err
 		}
 		if httpUpgradeDialer, ok := d.(*httpupgrade.Dialer); ok {
-			d = httpUpgradeDialer.UseFingerprintName(option.UtlsImitate)
+			d = httpUpgradeDialer.UseFingerprintName(upgradeFP)
 		}
 	case "xhttp", "splithttp":
 		d, err = s.buildXHTTPDialer(d, option, echOpts)
@@ -520,6 +569,14 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			aid = q.Get("aid")
 		}
 		sni := q.Get("peer")
+		if sni == "" {
+			sni = q.Get("sni")
+		}
+		tlsMode := map[string]string{"1": "tls"}[q.Get("tls")]
+		isReality := strings.EqualFold(q.Get("security"), "reality") || strings.EqualFold(q.Get("tls"), "reality")
+		if isReality {
+			tlsMode = "reality"
+		}
 		echOpts, echErr := dialer.ParseECH(q)
 		if echErr != nil {
 			return nil, echErr
@@ -534,7 +591,7 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			Path:                path,
 			Net:                 obfs,
 			Aid:                 FlexibleString(aid),
-			TLS:                 map[string]string{"1": "tls"}[q.Get("tls")],
+			TLS:                 tlsMode,
 			SNI:                 sni,
 			AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
 			MaxEarlyData:        FlexibleInt(maxED),
@@ -542,6 +599,13 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			ECH:                 echOpts,
 			Mode:                q.Get("mode"),
 			Extra:               q.Get("extra"),
+			Fingerprint:         q.Get("fp"),
+		}
+		if isReality {
+			info.PublicKey = q.Get("pbk")
+			info.ShortId = q.Get("sid")
+			info.SpiderX = q.Get("spx")
+			info.Alpn = q.Get("alpn")
 		}
 		info.parseMuxQuery(q)
 		if info.Net == "websocket" {
@@ -643,6 +707,11 @@ func (s *V2Ray) ExportToURL() string {
 			dialer.ExportECH(&query, s.ECH)
 		} else if strings.EqualFold(s.Net, "grpc") {
 			// gRPC always enables TLS even when security is omitted.
+			common.SetValue(&query, "sni", s.SNI)
+			common.SetValue(&query, "fp", s.Fingerprint)
+			if s.AllowInsecure {
+				common.SetValue(&query, "allowInsecure", "1")
+			}
 			dialer.ExportECH(&query, s.ECH)
 		}
 		if s.Mux && !s.Smux {
@@ -699,6 +768,56 @@ func jsonStringField(data []byte, key string) string {
 	}
 	v, _ := m[key].(string)
 	return v
+}
+
+func effectiveFP(fp string, option *dialer.ExtraOption) string {
+	if fp != "" {
+		return fp
+	}
+	if option != nil {
+		return option.UtlsImitate
+	}
+	return ""
+}
+
+func tlsOptionWithFingerprint(option *dialer.ExtraOption, fp string) *dialer.ExtraOption {
+	if fp == "" {
+		return option
+	}
+	var optCopy dialer.ExtraOption
+	if option != nil {
+		optCopy = *option
+	}
+	optCopy.TlsImplementation = "utls"
+	optCopy.UtlsImitate = fp
+	return &optCopy
+}
+
+func (s *V2Ray) buildRealityDialer(parent netproxy.Dialer, option *dialer.ExtraOption, alpn string) (netproxy.Dialer, error) {
+	sni := s.SNI
+	if sni == "" {
+		sni = s.Host
+	}
+	fp := effectiveFP(s.Fingerprint, option)
+	if fp == "" {
+		fp = "chrome"
+	}
+	q := url.Values{
+		"sni": []string{sni},
+		"fp":  []string{fp},
+		"sid": []string{s.ShortId},
+		"pbk": []string{s.PublicKey},
+		"spx": []string{s.SpiderX},
+	}
+	if alpn != "" {
+		q.Set("alpn", alpn)
+	}
+	u := url.URL{
+		Scheme:   "reality",
+		Host:     net.JoinHostPort(s.Add, string(s.Port)),
+		RawQuery: q.Encode(),
+	}
+	return tls.NewRealityWithOption(u.String(), parent, option)
 }
 
 func isXHTTPNet(netName string) bool {

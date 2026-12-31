@@ -37,6 +37,12 @@ type Trojan struct {
 	ServiceName   string      `json:"serviceName"`
 	AllowInsecure bool        `json:"allowInsecure"`
 	Protocol      string      `json:"protocol"`
+	Security      string      `json:"security,omitempty"`
+	Alpn          string      `json:"alpn,omitempty"`
+	Fingerprint   string      `json:"fp,omitempty"`
+	PublicKey     string      `json:"pbk,omitempty"`
+	ShortId       string      `json:"sid,omitempty"`
+	SpiderX       string      `json:"spx,omitempty"`
 	ECH           ech.Options `json:"ech,omitzero"`
 }
 
@@ -59,10 +65,50 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	}
 	echOpts := dialer.ResolveECH(s.ECH, option)
 	var err error
-	if s.Type != "grpc" { // grpc contains tls
-		var alpn string
+	isReality := strings.EqualFold(s.Security, "reality")
+	fp := s.Fingerprint
+	if fp == "" {
+		fp = option.UtlsImitate
+	}
+	if isReality {
+		if fp == "" {
+			fp = "chrome"
+		}
+		alpn := s.Alpn
+		if alpn == "" && (s.Type == "ws" || s.Type == "httpupgrade") {
+			alpn = "http/1.1"
+		}
+		q := url.Values{
+			"sni": []string{s.Sni},
+			"fp":  []string{fp},
+			"sid": []string{s.ShortId},
+			"pbk": []string{s.PublicKey},
+			"spx": []string{s.SpiderX},
+		}
+		if alpn != "" {
+			q.Set("alpn", alpn)
+		}
+		u := url.URL{
+			Scheme:   "reality",
+			Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+			RawQuery: q.Encode(),
+		}
+		if parentDialer, err = tls.NewRealityWithOption(u.String(), parentDialer, option); err != nil {
+			return nil, err
+		}
+	} else {
+		alpn := s.Alpn
 		if s.Type == "ws" || s.Type == "httpupgrade" {
 			alpn = "http/1.1"
+		} else if s.Type == "grpc" {
+			alpn = "h2"
+		}
+		tlsOpt := option
+		if s.Fingerprint != "" {
+			optCopy := *option
+			optCopy.TlsImplementation = "utls"
+			optCopy.UtlsImitate = s.Fingerprint
+			tlsOpt = &optCopy
 		}
 		tlsConfig := tls.TLSConfig{
 			Host:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
@@ -71,7 +117,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 			ECH:           echOpts,
 		}
-		if parentDialer, err = tlsConfig.Dialer(option, parentDialer); err != nil {
+		if parentDialer, err = tlsConfig.Dialer(tlsOpt, parentDialer); err != nil {
 			return nil, err
 		}
 	}
@@ -82,6 +128,12 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if host == "" {
 			host = s.Server
 		}
+		wsOpt := *option
+		wsOpt.TlsFragment = false
+		if isReality || s.Fingerprint != "" {
+			wsOpt.TlsImplementation = "utls"
+			wsOpt.UtlsImitate = fp
+		}
 		ws := &ws.WsConfig{
 			Scheme:        "ws",
 			Host:          net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
@@ -90,7 +142,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			Sni:           s.Sni,
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 		}
-		if parentDialer, err = ws.Dialer(option, parentDialer); err != nil {
+		if parentDialer, err = ws.Dialer(&wsOpt, parentDialer); err != nil {
 			return nil, err
 		}
 	case "grpc":
@@ -102,11 +154,10 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			StatelessDialer: protocol.StatelessDialer{
 				ParentDialer: parentDialer,
 			},
-			ServiceName:   serviceName,
-			ServerName:    s.Sni,
-			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
-			UserAgent:     tls.FingerprintUserAgent(option.UtlsImitate),
-			ECH:           echOpts,
+			ServiceName: serviceName,
+			ServerName:  s.Sni,
+			UserAgent:   tls.FingerprintUserAgent(fp),
+			TLSHandled:  true,
 		}
 	case "httpupgrade":
 		u := url.URL{
@@ -122,7 +173,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if err != nil {
 			return nil, err
 		}
-		parentDialer = httpUpgradeDialer.UseFingerprintName(option.UtlsImitate)
+		parentDialer = httpUpgradeDialer.UseFingerprintName(fp)
 	}
 	if strings.HasPrefix(s.Encryption, "ss;") {
 		fields := strings.SplitN(s.Encryption, ";", 3)
@@ -175,6 +226,12 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		Sni:           sni,
 		AllowInsecure: allowInsecure,
 		Protocol:      "trojan",
+		Security:      q.Get("security"),
+		Alpn:          q.Get("alpn"),
+		Fingerprint:   q.Get("fp"),
+		PublicKey:     q.Get("pbk"),
+		ShortId:       q.Get("sid"),
+		SpiderX:       q.Get("spx"),
 		ECH:           echOpts,
 	}
 	if q.Get("type") != "" {
@@ -206,6 +263,14 @@ func (t *Trojan) ExportToURL() string {
 		q.Set("allowInsecure", "1")
 	}
 	common.SetValue(&q, "sni", t.Sni)
+	if t.Security != "" && !strings.EqualFold(t.Security, "tls") {
+		common.SetValue(&q, "security", t.Security)
+	}
+	common.SetValue(&q, "alpn", t.Alpn)
+	common.SetValue(&q, "fp", t.Fingerprint)
+	common.SetValue(&q, "pbk", t.PublicKey)
+	common.SetValue(&q, "sid", t.ShortId)
+	common.SetValue(&q, "spx", t.SpiderX)
 	dialer.ExportECH(&q, t.ECH)
 
 	if t.Protocol == "trojan-go" {

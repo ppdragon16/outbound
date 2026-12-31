@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/logger"
 	"github.com/daeuniverse/outbound/protocol"
@@ -137,6 +138,20 @@ func stripHybridKeyShareExtensions(exts []utls.TLSExtension) bool {
 				kept = append(kept, curve)
 			}
 			e.Curves = kept
+		}
+	}
+	return changed
+}
+
+func rewriteALPNExtensions(exts []utls.TLSExtension, protos []string) bool {
+	if len(protos) == 0 {
+		return false
+	}
+	changed := false
+	for _, ext := range exts {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = protos
+			changed = true
 		}
 	}
 	return changed
@@ -318,10 +333,12 @@ func (c *RealityUConn) verifyConnection(state utls.ConnectionState) error {
 type Reality struct {
 	protocol.StatelessDialer
 
-	serverName  string
-	fingerprint *utls.ClientHelloID
-	shortId     [8]byte
+	serverName        string
+	fingerprint       *utls.ClientHelloID
+	shortId           [8]byte
 	publicKey         *ecdh.PublicKey
+	alpn              []string
+	fragment          FragmentConfig
 	spiderX           string
 	spiderY           []int64
 	hasHybridKeyShare bool
@@ -342,6 +359,10 @@ type Reality struct {
 }
 
 func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
+	return NewRealityWithOption(s, d, nil)
+}
+
+func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOption) (*Reality, error) {
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, fmt.Errorf("NewReality: %w", err)
@@ -355,6 +376,13 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 
 	query := u.Query()
 	x.serverName = query.Get("sni")
+	if alpnStr := query.Get("alpn"); alpnStr != "" {
+		for part := range strings.SplitSeq(alpnStr, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				x.alpn = append(x.alpn, p)
+			}
+		}
+	}
 	if sidStr := query.Get("sid"); sidStr != "" {
 		// hex.Decode into a fixed-size array panics when the sid is longer
 		// than the array, so decode into a fresh slice and bound it first.
@@ -376,6 +404,9 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	}
 	x.spiderX, _ = url.QueryUnescape(query.Get("spx"))
 	_fingerprint := query.Get("fp")
+	if _fingerprint == "" && option != nil && option.UtlsImitate != "" {
+		_fingerprint = option.UtlsImitate
+	}
 
 	if x.serverName == "" {
 		x.serverName = u.Hostname()
@@ -386,6 +417,10 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	x.fingerprint, err = nameToUtlsClientHelloID(_fingerprint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get fingerprint: %w", err)
+	}
+	x.fragment, err = ParseFragmentConfig(true, option)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse fragment config: %w", err)
 	}
 	if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
 		x.hasHybridKeyShare = stripHybridKeyShareExtensions(spec.Extensions)
@@ -437,15 +472,19 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
+		underlay := x.fragment.Wrap(c)
 	retryHello:
 		uConn := &RealityUConn{
 			ServerName: x.serverName,
-			wrap:       realityConnWrapper{Conn: c},
+			wrap:       realityConnWrapper{Conn: underlay},
 			utlsConfig: utls.Config{
 				ServerName:             x.serverName,
 				InsecureSkipVerify:     true,
 				SessionTicketsDisabled: true,
 			},
+		}
+		if len(x.alpn) > 0 {
+			uConn.utlsConfig.NextProtos = x.alpn
 		}
 		uConn.utlsConfig.VerifyConnection = uConn.verifyConnection
 		// The uTLS conn wraps the underlay directly, so each record leaves as
@@ -453,19 +492,23 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		// this transport (a coalescer produced giant writes no browser emits,
 		// and production filters blackholed exactly those flows).
 		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-		preStripped := false
-		if !hybridHello && x.hasHybridKeyShare {
+		appliedCustom := false
+		needCustom := (!hybridHello && x.hasHybridKeyShare) || len(x.alpn) > 0
+		if needCustom {
 			if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
-				stripHybridKeyShareExtensions(spec.Extensions)
+				if !hybridHello {
+					stripHybridKeyShareExtensions(spec.Extensions)
+				}
+				rewriteALPNExtensions(spec.Extensions, x.alpn)
 				uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, utls.HelloCustom)
 				if err = uConn.ApplyPreset(&spec); err != nil {
 					_ = uConn.Close()
 					return nil, err
 				}
-				preStripped = true
+				appliedCustom = true
 			}
 		}
-		if !preStripped {
+		if !appliedCustom {
 			uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, *x.fingerprint)
 		}
 		{
@@ -475,9 +518,21 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				return nil, err
 			}
 			hello := uConn.HandshakeState.Hello
-			if !hybridHello && !preStripped {
-				dropHybridKeyShare(uConn.UConn)
-				hello = uConn.HandshakeState.Hello
+			if !appliedCustom {
+				rebuilt := false
+				if !hybridHello && stripHybridKeyShareExtensions(uConn.Extensions) {
+					rebuilt = true
+				}
+				if rewriteALPNExtensions(uConn.Extensions, x.alpn) {
+					rebuilt = true
+				}
+				if rebuilt {
+					if err = uConn.BuildHandshakeState(); err != nil {
+						_ = uConn.Close()
+						return nil, err
+					}
+					hello = uConn.HandshakeState.Hello
+				}
 			}
 			if len(hello.Raw) < 39+32 {
 				_ = uConn.Close()

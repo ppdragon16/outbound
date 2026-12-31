@@ -38,6 +38,7 @@ type Anytls struct {
 	// only an explicit `mode=stream` query parameter opts back into the
 	// classic stream path.
 	SessionAsConn bool
+	Fingerprint   string
 	ECH           ech.Options
 }
 
@@ -126,6 +127,7 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		IdleSessionTimeout:       idleTimeout,
 		MinIdleSession:           minIdleSession,
 		SessionAsConn:            sessionAsConn,
+		Fingerprint:              q.Get("fp"),
 		ECH:                      echOpts,
 	}
 
@@ -133,6 +135,14 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 }
 
 func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	var tlsOpt dialer.ExtraOption
+	if option != nil {
+		tlsOpt = *option
+	}
+	if s.Fingerprint != "" {
+		tlsOpt.TlsImplementation = "utls"
+		tlsOpt.UtlsImitate = s.Fingerprint
+	}
 	return protocol.NewDialer(
 		"anytls",
 		parentDialer,
@@ -144,11 +154,12 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				IdleSessionTimeout:       s.IdleSessionTimeout,
 				MinIdleSession:           s.MinIdleSession,
 				SessionAsConn:            s.SessionAsConn,
+				TlsOption:                &tlsOpt,
 			},
 			TlsConfig: &utls.Config{
 				ServerName:         s.Sni,
-				InsecureSkipVerify: s.Insecure || (option != nil && option.AllowInsecure),
+				InsecureSkipVerify: s.Insecure || tlsOpt.AllowInsecure,
 			},
-			ECH: dialer.ResolveECH(s.ECH, option),
+			ECH: dialer.ResolveECH(s.ECH, &tlsOpt),
 		})
 }

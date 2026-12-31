@@ -2,6 +2,9 @@ package anytls
 
 import (
 	"testing"
+
+	"github.com/daeuniverse/outbound/dialer"
+	"github.com/daeuniverse/outbound/protocol/direct"
 )
 
 // TestParseAnytlsURLSessionAsConn pins the mode default: the session-as-conn
@@ -43,5 +46,33 @@ func TestParseAnytlsURLSessionAsConn(t *testing.T) {
 				t.Fatalf("SessionAsConn = %v, want %v", s.SessionAsConn, c.want)
 			}
 		})
+	}
+}
+
+func TestParseAnytlsURLFingerprintAndDialer(t *testing.T) {
+	s, err := parseAnytlsURL("anytls://testpass@example.com:8443/?sni=example.com&fp=chrome_133")
+	if err != nil {
+		t.Fatalf("parseAnytlsURL: %v", err)
+	}
+	if s.Fingerprint != "chrome_133" {
+		t.Fatalf("Fingerprint = %q, want chrome_133", s.Fingerprint)
+	}
+	d, err := s.Dialer(&dialer.ExtraOption{
+		TlsFragment:         true,
+		TlsFragmentLength:   "10-20",
+		TlsFragmentInterval: "1-2",
+	}, direct.Direct)
+	if err != nil {
+		t.Fatalf("Dialer: %v", err)
+	}
+	_ = d.Disconnect()
+
+	// Unknown fp must fail cleanly in protocol/anytls.NewDialer.
+	bad, err := parseAnytlsURL("anytls://testpass@example.com:8443/?sni=example.com&fp=no_such_fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.Dialer(&dialer.ExtraOption{}, nil); err == nil {
+		t.Fatal("expected error for unknown fp")
 	}
 }

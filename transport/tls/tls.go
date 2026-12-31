@@ -42,19 +42,23 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 	if option == nil {
 		option = &dialer.ExtraOption{}
 	}
+	impl := option.TlsImplementation
+	if impl == "" {
+		impl = "tls"
+	}
 	t := &Tls{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
 		},
 		addr:            s.Host,
-		tlsImplentation: option.TlsImplementation,
+		tlsImplentation: impl,
 		passthroughUdp:  s.PassthroughUdp,
 	}
 	// Derive the SNI locally: a TLSConfig is shared by every dial through the
 	// same upstream, so writing s.Sni here raced concurrent dials and let one
 	// dial's host decide another's SNI.
 	sni := s.Sni
-	if sni == "" {
+	if sni == "" && s.Host != "" {
 		host, _, err := net.SplitHostPort(s.Host)
 		if err != nil {
 			return nil, err
@@ -76,7 +80,7 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 	if t.ech, err = ech.NewState(dialer.ResolveECH(s.ECH, option)); err != nil {
 		return nil, err
 	}
-	if option.TlsImplementation == "utls" {
+	if impl == "utls" {
 		utlsID, err := nameToUtlsClientHelloID(option.UtlsImitate)
 		if err != nil {
 			return nil, err
@@ -95,11 +99,23 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
+		target := s.addr
+		if target == "" {
+			target = addr
+		}
+		serverName := s.tlsConfig.ServerName
+		if serverName == "" {
+			if host, _, serr := net.SplitHostPort(target); serr == nil {
+				serverName = host
+			} else {
+				serverName = target
+			}
+		}
 		hsStart := time.Now()
-		tlsConn, err := ech.DialRetry(ctx, s.ech, s.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (net.Conn, error) {
-			rc, err := s.ParentDialer.DialContext(ctx, network, s.addr)
+		tlsConn, err := ech.DialRetry(ctx, s.ech, serverName, func(ctx context.Context, echList []byte) (net.Conn, error) {
+			rc, err := s.ParentDialer.DialContext(ctx, network, target)
 			if err != nil {
-				return nil, fmt.Errorf("[Tls]: dial to %s: %w", s.addr, err)
+				return nil, fmt.Errorf("[Tls]: dial to %s: %w", target, err)
 			}
 			rc = s.fragment.Wrap(rc)
 
@@ -118,14 +134,18 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			switch s.tlsImplentation {
 			case "tls":
 				cfg := s.tlsConfig
-				if len(echList) > 0 {
+				if len(echList) > 0 || serverName != s.tlsConfig.ServerName {
 					cfg = cfg.Clone()
-					ech.ApplyUTLS(cfg, echList)
+					cfg.ServerName = serverName
+					if len(echList) > 0 {
+						ech.ApplyUTLS(cfg, echList)
+					}
 				}
 				hc = utls.Client(rc, cfg)
 
 			case "utls":
 				cfg := s.tlsConfig.Clone()
+				cfg.ServerName = serverName
 				if len(echList) > 0 {
 					ech.ApplyUTLS(cfg, echList)
 				}
@@ -151,7 +171,7 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 		if err != nil {
 			return nil, err
 		}
-		protocol.ReportHandshake(s.addr, time.Since(hsStart))
+		protocol.ReportHandshake(target, time.Since(hsStart))
 		return tlsConn, nil
 	case "udp":
 		if s.passthroughUdp {

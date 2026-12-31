@@ -2,8 +2,6 @@ package grpc
 
 import (
 	"context"
-	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -11,14 +9,15 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/pkg/cert"
 	proto "github.com/daeuniverse/outbound/pkg/gun_proto"
 	"github.com/daeuniverse/outbound/protocol"
+	transportTls "github.com/daeuniverse/outbound/transport/tls"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
 
@@ -35,6 +34,13 @@ type grpcCCCacheKey struct {
 	allowInsecure bool
 	userAgent     string
 	ech           ech.Options
+	echDNS        string
+	tlsHandled    bool
+	tlsImpl       string
+	utlsImitate   string
+	tlsFragment   bool
+	tlsFragLen    string
+	tlsFragInt    string
 }
 
 var (
@@ -87,8 +93,10 @@ type Dialer struct {
 	AllowInsecure bool
 	// UserAgent keeps the gRPC layer's UA consistent with the impersonated TLS
 	// fingerprint; empty leaves gRPC's own default in place.
-	UserAgent string
-	ECH       ech.Options
+	UserAgent  string
+	ECH        ech.Options
+	TLSHandled bool
+	TLSOption  *dialer.ExtraOption
 
 	mu            sync.Mutex
 	cachedKeys    map[grpcCCCacheKey]struct{}
@@ -203,9 +211,15 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 		d.mu.Lock()
 		gen := d.disconnectGen
 		parent := d.ParentDialer
+		tlsHandled := d.TLSHandled
+		var tlsOpt *dialer.ExtraOption
+		if d.TLSOption != nil {
+			tlsOptCopy := *d.TLSOption
+			tlsOpt = &tlsOptCopy
+		}
 		d.mu.Unlock()
 
-		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, parent, d.ServerName, address, d.AllowInsecure, d.UserAgent, d.ECH)
+		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, parent, d.ServerName, address, d.AllowInsecure, d.UserAgent, d.ECH, tlsHandled, tlsOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -271,18 +285,46 @@ func comparableDialerKey(d netproxy.Dialer) (any, bool) {
 }
 
 func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string, echOpts ech.Options) (grpcCCCacheKey, bool) {
-	dk, ok := comparableDialerKey(dialer)
+	return grpcCCKeyFull(dialer, address, serverName, allowInsecure, userAgent, echOpts, false, nil)
+}
+
+func grpcCCKeyFull(parent netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt *dialer.ExtraOption) (grpcCCCacheKey, bool) {
+	dk, ok := comparableDialerKey(parent)
 	if !ok {
 		return grpcCCCacheKey{}, false
 	}
-	return grpcCCCacheKey{
+	key := grpcCCCacheKey{
 		dialer:        dk,
 		address:       address,
 		serverName:    serverName,
 		allowInsecure: allowInsecure,
 		userAgent:     userAgent,
 		ech:           echOpts,
-	}, true
+		tlsHandled:    tlsHandled,
+	}
+	if !tlsHandled {
+		key.tlsImpl = "tls"
+		if tlsOpt != nil {
+			if tlsOpt.AllowInsecure {
+				key.allowInsecure = true
+			}
+			if echOpts.IsEnabled() && echOpts.DNS == "" {
+				key.echDNS = tlsOpt.ECHDNS
+			}
+			if tlsOpt.TlsImplementation != "" {
+				key.tlsImpl = tlsOpt.TlsImplementation
+			}
+			if key.tlsImpl == "utls" {
+				key.utlsImitate = tlsOpt.UtlsImitate
+			}
+			if tlsOpt.TlsFragment {
+				key.tlsFragment = true
+				key.tlsFragLen = tlsOpt.TlsFragmentLength
+				key.tlsFragInt = tlsOpt.TlsFragmentInterval
+			}
+		}
+	}
+	return key, true
 }
 
 func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
@@ -297,10 +339,10 @@ func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	}
 }
 
-func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, dialer netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string, echOpts ech.Options) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
-	key, cacheable := grpcCCKey(dialer, address, serverName, allowInsecure, userAgent, echOpts)
+func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, parent netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt *dialer.ExtraOption) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
+	key, cacheable := grpcCCKeyFull(parent, address, serverName, allowInsecure, userAgent, echOpts, tlsHandled, tlsOpt)
 	if cacheable {
-		// Check globalCCMap BEFORE loading certificates or allocating TLS credentials.
+		// Check globalCCMap BEFORE constructing TLS dialers.
 		globalCCAccess.Lock()
 		if globalCCMap == nil {
 			globalCCMap = make(map[grpcCCCacheKey]*clientConnMeta)
@@ -313,37 +355,27 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 		globalCCAccess.Unlock()
 	}
 
-	echState, err := ech.NewState(echOpts)
-	if err != nil {
-		return nil, nil, grpcCCCacheKey{}, false, err
-	}
-
-	roots, err := cert.GetSystemCertPool()
-	if err != nil {
-		return nil, nil, grpcCCCacheKey{}, false, fmt.Errorf("failed to get system certificate pool: %w", err)
-	}
-	var certOption grpc.DialOption
-	if echState != nil {
-		certOption = grpc.WithTransportCredentials(&echCreds{
-			baseCfg: &tls.Config{
-				ServerName:         serverName,
-				RootCAs:            roots,
-				InsecureSkipVerify: allowInsecure,
-				NextProtos:         []string{"h2"},
-			},
-			echState: echState,
-			dialer:   dialer,
-			address:  address,
-		})
-	} else {
-		certOption = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: serverName, RootCAs: roots, InsecureSkipVerify: allowInsecure}))
+	transportDialer := parent
+	if !tlsHandled {
+		tlsCfg := &transportTls.TLSConfig{
+			Host:          address,
+			Sni:           serverName,
+			Alpn:          "h2",
+			AllowInsecure: allowInsecure,
+			ECH:           echOpts,
+		}
+		td, err := tlsCfg.Dialer(tlsOpt, parent)
+		if err != nil {
+			return nil, nil, grpcCCCacheKey{}, false, err
+		}
+		transportDialer = td
 	}
 
 	meta := &clientConnMeta{}
 	opts := []grpc.DialOption{
-		certOption,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(ctxGrpc context.Context, s string) (net.Conn, error) {
-			return dialer.DialContext(ctxGrpc, "tcp", s)
+			return transportDialer.DialContext(ctxGrpc, "tcp", s)
 		}), grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoff.Config{
 				BaseDelay:  500 * time.Millisecond,
@@ -358,11 +390,15 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 			PermitWithoutStream: true,
 		}),
 	}
+	if serverName != "" {
+		opts = append(opts, grpc.WithAuthority(serverName))
+	}
 	// Only override gRPC's own UA when a fingerprint-consistent one was
 	// derived; an empty WithUserAgent would blank the header entirely.
 	if userAgent != "" {
 		opts = append(opts, grpc.WithUserAgent(userAgent))
 	}
+	var err error
 	meta.cc, err = grpc.DialContext(ctx, address, opts...)
 	if err != nil {
 		return nil, nil, grpcCCCacheKey{}, false, err
@@ -381,92 +417,4 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 	globalCCMap[key] = meta
 	globalCCAccess.Unlock()
 	return meta, nil, key, true, nil
-}
-
-// echCreds implements credentials.TransportCredentials with ECH resolution and
-// transparent single-attempt retry on ECHRejectionError over a fresh TCP conn.
-type echCreds struct {
-	baseCfg  *tls.Config
-	echState *ech.State
-	dialer   netproxy.Dialer
-	address  string
-}
-
-func (c *echCreds) Info() credentials.ProtocolInfo {
-	return credentials.ProtocolInfo{
-		SecurityProtocol: "tls",
-		SecurityVersion:  "1.3",
-		ServerName:       c.baseCfg.ServerName,
-	}
-}
-
-func (c *echCreds) handshake(ctx context.Context, rawConn net.Conn, serverName string, echList []byte) (*tls.Conn, error) {
-	cfg := c.baseCfg.Clone()
-	cfg.ServerName = serverName
-	ech.ApplyStdTLS(cfg, echList)
-	conn := tls.Client(rawConn, cfg)
-	if err := conn.HandshakeContext(ctx); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
-func (c *echCreds) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	serverName := c.baseCfg.ServerName
-	if serverName == "" {
-		host, _, err := net.SplitHostPort(authority)
-		if err != nil {
-			host = authority
-		}
-		serverName = host
-	}
-	echList, err := c.echState.Resolve(ctx, serverName)
-	if err != nil {
-		return nil, nil, err
-	}
-	conn, err := c.handshake(ctx, rawConn, serverName, echList)
-	if err != nil {
-		if retryList, ok := c.echState.HandleRejection(serverName, err); ok && c.dialer != nil {
-			retryRaw, derr := c.dialer.DialContext(ctx, "tcp", c.address)
-			if derr != nil {
-				return nil, nil, derr
-			}
-			conn, err = c.handshake(ctx, retryRaw, serverName, retryList)
-			if err != nil {
-				return nil, nil, err
-			}
-		} else {
-			return nil, nil, err
-		}
-	}
-	state := conn.ConnectionState()
-	if state.NegotiatedProtocol == "" {
-		_ = conn.Close()
-		return nil, nil, fmt.Errorf("ech grpc: missing negotiated ALPN protocol")
-	}
-	return conn, credentials.TLSInfo{
-		State: state,
-		CommonAuthInfo: credentials.CommonAuthInfo{
-			SecurityLevel: credentials.PrivacyAndIntegrity,
-		},
-	}, nil
-}
-
-func (c *echCreds) ServerHandshake(net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	return nil, nil, errors.New("ech grpc: server handshake unsupported")
-}
-
-func (c *echCreds) Clone() credentials.TransportCredentials {
-	return &echCreds{
-		baseCfg:  c.baseCfg.Clone(),
-		echState: c.echState,
-		dialer:   c.dialer,
-		address:  c.address,
-	}
-}
-
-func (c *echCreds) OverrideServerName(serverNameOverride string) error {
-	c.baseCfg.ServerName = serverNameOverride
-	return nil
 }

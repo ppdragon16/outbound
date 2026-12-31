@@ -26,6 +26,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
+	tls2 "github.com/daeuniverse/outbound/transport/tls"
 	"golang.org/x/net/http2"
 )
 
@@ -941,6 +942,15 @@ func (p *h2ConnsPool) GetConn(nextDialer netproxy.Dialer, addr string, magicNetw
 	}
 	nextProto := ""
 	switch tlsConn := rawConn.(type) {
+	case *tls2.RealityUConn:
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, nil, err
+		}
+		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
+		if nextProto == "" {
+			nextProto = "h2"
+		}
 	case *utls.UConn:
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()

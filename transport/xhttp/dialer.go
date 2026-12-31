@@ -254,7 +254,7 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 				"spx": []string{ep.SpiderX},
 			}.Encode(),
 		}
-		realityDialer, err := transportTls.NewReality(u.String(), parentDialer)
+		realityDialer, err := transportTls.NewRealityWithOption(u.String(), parentDialer, baseOpt)
 		if err != nil {
 			return nil, false, err
 		}
