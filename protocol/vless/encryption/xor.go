@@ -16,7 +16,10 @@ import (
 
 func NewCTR(key, iv []byte) cipher.Stream {
 	k := pool.GetBuffer(32)
-	defer pool.PutBuffer(k)
+	defer func() {
+		clear(k)
+		pool.PutBuffer(k)
+	}()
 	blake3.DeriveKey(k, "VLESS", key) // avoids using key directly
 	block, _ := aes.NewCipher(k)
 	return cipher.NewCTR(block, iv)

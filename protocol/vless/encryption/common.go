@@ -338,7 +338,10 @@ type AEAD struct {
 
 func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
 	k := pool.GetBuffer(32)
-	defer pool.PutBuffer(k)
+	defer func() {
+		clear(k)
+		pool.PutBuffer(k)
+	}()
 	blake3.DeriveKey(k, unsafe.String(unsafe.SliceData(ctx), len(ctx)), key)
 	var aead cipher.AEAD
 	if useAES {

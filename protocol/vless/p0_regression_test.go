@@ -259,3 +259,59 @@ func TestConnWriteToUDPDomainAddrAndClosed(t *testing.T) {
 		t.Fatalf("WriteTo after Close err = %v, want net.ErrClosed", err)
 	}
 }
+
+type countingWriteMemConn struct {
+	memConn
+	writes int
+}
+
+func (c *countingWriteMemConn) Write(p []byte) (int, error) {
+	c.writes++
+	return c.memConn.Write(p)
+}
+
+func TestFlushHeaderSkipsAfterOnceWrite(t *testing.T) {
+	inner := &countingWriteMemConn{memConn: memConn{r: bytes.NewBuffer(nil), w: bytes.NewBuffer(nil)}}
+	c, err := NewConn(inner, Metadata{
+		Metadata: vmess.Metadata{
+			Metadata: protocol.Metadata{
+				IsClient: true,
+				Type:     protocol.MetadataTypeIPv4,
+				Hostname: "127.0.0.1",
+				Port:     443,
+			},
+			Network: "tcp",
+		},
+	}, make([]byte, 16))
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	defer c.Close()
+
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	before := inner.writes
+	c.flushHeader()
+	if inner.writes != before {
+		t.Fatalf("flushHeader invoked underlying Write after onceWrite: writes %d -> %d", before, inner.writes)
+	}
+}
+
+func TestPassword2KeyHashesNonUUIDLengths32To36(t *testing.T) {
+	validUUID := "b831381d-6324-4d53-ad4f-8cda48b30811"
+	gotUUID, err := Password2Key(validUUID)
+	if err != nil || len(gotUUID) != 16 {
+		t.Fatalf("Password2Key(validUUID) = (%x, %v)", gotUUID, err)
+	}
+	for _, pw := range []string{
+		"this-is-a-32-byte-non-uuid-pass!",
+		"this-is-a-36-byte-non-uuid-password!",
+		"short-pass",
+	} {
+		got, err := Password2Key(pw)
+		if err != nil || len(got) != 16 {
+			t.Fatalf("Password2Key(%q) = (%x, %v), want 16-byte UUIDv5", pw, got, err)
+		}
+	}
+}

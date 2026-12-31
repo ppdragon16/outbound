@@ -2,11 +2,16 @@ package encryption
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/mlkem"
+	"encoding/binary"
 	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/pool"
 )
 
 // TestClientRejectsTamperedServerPfsPublicKey verifies that ClientInstance.Handshake
@@ -177,4 +182,162 @@ func TestCommonConnWriteCoalescingAndSmallReadRoundTrip(t *testing.T) {
 			readAndVerify(t, c2, p3)
 		})
 	}
+}
+
+func TestHandshakePaddingIsZeroedNotDirtyPoolMemory(t *testing.T) {
+	// Poison a 4 KiB buffer in the pool with a sentinel pattern so a 1-RTT
+	// clientHello will pick it up if GetBuffer reuses it.
+	for range 16 {
+		b := pool.GetBuffer(4096)
+		for i := range b {
+			b[i] = 0xDE
+		}
+		pool.PutBuffer(b)
+	}
+	clientStr, serverStr := genTestKeys(t, "native", "0")
+	cliInst, err := NewClient(clientStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvInst, err := NewServer(serverStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvInst.Close()
+
+	// Capture client -> server wire bytes during handshake so we can decrypt
+	// the padding record directly with the server's private keys.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvConnCh := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			srvConnCh <- c
+		}
+	}()
+	c1, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2 := <-srvConnCh
+	defer c2.Close()
+
+	var captured bytes.Buffer
+	tee := io.TeeReader(c2, &captured)
+	serverDone := make(chan error, 1)
+	go func() {
+		sc, err := srvInst.Handshake(&readerOverrideConn{Conn: c2, r: tee}, nil)
+		if sc != nil {
+			_ = sc.Close()
+		}
+		serverDone <- err
+	}()
+
+	cc, err := cliInst.Handshake(c1)
+	if err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	defer cc.Close()
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+
+	wire := captured.Bytes()
+	ivLen := 16
+	relaysLen := srvInst.RelaysLength
+	pfsLen := 18 + 1184 + 32 + 16
+	if len(wire) < ivLen+relaysLen+pfsLen+18 {
+		t.Fatalf("captured wire too short: %d", len(wire))
+	}
+
+	// Re-derive nfsAEAD on server side from captured ivAndRelays (mirroring server.go).
+	iv := wire[:16]
+	relays := append([]byte(nil), wire[16:16+relaysLen]...)
+	var nfsKey []byte
+	var lastCTR interface{ XORKeyStream(dst, src []byte) }
+	for j, k := range srvInst.NfsSKeys {
+		if lastCTR != nil {
+			lastCTR.XORKeyStream(relays, relays[:32])
+		}
+		index := 32
+		if _, ok := k.(*mlkem.DecapsulationKey768); ok {
+			index = 1088
+		}
+		switch sk := k.(type) {
+		case *mlkem.DecapsulationKey768:
+			nfsKey, err = sk.Decapsulate(relays[:index])
+		case *ecdh.PrivateKey:
+			pub, perr := ecdh.X25519().NewPublicKey(relays[:index])
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			nfsKey, err = sk.ECDH(pub)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j == len(srvInst.NfsSKeys)-1 {
+			break
+		}
+		relays = relays[index:]
+		lastCTR = NewCTR(nfsKey, iv)
+		lastCTR.XORKeyStream(relays, relays[:32])
+		relays = relays[32:]
+	}
+	nfsAEAD := NewAEAD(iv, nfsKey, cc.UseAES)
+	// Advance nonce past pfsKeyExchange length (1) and pfsPublicKey (2).
+	IncreaseNonce(nfsAEAD.Nonce[:])
+	IncreaseNonce(nfsAEAD.Nonce[:])
+
+	padOff := ivLen + relaysLen + pfsLen
+	padLenBytes, err := nfsAEAD.Open(nil, nil, wire[padOff:padOff+18], nil)
+	if err != nil {
+		t.Fatalf("open padding length: %v", err)
+	}
+	padPayloadLen := int(binary.BigEndian.Uint16(padLenBytes))
+	padPlain, err := nfsAEAD.Open(nil, nil, wire[padOff+18:padOff+18+padPayloadLen], nil)
+	if err != nil {
+		t.Fatalf("open padding payload: %v", err)
+	}
+	for i, b := range padPlain {
+		if b != 0 {
+			t.Fatalf("padding plaintext[%d] = %#x, want 0 (leaked dirty pool buffer)", i, b)
+		}
+	}
+
+	// Ensure NewAEAD/NewCTR do not leave derived key bytes in the 32B pool.
+	for range 32 {
+		b := pool.GetBuffer(32)
+		clear(b)
+		pool.PutBuffer(b)
+	}
+	key := bytes.Repeat([]byte{0x42}, 32)
+	iv16 := bytes.Repeat([]byte{0x24}, 16)
+	_ = NewAEAD(iv16, key, true)
+	_ = NewCTR(key, iv16)
+	for range 32 {
+		b := pool.GetBuffer(32)
+		for i, v := range b {
+			if v != 0 {
+				pool.PutBuffer(b)
+				t.Fatalf("32B pool buffer[%d] = %#x after NewAEAD/NewCTR, want 0", i, v)
+			}
+		}
+		pool.PutBuffer(b)
+	}
+}
+
+type readerOverrideConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *readerOverrideConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
 }

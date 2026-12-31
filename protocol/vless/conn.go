@@ -169,7 +169,7 @@ func newConnContextWithAddons(ctx context.Context, conn net.Conn, metadata Metad
 		c.timerMu.Lock()
 		c.flushTimer = time.AfterFunc(100*time.Millisecond, func() {
 			// avoid the situation where the server sends messages first
-			_, _ = c.Write(nil)
+			c.flushHeader()
 		})
 		c.hasFlushTimer.Store(true)
 		c.timerMu.Unlock()
@@ -214,6 +214,16 @@ func (c *Conn) putReqHeader(dst []byte) int {
 		start += 1
 	}
 	return start
+}
+
+func (c *Conn) flushHeader() {
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	if c.closed.Load() || c.onceWrite || c.writeBroken || !c.metadata.IsClient {
+		return
+	}
+	c.stopFlushTimer()
+	_, _ = c.write(nil)
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {

@@ -199,6 +199,7 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 
 	padding := clientHello[ivAndRealysLength+pfsKeyExchangeLength:]
 	nfsAEAD.Seal(padding[:0], nil, putLength(lenBuf[:], paddingLength-18), nil)
+	clear(padding[18 : paddingLength-16])
 	nfsAEAD.Seal(padding[:18], nil, padding[18:paddingLength-16], nil)
 
 	if dl, ok := ctx.Deadline(); ok {

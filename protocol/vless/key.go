@@ -1,25 +1,19 @@
 package vless
 
 import (
-	"encoding/hex"
 	"fmt"
-	"strings"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/google/uuid"
 )
 
-func Password2Key(password string) (id []byte, err error) {
-	// UUID mapping
-	if l := len([]byte(password)); l < 32 || l > 36 {
-		password = common.StringToUUID5(password)
+func Password2Key(password string) ([]byte, error) {
+	id, err := uuid.Parse(password)
+	if err != nil {
+		id, err = uuid.Parse(common.StringToUUID5(password))
+		if err != nil {
+			return nil, fmt.Errorf("invalid UUID: %w", err)
+		}
 	}
-	password = strings.ReplaceAll(password, "-", "")
-	if len(password) != 32 {
-		return nil, fmt.Errorf("invalid UUID: %v", password)
-	}
-	id = make([]byte, 16)
-	if _, err := hex.Decode(id[:], []byte(password)); err != nil {
-		return nil, err
-	}
-	return id, nil
+	return id[:], nil
 }
