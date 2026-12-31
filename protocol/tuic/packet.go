@@ -122,6 +122,7 @@ type quicStreamPacketConn struct {
 
 	deferQuicConnFn func(quicConn quic.Connection, err error)
 	closeDeferFn    func()
+	client          *clientImpl
 
 	closeOnce sync.Once
 	closeErr  error
@@ -180,10 +181,18 @@ func (q *quicStreamPacketConn) close() (err error) {
 	defer q.mu.Unlock()
 	if q.closeDeferFn != nil {
 		defer q.closeDeferFn()
+	} else if q.client != nil {
+		defer func() {
+			q.client.udpIncomingPacketsMap.LoadAndDelete(q.connId)
+		}()
 	}
 	if q.deferQuicConnFn != nil {
 		defer func() {
 			q.deferQuicConnFn(q.quicConn, err)
+		}()
+	} else if q.client != nil {
+		defer func() {
+			q.client.deferQuicConn(q.quicConn, err)
 		}()
 	}
 	if q.incomingPackets != nil {
@@ -211,16 +220,21 @@ func (q *quicStreamPacketConn) close() (err error) {
 		// Best-effort: tell the server to release this UDP association.
 		// If it fails (stream limit, dead conn, etc.), the server
 		// will eventually timeout the association on its own.
-		buf := pool.NewPooledBuffer()
-		defer buf.Reset()
-		if e := NewDissociate(q.connId, Ver5).WriteTo(buf); e != nil {
-			return // non-fatal: we already closed the queue
-		}
+		// Dissociate wire format: [VER(1)][TYPE(1)][ASSOC_ID(2)].
+		q.writeMu.Lock()
+		hdr := q.hdrBuf[:4]
+		hdr[0] = Ver5
+		hdr[1] = byte(DissociateType)
+		hdr[2] = byte(q.connId >> 8)
+		hdr[3] = byte(q.connId)
+		var dissociateBuf [4]byte
+		copy(dissociateBuf[:], hdr)
+		q.writeMu.Unlock()
 		stream, e := q.quicConn.OpenUniStream()
 		if e != nil {
 			return // non-fatal
 		}
-		if _, e = buf.WriteTo(stream); e != nil {
+		if _, e = stream.Write(dissociateBuf[:]); e != nil {
 			return // non-fatal
 		}
 		_ = stream.Close()

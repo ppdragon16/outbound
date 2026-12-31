@@ -48,6 +48,7 @@ type directDialer struct {
 	resolver         *net.Resolver
 	fallbackResolver *net.Resolver
 	dialer           *net.Dialer
+	listenConfig     net.ListenConfig
 	option           Option
 	dnsCache         map[string]*dnsCacheEntry // keyed by "host:port"
 	dnsCacheMu       sync.RWMutex
@@ -91,10 +92,18 @@ func NewDirectDialer(option Option) netproxy.Dialer {
 		dialer.Control = control
 	}
 
+	var listenConfig net.ListenConfig
+	if option.Mark != 0 {
+		listenConfig.Control = func(_, _ string, c syscall.RawConn) error {
+			return netproxy.SoMarkControl(c, option.Mark)
+		}
+	}
+
 	return &directDialer{
 		resolver:         resolver,
 		fallbackResolver: fallbackResolver,
 		dialer:           dialer,
+		listenConfig:     listenConfig,
 		option:           option,
 		dnsCache:         make(map[string]*dnsCacheEntry),
 	}
@@ -105,22 +114,19 @@ func createResolver(mark int, dnsAddress string) *net.Resolver {
 		return nil
 	}
 
+	var dialer net.Dialer
+	if mark != 0 {
+		dialer.Control = func(_, _ string, c syscall.RawConn) error {
+			return netproxy.SoMarkControl(c, mark)
+		}
+	}
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			dialer := net.Dialer{}
-
-			if mark != 0 {
-				dialer.Control = func(_, _ string, c syscall.RawConn) error {
-					return netproxy.SoMarkControl(c, mark)
-				}
-			}
-
 			if dnsAddress != "" {
 				return dialer.DialContext(ctx, network, dnsAddress)
-			} else {
-				return dialer.DialContext(ctx, network, address)
 			}
+			return dialer.DialContext(ctx, network, address)
 		},
 	}
 }
@@ -558,13 +564,7 @@ func (d *directDialer) ListenPacket(ctx context.Context, _ string) (c net.Packet
 		c, err = net.ListenUDP("udp", nil)
 	} else {
 		// With mark
-		config := net.ListenConfig{
-			Control: func(network, address string, c syscall.RawConn) error {
-				return netproxy.SoMarkControl(c, d.option.Mark)
-			},
-		}
-
-		c, err = config.ListenPacket(ctx, "udp", "")
+		c, err = d.listenConfig.ListenPacket(ctx, "udp", "")
 	}
 	if err != nil {
 		return nil, err

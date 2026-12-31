@@ -635,13 +635,7 @@ func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *proto
 		incomingPackets:       incomingPackets,
 		udpRelayMode:          t.UdpRelayMode,
 		maxUdpRelayPacketSize: t.MaxUdpRelayPacketSize,
-		deferQuicConnFn:       t.deferQuicConn,
-		// Remove the packet queue from the map when the association closes, so
-		// idle/finished UDP associations don't leak their Packets (and channel)
-		// for the lifetime of the QUIC connection.
-		closeDeferFn: func() {
-			t.udpIncomingPacketsMap.LoadAndDelete(connId)
-		},
+		client:                t,
 		// deFraggers is lazily initialized on first fragmented packet.
 	}
 	return pc, nil

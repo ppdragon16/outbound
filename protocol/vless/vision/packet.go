@@ -27,6 +27,7 @@ type PacketConn struct {
 	closeErr    error
 	network     string
 	addr        string
+	addrPort    netip.AddrPort
 }
 
 func (c *PacketConn) getUDPReaderLocked() *iout.AdaptiveReader {
@@ -73,6 +74,9 @@ func (c *PacketConn) Write(b []byte) (n int, err error) {
 	case "tcp":
 		return c.Conn.Write(b)
 	case "udp":
+		if c.addrPort.IsValid() {
+			return c.WriteToAddrPort(b, c.addrPort)
+		}
 		return c.WriteTo(b, stringAddr(c.addr))
 	default:
 		return 0, fmt.Errorf("unsupported network: %s", c.network)

@@ -104,18 +104,28 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	if !c.onceWrite {
-		buf := pool.NewPooledBuffer()
-		defer buf.Reset()
-		err = WriteStreamRequest(buf, &StreamRequest{
-			Destination: c.addr,
-			UDP:         c.udp,
-			PacketAddr:  c.packetAddr,
-		})
-		if err != nil {
-			return 0, err
+		var flags uint16
+		if c.udp {
+			flags |= flagUDP
 		}
-		hdrLen := buf.Len()
-		buf.Write(b)
+		if c.packetAddr {
+			flags |= flagAddr
+		}
+		addrInfo, aerr := socks5.AddressFromString(c.addr)
+		if aerr != nil {
+			return 0, aerr
+		}
+		var hdrBuf [2 + 1 + 255 + 2]byte
+		binary.BigEndian.PutUint16(hdrBuf[:2], flags)
+		addrLen, werr := socks5.WriteAddrInfoInplace(addrInfo, hdrBuf[2:])
+		if werr != nil {
+			return 0, werr
+		}
+		hdrLen := 2 + addrLen
+		buf := pool.GetBuffer(hdrLen + len(b))
+		defer pool.PutBuffer(buf)
+		copy(buf, hdrBuf[:hdrLen])
+		copy(buf[hdrLen:], b)
 		type enqueuedTracker interface {
 			BytesEnqueued() uint32
 		}
@@ -124,7 +134,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		if hasTracker {
 			enqueuedBefore = tracker.BytesEnqueued()
 		}
-		written, werr := c.Conn.Write(buf.Bytes())
+		written, werr := c.Conn.Write(buf)
 		if werr != nil {
 			// Also poison when a smux Stream enqueued the StreamRequest frame
 			// into sendLoop before timing out in Phase 2 (written == 0, yet

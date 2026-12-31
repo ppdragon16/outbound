@@ -190,7 +190,9 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.id = id
 	s.chReaderWakeup = make(chan struct{}, 1)
 	s.chWriterWakeup = make(chan struct{}, 1)
-	s.chUpdate = make(chan struct{}, 1)
+	if sess.config.Version == 2 {
+		s.chUpdate = make(chan struct{}, 1)
+	}
 	s.frameSize = frameSize
 	s.sess = sess
 	s.die = make(chan struct{})
