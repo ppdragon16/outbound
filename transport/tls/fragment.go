@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/dialer"
@@ -75,6 +76,7 @@ func ParseFragmentRange(str string) (min, max int64, err error) {
 
 type FragmentConn struct {
 	net.Conn
+	done        atomic.Bool
 	maxLength   int64
 	minLength   int64
 	maxInterval int64
@@ -102,11 +104,28 @@ func (f *FragmentConn) WriteTo(w io.Writer) (int64, error) {
 }
 
 func (f *FragmentConn) Write(b []byte) (n int, err error) {
-	if len(b) <= 5 || b[0] != 22 {
+	if f.done.Load() || len(b) == 0 {
+		return f.Conn.Write(b)
+	}
+	// ApplicationData ends the handshake; stop inspecting all future writes.
+	if b[0] == 23 {
+		f.done.Store(true)
+		return f.Conn.Write(b)
+	}
+	// Only fragment exact plaintext ClientHello records (type=22, version=0x03xx,
+	// handshake_type=1, hsLen+4==recordPayloadLen). Any non-ClientHello handshake
+	// record (such as TLS 1.2 encrypted Finished) disables fragmentation so
+	// ciphertext/MAC is never split across multiple TLS records.
+	if b[0] == 22 && len(b) > 5 && b[5] != 1 {
+		f.done.Store(true)
+		return f.Conn.Write(b)
+	}
+	if len(b) < 9 || b[0] != 22 || b[1] != 0x03 || b[5] != 1 {
 		return f.Conn.Write(b)
 	}
 	recordLen := 5 + ((int(b[3]) << 8) | int(b[4]))
-	if len(b) < recordLen {
+	hsLen := (int(b[6]) << 16) | (int(b[7]) << 8) | int(b[8])
+	if len(b) < recordLen || hsLen+4 != recordLen-5 {
 		return f.Conn.Write(b)
 	}
 	data := b[5:recordLen]

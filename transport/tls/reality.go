@@ -143,20 +143,6 @@ func stripHybridKeyShareExtensions(exts []utls.TLSExtension) bool {
 	return changed
 }
 
-func rewriteALPNExtensions(exts []utls.TLSExtension, protos []string) bool {
-	if len(protos) == 0 {
-		return false
-	}
-	changed := false
-	for _, ext := range exts {
-		if alpn, ok := ext.(*utls.ALPNExtension); ok {
-			alpn.AlpnProtocols = protos
-			changed = true
-		}
-	}
-	return changed
-}
-
 func dropHybridKeyShare(uConn *utls.UConn) {
 	if !stripHybridKeyShareExtensions(uConn.Extensions) {
 		return
@@ -166,9 +152,6 @@ func dropHybridKeyShare(uConn *utls.UConn) {
 	}
 }
 
-// realityECDHEKey returns the TLS 1.3 ECDHE private key used by REALITY.
-// Newer uTLS versions populate KeyShareKeys and may leave the deprecated
-// EcdheKey field unset, so keep compatibility with both layouts.
 func realityECDHEKey(state *utls.PubClientHandshakeState) *ecdh.PrivateKey {
 	if state == nil {
 		return nil
@@ -196,11 +179,15 @@ type RealityUConn struct {
 }
 
 // NetConn returns the raw underlying connection, unwrapping any internal
-// realityConnWrapper so XTLS Vision can still splice directly onto *net.TCPConn.
+// realityConnWrapper and FragmentConn so XTLS Vision can still splice directly
+// onto *net.TCPConn and never fragments post-handshake inner ciphertext.
 func (c *RealityUConn) NetConn() net.Conn {
 	nc := c.UConn.NetConn()
 	if w, ok := nc.(*realityConnWrapper); ok {
-		return w.Conn
+		nc = w.Conn
+	}
+	if fc, ok := nc.(*FragmentConn); ok {
+		nc = fc.Conn
 	}
 	return nc
 }
@@ -499,7 +486,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				if !hybridHello {
 					stripHybridKeyShareExtensions(spec.Extensions)
 				}
-				rewriteALPNExtensions(spec.Extensions, x.alpn)
+				if len(x.alpn) > 0 {
+					spec.Extensions = EnsureALPNExtension(spec.Extensions, x.alpn)
+				}
 				uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, utls.HelloCustom)
 				if err = uConn.ApplyPreset(&spec); err != nil {
 					_ = uConn.Close()
@@ -523,7 +512,8 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				if !hybridHello && stripHybridKeyShareExtensions(uConn.Extensions) {
 					rebuilt = true
 				}
-				if rewriteALPNExtensions(uConn.Extensions, x.alpn) {
+				if len(x.alpn) > 0 {
+					uConn.Extensions = EnsureALPNExtension(uConn.Extensions, x.alpn)
 					rebuilt = true
 				}
 				if rebuilt {

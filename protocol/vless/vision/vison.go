@@ -117,6 +117,13 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 	} else {
 		return nil, fmt.Errorf("XTLS only supports TLS and REALITY directly for now: %T", ic)
 	}
+	// Unwrap FragmentConn so directWrite never treats inner TLS ciphertext
+	// starting with 0x16 as a plaintext ClientHello and preserves splice(2).
+	if fc, ok := c.Conn.(*tls.FragmentConn); ok {
+		if raw, ok := fc.Upstream().(net.Conn); ok {
+			c.Conn = raw
+		}
+	}
 	// Fallback for TLS implementations without VisionReadBuffers
 	// (crypto/tls always lands here, and so do utls builds that predate the
 	// accessor). The offset-based access is only correct while rawInput is a

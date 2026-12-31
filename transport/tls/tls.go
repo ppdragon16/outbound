@@ -70,7 +70,15 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 		InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
 	}
 	if len(s.Alpn) > 0 {
-		t.tlsConfig.NextProtos = strings.Split(s.Alpn, ",")
+		var protos []string
+		for _, tok := range strings.Split(s.Alpn, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				protos = append(protos, tok)
+			}
+		}
+		if len(protos) > 0 {
+			t.tlsConfig.NextProtos = protos
+		}
 	}
 
 	var err error
