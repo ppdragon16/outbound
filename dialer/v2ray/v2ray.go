@@ -126,6 +126,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	security := strings.ToLower(strings.TrimSpace(s.TLS))
 	proxyAddr := net.JoinHostPort(s.Add, string(s.Port))
 	netType := strings.ToLower(s.Net)
+	switch security {
+	case "", "none", "tls", "reality":
+	case "utls":
+		if netType != "meek" {
+			return nil, fmt.Errorf("%w: security: %v", dialer.UnexpectedFieldErr, s.TLS)
+		}
+	default:
+		return nil, fmt.Errorf("%w: security: %v", dialer.UnexpectedFieldErr, s.TLS)
+	}
 
 	// ShadowTLS v2/v3 is a middle layer: it wraps the raw tcp dialer so the
 	// whole transport stack (tls/ws/grpc/...) and the protocol ride inside
@@ -164,10 +173,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	switch netType {
 	case "ws", "websocket":
 		scheme := "ws"
-		sni := s.SNI
-		if sni == "" {
-			sni = s.Host
-		}
+		sni := s.effectiveSNI()
 		var wsECH ech.Options
 		wsOpt := option.WithFingerprint(s.Fingerprint)
 		switch security {
@@ -213,10 +219,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 	case "tcp":
 		if security == "tls" || security == "reality" {
-			sni := s.SNI
-			if sni == "" {
-				sni = s.Host
-			}
+			sni := s.effectiveSNI()
 			if security == "reality" {
 				d, err = s.buildRealityDialer(d, option, s.Alpn)
 			} else {
@@ -237,10 +240,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			return nil, fmt.Errorf("%w: type: %v", dialer.UnexpectedFieldErr, s.Type)
 		}
 	case "grpc":
-		sni := s.SNI
-		if sni == "" {
-			sni = s.Host
-		}
+		sni := s.effectiveSNI()
 		serviceName := s.Path
 		if serviceName == "" {
 			serviceName = "GunService"
@@ -276,7 +276,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			TLSHandled:      true,
 		}
 	case "http", "http2", "h2":
-		sni := s.SNI
+		sni := s.effectiveSNI()
 		if sni == "" {
 			sni = s.Add
 		}
@@ -324,10 +324,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		}
 	case "httpupgrade":
 		var upgradeOpt *dialer.ExtraOption
-		sni := s.SNI
-		if sni == "" {
-			sni = s.Host
-		}
+		sni := s.effectiveSNI()
 		host := s.Host
 		if host == "" {
 			host = s.Add
@@ -591,7 +588,7 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 		aid := dialer.FirstNonEmptyQuery(q, "alterId", "aid")
 		sni := dialer.FirstNonEmptyQuery(q, "peer", "sni")
 		tlsMode := ""
-		if q.Get("tls") == "1" {
+		if dialer.ParseBoolQuery(q, "tls") || strings.EqualFold(q.Get("tls"), "tls") || strings.EqualFold(q.Get("security"), "tls") {
 			tlsMode = "tls"
 		}
 		isReality := strings.EqualFold(q.Get("security"), "reality") || strings.EqualFold(q.Get("tls"), "reality")
@@ -660,6 +657,11 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 		info.Path = info.Host
 		info.Host = ""
 	}
+	if info.Net == "" || strings.EqualFold(info.Net, "none") {
+		info.Net = "tcp"
+	} else if strings.EqualFold(info.Net, "websocket") {
+		info.Net = "ws"
+	}
 	if info.Aid == "" {
 		info.Aid = "0"
 	}
@@ -692,6 +694,7 @@ func (s *V2Ray) ExportToURL() string {
 			common.SetValue(&query, "path", s.Path)
 		case "grpc":
 			common.SetValue(&query, "serviceName", s.Path)
+			common.SetValue(&query, "host", s.Host)
 		case "meek":
 			common.SetValue(&query, "url", s.Path)
 		}
@@ -829,11 +832,15 @@ func parseVMessLegacy(s string) (id, host, port string, ok bool) {
 	return id, host, port, true
 }
 
-func (s *V2Ray) buildRealityDialer(parent netproxy.Dialer, option *dialer.ExtraOption, alpn string) (netproxy.Dialer, error) {
-	sni := s.SNI
-	if sni == "" {
-		sni = s.Host
+func (s *V2Ray) effectiveSNI() string {
+	if s.SNI != "" {
+		return s.SNI
 	}
+	return s.Host
+}
+
+func (s *V2Ray) buildRealityDialer(parent netproxy.Dialer, option *dialer.ExtraOption, alpn string) (netproxy.Dialer, error) {
+	sni := s.effectiveSNI()
 	fp := option.EffectiveFingerprint(s.Fingerprint)
 	if fp == "" {
 		fp = "chrome"
@@ -862,10 +869,7 @@ func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOpt
 		return nil, err
 	}
 
-	sni := s.SNI
-	if sni == "" {
-		sni = s.Host
-	}
+	sni := s.effectiveSNI()
 	primary := xhttp.EndpointConfig{
 		Address:       net.JoinHostPort(s.Add, string(s.Port)),
 		Host:          s.Host,

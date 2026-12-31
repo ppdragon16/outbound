@@ -137,7 +137,8 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	}
 	// "tls,ws,ss,trojanc"
 	switch typ {
-	case "ws":
+	case "", "tcp", "original":
+	case "ws", "websocket":
 		host := s.Host
 		if host == "" {
 			host = s.Server
@@ -186,6 +187,8 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			return nil, err
 		}
 		parentDialer = httpUpgradeDialer.UseFingerprintName(fp)
+	default:
+		return nil, fmt.Errorf("%w: type: %v", dialer.UnexpectedFieldErr, s.Type)
 	}
 	if strings.HasPrefix(s.Encryption, "ss;") {
 		fields := strings.SplitN(s.Encryption, ";", 3)
@@ -273,7 +276,7 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		data.Path = q.Get("path")
 		data.Type = q.Get("type")
 		data.ServiceName = q.Get("serviceName")
-		if data.Type == "grpc" && data.ServiceName == "" {
+		if strings.EqualFold(data.Type, "grpc") && data.ServiceName == "" {
 			data.ServiceName = data.Path
 		}
 	}

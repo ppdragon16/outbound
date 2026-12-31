@@ -55,6 +55,9 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("%w: unsupported scheme %q", dialer.InvalidParameterErr, u.Scheme)
 	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("%w: empty http proxy host", dialer.InvalidParameterErr)
+	}
 	pwd, _ := u.User.Password()
 	strPort := u.Port()
 	if strPort == "" {
@@ -65,8 +68,8 @@ func ParseHTTPURL(link string) (data *HTTP, err error) {
 		}
 	}
 	port, err := strconv.Atoi(strPort)
-	if err != nil {
-		return nil, fmt.Errorf("error when parsing port: %w", err)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("%w: invalid port %q", dialer.InvalidParameterErr, strPort)
 	}
 	q := u.Query()
 	echOpts, err := dialer.ParseECH(q)

@@ -73,8 +73,11 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return nil, fmt.Errorf("%w: empty anytls host", dialer.InvalidParameterErr)
+	}
+	if p, perr := strconv.Atoi(u.Port()); perr != nil || p < 1 || p > 65535 {
+		return nil, fmt.Errorf("%w: invalid anytls port %q", dialer.InvalidParameterErr, u.Port())
 	}
 	q := u.Query()
 	sni := dialer.FirstNonEmptyQuery(q, "peer", "sni")
@@ -114,13 +117,17 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 	if err != nil {
 		return nil, err
 	}
-	// When no explicit SNI was set, sni defaults to "127.0.0.1" which cannot be
-	// queried for DNS HTTPS records. Fall back to the proxy hostname so ?ech=1
-	// works out of the box on domain-addressed anytls links.
-	if !explicitSNI && echOpts.IsEnabled() && echOpts.Config == "" && echOpts.QueryServerName == "" {
+	// When no explicit SNI was set, sni defaults to "127.0.0.1". With ECH
+	// enabled, the cleartext outer SNI is the ECH public_name and ServerName
+	// becomes the encrypted inner SNI / certificate identity, so fall back to
+	// the proxy domain for both sni and QueryServerName.
+	if !explicitSNI && echOpts.IsEnabled() {
 		if host := u.Hostname(); host != "" {
 			if _, ipErr := netip.ParseAddr(host); ipErr != nil {
-				echOpts.QueryServerName = host
+				sni = host
+				if echOpts.Config == "" && echOpts.QueryServerName == "" {
+					echOpts.QueryServerName = host
+				}
 			}
 		}
 	}

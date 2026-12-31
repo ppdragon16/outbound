@@ -159,13 +159,10 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 		typeName = "shadowsocks"
 	case ciphers.Aead2022CiphersConf[s.Cipher] != nil:
 		typeName = "shadowsocks_2022"
+	case ciphers.IsStreamCipher(s.Cipher):
+		typeName = "shadowsocks_stream"
 	default:
-		switch s.Cipher {
-		case "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb", "rc4-md5", "rc4-md5-6", "chacha20", "chacha20-ietf", "rc4", "none", "plain":
-			typeName = "shadowsocks_stream"
-		default:
-			return nil, fmt.Errorf("unsupported shadowsocks encryption method: %v", s.Cipher)
-		}
+		return nil, fmt.Errorf("unsupported shadowsocks encryption method: %v", s.Cipher)
 	}
 	dialer, err := protocol.NewDialer(typeName, parentDialer, protocol.Header{
 		ProxyAddress: proxyAddr,
@@ -283,7 +280,24 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 				return
 			}
 		}
-		t = "ss://" + l
+		// Re-encode raw userinfo before passing to url.Parse so passwords
+		// containing '/', '?', '#', '%', or '@' (common in base64 SS-2022 PSKs)
+		// are not truncated or percent-decoded.
+		at := -1
+		for i := len(l) - 1; i > 0; i-- {
+			if l[i] != '@' {
+				continue
+			}
+			if cu, cerr := url.Parse("ss://x@" + l[i+1:]); cerr == nil && cu.Hostname() != "" && cu.Port() != "" {
+				at = i
+				break
+			}
+		}
+		if at > 0 {
+			t = "ss://" + base64.RawURLEncoding.EncodeToString([]byte(l[:at])) + "@" + l[at+1:]
+		} else {
+			t = "ss://" + l
+		}
 		if len(r) > 0 {
 			t += "#" + r
 		}

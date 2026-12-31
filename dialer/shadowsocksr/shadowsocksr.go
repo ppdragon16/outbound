@@ -51,6 +51,12 @@ func NewShadowsocksR(link string) (dialer.Dialer, *dialer.Property, error) {
 }
 
 func (s *ShadowsocksR) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) (netproxy.Dialer, error) {
+	if s.Port < 1 || s.Port > 65535 {
+		return nil, fmt.Errorf("%w: invalid ssr port %d", dialer.InvalidParameterErr, s.Port)
+	}
+	if proto.NewProtocol(s.Proto) == nil {
+		return nil, fmt.Errorf("unsupported ssr protocol: %s", s.Proto)
+	}
 	d := parentDialer
 	obfsDialer, err := obfs.NewDialer(d, &obfs.ObfsParam{
 		ObfsHost:  s.Server,
@@ -64,7 +70,7 @@ func (s *ShadowsocksR) Dialer(option *dialer.ExtraOption, parentDialer netproxy.
 	d = obfsDialer
 	d, err = protocol.NewDialer("shadowsocks_stream", d, protocol.Header{
 		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-		Cipher:       s.Cipher,
+		Cipher:       strings.ToLower(s.Cipher),
 		Password:     s.Password,
 	})
 	if err != nil {
@@ -113,7 +119,7 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 		protoparam, _ := common.Base64UrlDecode(q.Get("protoparam"))
 		obfsparam, _ := common.Base64UrlDecode(q.Get("obfsparam"))
 		port, err := strconv.Atoi(pre[1])
-		if err != nil {
+		if err != nil || add == "" || port < 1 || port > 65535 {
 			return v, false
 		}
 		v = ShadowsocksR{
@@ -121,7 +127,7 @@ func ParseSSRURL(u string) (data *ShadowsocksR, err error) {
 			Server:     add,
 			Port:       port,
 			Password:   pswd,
-			Cipher:     pre[3],
+			Cipher:     strings.ToLower(pre[3]),
 			Proto:      pre[2],
 			ProtoParam: protoparam,
 			Obfs:       pre[4],

@@ -78,7 +78,24 @@ func TestParseAnytlsURLFingerprintAndDialer(t *testing.T) {
 }
 
 func TestParseAnytlsURLEmptyHost(t *testing.T) {
-	if _, err := parseAnytlsURL("anytls://pass@/?sni=example.com"); err == nil {
-		t.Fatal("expected error for empty anytls host")
+	for _, bad := range []string{
+		"anytls://pass@/?sni=example.com",
+		"anytls://pass@:443/?sni=example.com",
+		"anytls://pass@example.com/?sni=example.com",
+		"anytls://pass@example.com:70000/?sni=example.com",
+	} {
+		if _, err := parseAnytlsURL(bad); err == nil {
+			t.Fatalf("expected error for invalid anytls URL %q", bad)
+		}
+	}
+}
+
+func TestParseAnytlsURLECHSetsDomainSNI(t *testing.T) {
+	s, err := parseAnytlsURL("anytls://pass@ech-host.example:443?ech=1")
+	if err != nil {
+		t.Fatalf("parseAnytlsURL: %v", err)
+	}
+	if s.Sni != "ech-host.example" || s.ECH.QueryServerName != "ech-host.example" {
+		t.Fatalf("got Sni=%q QueryServerName=%q, want ech-host.example", s.Sni, s.ECH.QueryServerName)
 	}
 }

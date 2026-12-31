@@ -67,7 +67,10 @@ func parseMasqueURL(link string) (*Masque, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
+		return nil, dialer.InvalidParameterErr
+	}
+	if p, perr := strconv.Atoi(u.Port()); perr != nil || p < 1 || p > 65535 {
 		return nil, dialer.InvalidParameterErr
 	}
 	q := u.Query()

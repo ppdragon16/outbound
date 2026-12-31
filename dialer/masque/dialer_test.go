@@ -41,6 +41,17 @@ func TestParseMasqueURL(t *testing.T) {
 	if _, _, err := NewMasque("masque://"); err == nil {
 		t.Fatal("empty host must be rejected")
 	}
+	for _, bad := range []string{"masque://:443", "masque://example.com", "masque://example.com:70000"} {
+		if _, _, err := NewMasque(bad); err == nil {
+			t.Fatalf("invalid masque URL %q must be rejected", bad)
+		}
+	}
+	if _, err := NewDialer(nil, ":443", "", true, false, false, 0, "", false, 0); err == nil {
+		t.Fatal("NewDialer must reject empty host")
+	}
+	if _, err := NewDialer(nil, "example.com", "", true, false, false, 0, "", false, 0); err == nil {
+		t.Fatal("NewDialer must reject missing port")
+	}
 	if _, _, err := NewMasque("http://example.com"); err == nil {
 		t.Fatal("non-masque scheme must be rejected")
 	}

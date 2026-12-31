@@ -113,3 +113,56 @@ func TestParseVMessLegacyIPv6AndFragment(t *testing.T) {
 		t.Fatalf("unexpected legacy vmess: add=%q port=%q", v.Add, v.Port)
 	}
 }
+
+func TestV2RaySecurityValidationH2SNIGrpcExportAndVmessDefaults(t *testing.T) {
+	// 1. Unknown security must fail in Dialer() instead of silently downgrading to plaintext.
+	bad := &V2Ray{Protocol: "vless", ID: "b831381d-6324-4d53-ad4f-8cda48b30811", Add: "example.com", Port: "443", Net: "tcp", TLS: "relity"}
+	if _, err := bad.Dialer(nil, nil); err == nil {
+		t.Fatal("expected error for unknown security=relity")
+	}
+
+	// 2. utls security is only allowed on meek.
+	badUTLS := &V2Ray{Protocol: "vless", ID: "b831381d-6324-4d53-ad4f-8cda48b30811", Add: "example.com", Port: "443", Net: "tcp", TLS: "utls"}
+	if _, err := badUTLS.Dialer(nil, nil); err == nil {
+		t.Fatal("expected error for security=utls on tcp")
+	}
+
+	// 3. vless + grpc ExportToURL preserves host.
+	g, err := ParseVlessURL("vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?type=grpc&security=tls&host=grpc.example.com&serviceName=gun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := ParseVlessURL(g.ExportToURL())
+	if err != nil || g2.Host != "grpc.example.com" {
+		t.Fatalf("vless grpc round-trip lost host: %+v err=%v url=%q", g2, err, g.ExportToURL())
+	}
+
+	// 4. effectiveSNI falls back SNI -> Host.
+	h2 := &V2Ray{Add: "1.2.3.4", Host: "cdn.example.com"}
+	if got := h2.effectiveSNI(); got != "cdn.example.com" {
+		t.Fatalf("effectiveSNI() = %q, want cdn.example.com", got)
+	}
+
+	// 5. ParseVmessURL defaults empty/none Net to "tcp" and parses legacy ?tls=true / ?security=tls.
+	for _, q := range []string{"#frag", "?obfs=none&tls=true", "?obfs=websocket&security=tls"} {
+		body := base64.RawStdEncoding.EncodeToString([]byte("auto:11111111-2222-3333-4444-555555555555@example.com:443"))
+		v, err := ParseVmessURL("vmess://" + body + q)
+		if err != nil {
+			t.Fatalf("ParseVmessURL(%q): %v", q, err)
+		}
+		if q == "#frag" && v.Net != "tcp" {
+			t.Fatalf("empty obfs Net = %q, want tcp", v.Net)
+		}
+		if strings.Contains(q, "obfs=none") && (v.Net != "tcp" || v.TLS != "tls") {
+			t.Fatalf("obfs=none&tls=true got net=%q tls=%q", v.Net, v.TLS)
+		}
+		if strings.Contains(q, "security=tls") && (v.Net != "ws" || v.TLS != "tls") {
+			t.Fatalf("obfs=websocket&security=tls got net=%q tls=%q", v.Net, v.TLS)
+		}
+	}
+	jsonNoNet := base64.RawStdEncoding.EncodeToString([]byte(`{"add":"example.com","port":"443","id":"11111111-2222-3333-4444-555555555555"}`))
+	vj, err := ParseVmessURL("vmess://" + jsonNoNet)
+	if err != nil || vj.Net != "tcp" {
+		t.Fatalf("JSON vmess without net = (%+v, %v), want Net=tcp", vj, err)
+	}
+}

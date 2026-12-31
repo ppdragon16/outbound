@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 
 	"github.com/daeuniverse/outbound/common/ech"
@@ -43,8 +44,12 @@ type Dialer struct {
 // early data on a resumed session; mtu (0 = safe protocol default) is the QUIC
 // Initial packet size, i.e. the path MTU budget.
 func NewDialer(parent netproxy.Dialer, addr, sni string, allowInsecure, preferV2, zeroRTT bool, mtu int, congestionControl string, strict bool, bandwidth uint64) (*Dialer, error) {
-	if addr == "" {
-		return nil, fmt.Errorf("masque: proxy address is required")
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return nil, fmt.Errorf("masque: invalid proxy address %q", addr)
+	}
+	if p, perr := strconv.Atoi(portStr); perr != nil || p < 1 || p > 65535 {
+		return nil, fmt.Errorf("masque: invalid proxy port %q", portStr)
 	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
