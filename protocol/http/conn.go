@@ -313,7 +313,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			}
 		}
 
-		connectHttp1 := func(rawConn net.Conn) (n int, err error) {
+		connectHttp1 := func(rawConn net.Conn) (n int, published bool, err error) {
 			// The CONNECT exchange has no caller context (this dial is lazy, so
 			// DialContext never sees the write), and a proxy that accepts TCP
 			// and then stays silent would wedge this first write forever — and
@@ -322,7 +322,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			// the caller set before the handshake are re-applied by
 			// finishShakeFuncs once the conn is published.
 			if err := rawConn.SetDeadline(time.Now().Add(httpConnectHandshakeTimeout)); err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			deadlineCleared := false
 			defer func() {
@@ -366,16 +366,16 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 					_, _ = hdrBuf.Write(plainTrailing)
 				}
 				if _, err = rawConn.Write(hdrBuf.Bytes()); err != nil {
-					return 0, err
+					return 0, false, err
 				}
 				// Clear the handshake deadline before publishConn replays any
 				// caller-installed pre-handshake deadlines.
 				_ = rawConn.SetDeadline(time.Time{})
 				deadlineCleared = true
 				if err := c.publishConn(rawConn, false, true); err != nil {
-					return 0, err
+					return 0, false, err
 				}
-				return len(b), nil
+				return len(b), true, nil
 			} else {
 				readReq := req
 				if directHTTP1Connect {
@@ -403,13 +403,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 					}
 					reqBytes = append(reqBytes, "\r\n"...)
 					if _, err = rawConn.Write(reqBytes); err != nil {
-						return 0, err
+						return 0, false, err
 					}
 					readReq = connectMethodReq
 				} else {
 					err = req.WriteProxy(rawConn)
 					if err != nil {
-						return 0, err
+						return 0, false, err
 					}
 				}
 				// We should read tcp connection here, and we will be guaranteed higher priority by chShakeFinished.
@@ -430,14 +430,14 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 					if resp != nil {
 						resp.Body.Close()
 					}
-					return 0, err
+					return 0, false, err
 				}
 				resp.Body.Close()
 				if resp.StatusCode != 200 {
 					br.Reset(nil)
 					httpConnectReaderPool.Put(br)
 					err = fmt.Errorf("connect server using proxy error, StatusCode [%d]", resp.StatusCode)
-					return 0, err
+					return 0, false, err
 				}
 				_ = rawConn.SetDeadline(time.Time{})
 				deadlineCleared = true
@@ -452,11 +452,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				// until after buffered.Write(b) completes so concurrent Writes
 				// stay serialized behind muShake until the initial payload lands.
 				if err := c.publishConn(buffered, false, false); err != nil {
-					return 0, err
+					return 0, false, err
 				}
 				n, werr := buffered.Write(b)
 				c.established.Store(&buffered)
-				return n, werr
+				return n, true, werr
 			}
 		}
 
@@ -555,10 +555,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, err
 			}
-			n, err := connectHttp1(conn)
+			n, published, err := connectHttp1(conn)
 			if err != nil {
-				_ = conn.Close()
-				return 0, err
+				if !published {
+					_ = conn.Close()
+					return 0, err
+				}
+				return n, err
 			}
 			return n, nil
 		}
@@ -583,10 +586,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		} else {
 			// Reuse the already-negotiated HTTP/1.1 TLS connection from GetConn
 			// rather than leaking rawConn and dialing a second connection.
-			n, err := connectHttp1(rawConn)
+			n, published, err := connectHttp1(rawConn)
 			if err != nil {
-				_ = rawConn.Close()
-				return 0, err
+				if !published {
+					_ = rawConn.Close()
+					return 0, err
+				}
+				return n, err
 			}
 			return n, nil
 		}

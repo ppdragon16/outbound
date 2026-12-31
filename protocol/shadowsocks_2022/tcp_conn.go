@@ -150,6 +150,9 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	if c.readClosed.Load() {
 		return 0, net.ErrClosed
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
 
 	if n = c.bufReader.Read(b); n > 0 {
 		return n, nil
@@ -284,13 +287,21 @@ func EncodeRequestHeaderInPlace(typ uint8, ts uint64, addr *socks5.AddressInfo, 
 		return 0, 0, 0, err
 	}
 
-	// 2. 写入 PaddingLen (2 bytes, SS2022 目前固定为 0)
-	if len(dstVar) < curr+2 {
+	// 2. 写入 PaddingLen (2 bytes). Per SIP022 §3.1.2, an empty initial payload
+	// must carry random padding in [1, 900] bytes so servers do not reject it.
+	padLen := 0
+	if len(b) == 0 {
+		padLen = 1 + fastrand.Intn(900)
+	}
+	if len(dstVar) < curr+2+padLen {
 		return 0, 0, 0, io.ErrShortBuffer
 	}
-	binary.BigEndian.PutUint16(dstVar[curr:], 0)
+	binary.BigEndian.PutUint16(dstVar[curr:], uint16(padLen))
+	if padLen > 0 {
+		_, _ = fastrand.Read(dstVar[curr+2 : curr+2+padLen])
+	}
 
-	vHeaderOff := curr + 2
+	vHeaderOff := curr + 2 + padLen
 
 	// 3. 确定 Payload 填充限制 (协议 16KB vs 缓冲区剩余空间)
 	vMaxConsumeOff := min(TCPChunkMaxLen, len(dstVar))

@@ -182,3 +182,49 @@ func TestUDPConnReadFromAddrPortLargeReplyWithSmallCallerBuf(t *testing.T) {
 		t.Fatalf("addr = %v, want 8.8.8.8:53", ap)
 	}
 }
+
+func TestTCPConnZeroLenReadPreservesBufferedPlaintext(t *testing.T) {
+	conf := ciphers.AeadCiphersConf["aes-128-gcm"]
+	key := bytes.Repeat([]byte{0x66}, conf.KeyLen)
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	ss := NewTCPConn(c1, conf, key, &socks5.AddressInfo{
+		Type: socks5.AddressTypeIPv4,
+		IP:   netip.MustParseAddr("1.1.1.1"),
+		Port: 80,
+	}).(*TCPConn)
+	defer ss.Close()
+
+	go func() {
+		salt := bytes.Repeat([]byte{0x07}, conf.SaltLen)
+		aead, err := CreateCipher(key, salt, conf)
+		if err != nil {
+			return
+		}
+		var nonce [12]byte
+		var lenPlain [2]byte
+		binary.BigEndian.PutUint16(lenPlain[:], 16)
+		var frame []byte
+		frame = append(frame, salt...)
+		frame = aead.Seal(frame, nonce[:], lenPlain[:], nil)
+		common.BytesIncLittleEndian(nonce[:])
+		frame = aead.Seal(frame, nonce[:], []byte("0123456789abcdef"), nil)
+		_, _ = c2.Write(frame)
+	}()
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(ss, head); err != nil {
+		t.Fatalf("initial Read: %v", err)
+	}
+	if n, err := ss.Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	tail := make([]byte, 12)
+	if _, err := io.ReadFull(ss, tail); err != nil {
+		t.Fatalf("tail Read: %v", err)
+	}
+	if string(head)+string(tail) != "0123456789abcdef" {
+		t.Fatalf("got %q, want %q", string(head)+string(tail), "0123456789abcdef")
+	}
+}

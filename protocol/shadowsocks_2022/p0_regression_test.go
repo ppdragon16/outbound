@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/ciphers"
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
@@ -204,5 +206,87 @@ func TestUdpConnClientSessionIDVerificationAndUnmap(t *testing.T) {
 	}
 	if socks5.AddressType(plain[11]) != socks5.AddressTypeIPv4 {
 		t.Fatalf("mapped IPv4 encoded as ATYP=%d, want IPv4 (%d)", plain[11], socks5.AddressTypeIPv4)
+	}
+}
+
+func TestTCPConnZeroLenReadAndSIP022EmptyInitialPadding(t *testing.T) {
+	conf := ciphers.Aead2022CiphersConf["2022-blake3-aes-128-gcm"]
+	psk := bytes.Repeat([]byte{0x77}, conf.KeyLen)
+
+	// 1. Read(nil) must preserve buffered plaintext.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	ss := NewTCPConn(c1, conf, [][]byte{psk}, psk, &socks5.AddressInfo{
+		Type: socks5.AddressTypeIPv4,
+		IP:   netip.MustParseAddr("1.1.1.1"),
+		Port: 443,
+	}).(*TCPConn)
+	ss.requestSaltLen = uint8(conf.SaltLen)
+	defer ss.Close()
+
+	go func() {
+		salt := bytes.Repeat([]byte{0x09}, conf.SaltLen)
+		aead, err := CreateCipher(psk, salt, conf)
+		if err != nil {
+			return
+		}
+		var nonce [12]byte
+		var hdr [11]byte
+		hdr[0] = HeaderTypeServerStream
+		binary.BigEndian.PutUint64(hdr[1:9], uint64(time.Now().Unix()))
+		copy(hdr[9:11], []byte{0, 0})
+		_ = hdr
+		var frame []byte
+		frame = append(frame, salt...)
+		// Server fixed header: Type(1)+TS(8)+ReqSalt(16)+InitPayloadLen(2)
+		srvHdr := make([]byte, 1+8+conf.SaltLen+2)
+		srvHdr[0] = HeaderTypeServerStream
+		binary.BigEndian.PutUint64(srvHdr[1:9], uint64(time.Now().Unix()))
+		binary.BigEndian.PutUint16(srvHdr[9+conf.SaltLen:], 16)
+		frame = aead.Seal(frame, nonce[:], srvHdr, nil)
+		common.BytesIncLittleEndian(nonce[:])
+		frame = aead.Seal(frame, nonce[:], []byte("0123456789abcdef"), nil)
+		_, _ = c2.Write(frame)
+	}()
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(ss, head); err != nil {
+		t.Fatalf("initial Read: %v", err)
+	}
+	if n, err := ss.Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	tail := make([]byte, 12)
+	if _, err := io.ReadFull(ss, tail); err != nil {
+		t.Fatalf("tail Read: %v", err)
+	}
+	if string(head)+string(tail) != "0123456789abcdef" {
+		t.Fatalf("got %q, want %q", string(head)+string(tail), "0123456789abcdef")
+	}
+
+	// 2. EncodeRequestHeaderInPlace with empty initial payload must emit padding in [1, 900].
+	var dstFixed [11]byte
+	var dstVar [2048]byte
+	fLen, vLen, consumed, err := EncodeRequestHeaderInPlace(
+		HeaderTypeClientStream,
+		uint64(time.Now().Unix()),
+		&socks5.AddressInfo{Type: socks5.AddressTypeIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 80},
+		nil,
+		dstFixed[:],
+		dstVar[:],
+	)
+	if err != nil {
+		t.Fatalf("EncodeRequestHeaderInPlace: %v", err)
+	}
+	if fLen != 11 || consumed != 0 {
+		t.Fatalf("unexpected fLen=%d consumed=%d", fLen, consumed)
+	}
+	// IPv4 addr is 7 bytes (ATYP+4+2), followed by 2-byte padding len.
+	padLen := int(binary.BigEndian.Uint16(dstVar[7:9]))
+	if padLen < 1 || padLen > 900 {
+		t.Fatalf("empty initial payload padLen = %d, want [1, 900]", padLen)
+	}
+	if vLen != 7+2+padLen {
+		t.Fatalf("vLen = %d, want %d", vLen, 7+2+padLen)
 	}
 }

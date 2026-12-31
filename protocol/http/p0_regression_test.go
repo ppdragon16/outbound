@@ -252,3 +252,70 @@ func TestPlainHTTPForwardPreservesBodyBeyondBufioBuffer(t *testing.T) {
 		t.Fatal("timed out waiting for proxy to receive full body")
 	}
 }
+
+type postConnectFailWriteConn struct {
+	net.Conn
+	closed      atomic.Bool
+	writes      atomic.Int32
+	partialErr  error
+	partialN    int
+	failOnWrite int32
+}
+
+func (c *postConnectFailWriteConn) Write(p []byte) (int, error) {
+	n := c.writes.Add(1)
+	if n == c.failOnWrite {
+		return c.partialN, c.partialErr
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *postConnectFailWriteConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestConnectHttp1PostPublishWriteErrorKeepsConnOpen(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer serverSide.Close()
+
+	wrapped := &postConnectFailWriteConn{
+		Conn:        clientSide,
+		partialN:    3,
+		partialErr:  errors.New("write deadline exceeded"),
+		failOnWrite: 2, // 1st write is CONNECT request; 2nd is initial payload after publishConn
+	}
+	go func() {
+		br := bufio.NewReader(serverSide)
+		_, _ = http.ReadRequest(br)
+		_, _ = serverSide.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	}()
+
+	proxy := &HttpProxy{Addr: "proxy:8080"}
+	c := NewConn(&fixedDialer{conn: wrapped}, proxy, "example.com:443", "tcp")
+	n, err := c.Write([]byte("hello"))
+	if err == nil || !errors.Is(err, wrapped.partialErr) {
+		t.Fatalf("Write err = %v, want %v", err, wrapped.partialErr)
+	}
+	if n != 3 {
+		t.Fatalf("Write n = %d, want 3 (partial write preserved)", n)
+	}
+	if wrapped.closed.Load() {
+		t.Fatal("underlying conn was closed after publishConn succeeded")
+	}
+	_ = c.Close()
+}
+
+type fixedDialer struct {
+	conn net.Conn
+}
+
+func (d *fixedDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return d.conn, nil
+}
+func (d *fixedDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
+	return nil, errors.New("unsupported")
+}
+func (d *fixedDialer) Connect() error    { return nil }
+func (d *fixedDialer) Disconnect() error { return nil }
+func (d *fixedDialer) Alive() bool       { return true }

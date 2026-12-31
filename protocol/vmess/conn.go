@@ -399,6 +399,13 @@ func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 	// the conservative bound because the generator's actual padding is consumed
 	// by the seal itself.
 	if len(b)+int(c.writeBodyCipher.Overhead())+int(c.writePaddingGenerator.MaxPaddingLen()) > math.MaxUint16 {
+		if len(preWrite) > 0 {
+			if _, werr := iout.WriteFull(c.Conn, preWrite); werr != nil {
+				c.writeBroken = true
+				c.writeErr = werr
+				return 0, werr
+			}
+		}
 		return 0, fmt.Errorf("%w (%d bytes sealed): %w",
 			ErrDatagramTooLarge, len(b), netproxy.DatagramDropped(io.ErrShortBuffer))
 	}
@@ -811,40 +818,6 @@ func isTimeoutErr(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func (c *Conn) readWholeChunkFromPool() (b []byte, err error) {
-	c.readMutex.Lock()
-	defer func() {
-		if c.readClosed.Load() {
-			c.releaseReadStateLocked()
-		}
-		c.readMutex.Unlock()
-		if c.readClosed.Load() {
-			c.readMutex.Lock()
-			c.releaseReadStateLocked()
-			c.readMutex.Unlock()
-		}
-	}()
-	if c.readClosed.Load() {
-		return nil, net.ErrClosed
-	}
-	if err = c.ensureReadInitLocked(); err != nil {
-		return nil, err
-	}
-	if c.readNonce.size == 0 {
-		return nil, net.ErrClosed
-	}
-	if c.indexToRead < len(c.leftToRead) {
-		rem := c.leftToRead[c.indexToRead:]
-		out := pool.GetBuffer(len(rem))
-		copy(out, rem)
-		pool.PutBuffer(c.leftToRead)
-		c.leftToRead = nil
-		c.indexToRead = 0
-		return out, nil
-	}
-	return c.readChunkFromPool()
-}
-
 func (c *Conn) readPacketInto(p []byte) (n int, addr netip.AddrPort, needResolve bool, err error) {
 	c.readMutex.Lock()
 	defer func() {
@@ -937,32 +910,6 @@ func (c *Conn) readPacketInto(p []byte) (n int, addr netip.AddrPort, needResolve
 		return copy(p, chunk), netip.AddrPort{}, true, nil
 	}
 	return len(chunk), netip.AddrPort{}, true, nil
-}
-
-func (c *Conn) readChunkFromPool() (b []byte, err error) {
-	size, padding, err := c.readSize()
-	if err != nil {
-		return nil, err
-	}
-	minSize := c.readBodyCipher.Overhead() + int(padding)
-	if int(size) < minSize {
-		return nil, fmt.Errorf("vmess: invalid chunk size %d (minimum %d)", size, minSize)
-	}
-	// terminal signal
-	if int(size) == minSize {
-		return nil, io.EOF
-	}
-	b = pool.GetBuffer(int(size))
-	if _, err = io.ReadFull(c.getReaderLocked(), b); err != nil {
-		pool.PutBuffer(b)
-		return nil, err
-	}
-	out, err := c.readBodyCipher.Open(b[:0], c.readNonce.next(), b[:len(b)-int(padding)], nil)
-	if err != nil {
-		pool.PutBuffer(b)
-		return nil, err
-	}
-	return out, nil
 }
 
 func (c *Conn) EncryptRespHeaderFromPool(header []byte) (b []byte, err error) {

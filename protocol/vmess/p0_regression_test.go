@@ -374,7 +374,7 @@ func (c *blockingReadConn) Close() error {
 	return nil
 }
 
-func TestReadWholeChunkFromPoolReleasesReaderOnConcurrentClose(t *testing.T) {
+func TestReadPacketIntoReleasesReaderOnConcurrentClose(t *testing.T) {
 	underlay := &blockingReadConn{
 		entered: make(chan struct{}),
 		closed:  make(chan struct{}),
@@ -395,12 +395,12 @@ func TestReadWholeChunkFromPoolReleasesReaderOnConcurrentClose(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = c.readWholeChunkFromPool()
+		_, _, _, _ = c.readPacketInto(make([]byte, 128))
 	}()
 
 	<-underlay.entered
-	// Close runs while readWholeChunkFromPool holds readMutex (TryLock fails),
-	// so readWholeChunkFromPool's defer must release c.reader.
+	// Close runs while readPacketInto holds readMutex (TryLock fails),
+	// so readPacketInto's defer must release c.reader.
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -410,6 +410,30 @@ func TestReadWholeChunkFromPoolReleasesReaderOnConcurrentClose(t *testing.T) {
 	leaked := c.reader != nil || c.leftToRead != nil
 	c.readMutex.Unlock()
 	if leaked {
-		t.Fatal("AdaptiveReader or leftToRead leaked after readWholeChunkFromPool + concurrent Close")
+		t.Fatal("AdaptiveReader or leftToRead leaked after readPacketInto + concurrent Close")
 	}
 }
+
+func TestWritePacketFlushesPreWriteOnOversizedDatagram(t *testing.T) {
+	var wire bytes.Buffer
+	c := &Conn{
+		Conn:                  &preWriteCaptureConn{w: &wire},
+		writeBodyCipher:       inPlaceIdentityAEAD{overhead: 16},
+		writePaddingGenerator: fixedPaddingGenerator{pad: 0},
+	}
+	preWrite := []byte("RESP-HEADER")
+	_, err := c.writePacket(make([]byte, 70000), preWrite)
+	if err == nil {
+		t.Fatal("expected ErrDatagramTooLarge")
+	}
+	if !bytes.Equal(wire.Bytes(), preWrite) {
+		t.Fatalf("preWrite not flushed on oversized datagram: got %q, want %q", wire.Bytes(), preWrite)
+	}
+}
+
+type preWriteCaptureConn struct {
+	blockingReadConn
+	w *bytes.Buffer
+}
+
+func (c *preWriteCaptureConn) Write(p []byte) (int, error) { return c.w.Write(p) }

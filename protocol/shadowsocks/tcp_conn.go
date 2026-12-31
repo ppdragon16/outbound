@@ -124,6 +124,9 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	if c.readClosed.Load() {
 		return 0, net.ErrClosed
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
 
 	// 1. Prioritize reading from buffered leftover data (zero-copy)
 	if n = c.bufReader.Read(b); n > 0 {
@@ -351,6 +354,9 @@ type ReusableReader struct {
 }
 
 func (r *ReusableReader) Fill(data []byte, consumed int) {
+	if r.data != nil && (len(r.data) == 0 || len(data) == 0 || &r.data[0] != &data[0]) {
+		r.Reset()
+	}
 	r.data = data
 	r.offset = consumed
 }

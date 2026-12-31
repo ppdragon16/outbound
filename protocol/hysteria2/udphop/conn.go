@@ -82,7 +82,8 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval time.Duration, dialFunc d
 		return nil, InvalidPortError{addr.PortStr}
 	}
 
-	curConn, err := dialFunc(addr.PickRandomAddr())
+	pickedAddr := addr.PickRandomAddr()
+	curConn, err := dialFunc(pickedAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -98,14 +99,14 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval time.Duration, dialFunc d
 		cancel:       cancel,
 	}
 	hConn.recvWG.Add(1)
-	go hConn.recvLoop(curConn)
+	go hConn.recvLoop(curConn, pickedAddr)
 	if hopInterval > 0 {
 		go hConn.hopLoop()
 	}
 	return hConn, nil
 }
 
-func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
+func (u *udpHopPacketConn) recvLoop(conn net.Conn, pickedAddr net.Addr) {
 	defer u.recvWG.Done()
 	// The underlying socket is connected, so the remote is fixed for this
 	// recvLoop's lifetime — resolve both addr forms once instead of per packet.
@@ -113,6 +114,13 @@ func (u *udpHopPacketConn) recvLoop(conn net.Conn) {
 	var remoteAddrPort netip.AddrPort
 	if ua, ok := remoteAddr.(*net.UDPAddr); ok {
 		remoteAddrPort = ua.AddrPort()
+	} else if ap, err := P.ToAddrPort(remoteAddr); err == nil {
+		remoteAddrPort = ap
+	}
+	if !remoteAddrPort.IsValid() && pickedAddr != nil {
+		if ap, err := P.ToAddrPort(pickedAddr); err == nil {
+			remoteAddrPort = ap
+		}
 	}
 	for {
 		buf := pool.GetBuffer(udpBufferSize)
@@ -199,7 +207,8 @@ func (u *udpHopPacketConn) hop() {
 	if u.ctx.Err() != nil {
 		return
 	}
-	newConn, err := u.dialFunc(u.addr.PickRandomAddr())
+	pickedAddr := u.addr.PickRandomAddr()
+	newConn, err := u.dialFunc(pickedAddr)
 	if err != nil {
 		// Could be temporary, just skip this hop
 		return
@@ -232,7 +241,7 @@ func (u *udpHopPacketConn) hop() {
 		_ = trySetWriteBuffer(u.currentConn, u.writeBufferSize)
 	}
 	u.recvWG.Add(1)
-	go u.recvLoop(newConn)
+	go u.recvLoop(newConn, pickedAddr)
 }
 
 func (u *udpHopPacketConn) recvPacket(b []byte) (int, net.Addr, netip.AddrPort, error) {
@@ -267,10 +276,9 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 // fork's basicConn.ReadPacket (it type-asserts this exact signature before
 // falling back to ReadFrom). A successful return must carry a valid AddrPort:
 // quic-go treats an invalid one as "fast path unsupported" and re-reads the
-// socket via ReadFrom, silently dropping the packet. This holds because the
-// underlying socket is dialed as "udp" — direct dialers always yield a
-// *net.UDPAddr RemoteAddr. (Chained dialers that return custom Addr types
-// never reach this code as valid UDP anyway.)
+// socket via ReadFrom, silently dropping the packet. For chained dialers whose
+// RemoteAddr is not *net.UDPAddr, recvLoop falls back to ToAddrPort on
+// RemoteAddr and then the picked UDPAddr.
 func (u *udpHopPacketConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
 	n, _, addr, err = u.recvPacket(b)
 	return n, addr, err

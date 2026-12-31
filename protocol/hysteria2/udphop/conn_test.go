@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/netproxy"
 )
 
 // TestRecvQueueValueSendIsAllocFree pins the performance contract of
@@ -452,5 +454,49 @@ func TestReadDeadlineDoesNotKillRecvLoop(t *testing.T) {
 	}
 	if string(buf[:n]) != "after-timeout" {
 		t.Fatalf("payload = %q, want %q", buf[:n], "after-timeout")
+	}
+}
+
+type proxyAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *proxyAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestReadFromAddrPortValidForChainedDialerProxyAddr(t *testing.T) {
+	hopAddr, err := ResolveUDPHopAddr("127.0.0.1:20000-20000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	hConn, err := NewUDPHopPacketConn(hopAddr, 0, func(addr net.Addr) (net.Conn, error) {
+		return &proxyAddrConn{
+			Conn:   c1,
+			remote: netproxy.NewProxyAddr("udp", "127.0.0.1:20000"),
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hConn.Close()
+
+	go func() { _, _ = c2.Write([]byte("chained-pkt")) }()
+
+	type addrPortReader interface {
+		ReadFromAddrPort(b []byte) (int, netip.AddrPort, error)
+	}
+	buf := make([]byte, 64)
+	n, ap, err := hConn.(addrPortReader).ReadFromAddrPort(buf)
+	if err != nil {
+		t.Fatalf("ReadFromAddrPort: %v", err)
+	}
+	if !ap.IsValid() || ap.String() != "127.0.0.1:20000" {
+		t.Fatalf("AddrPort = %v (valid=%v), want 127.0.0.1:20000", ap, ap.IsValid())
+	}
+	if string(buf[:n]) != "chained-pkt" {
+		t.Fatalf("payload = %q, want chained-pkt", buf[:n])
 	}
 }
