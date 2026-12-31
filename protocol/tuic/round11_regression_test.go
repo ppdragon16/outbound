@@ -141,3 +141,108 @@ func TestDeferQuicConnTearsDownOnQuicConnectionErrors(t *testing.T) {
 		t.Fatal("non-fatal per-operation error tore down shared TUIC client")
 	}
 }
+
+type errQuicConn struct {
+	quic.Connection
+	sendErr    error
+	openUniErr error
+	closeCalls atomic.Int32
+}
+
+func (c *errQuicConn) SendDatagram([]byte) error {
+	return c.sendErr
+}
+
+func (c *errQuicConn) OpenUniStream() (quic.SendStream, error) {
+	return nil, c.openUniErr
+}
+
+func (c *errQuicConn) CloseWithError(quic.ApplicationErrorCode, string) error {
+	c.closeCalls.Add(1)
+	return nil
+}
+
+func TestWriteToAddrPortClientDeferQuicConnFallback(t *testing.T) {
+	dst := netip.MustParseAddrPort("1.1.1.1:53")
+
+	t.Run("local deadline and closed association do not close client", func(t *testing.T) {
+		c := &clientImpl{}
+		q := &quicStreamPacketConn{
+			client:                c,
+			quicConn:              &errQuicConn{sendErr: &quic.IdleTimeoutError{}},
+			udpRelayMode:          common.NATIVE,
+			maxUdpRelayPacketSize: 1200,
+			incomingPackets:       NewPackets(4),
+			readDeadline:          protocol.MakeDeadline(),
+			writeDeadline:         protocol.MakeDeadline(),
+		}
+		defer q.writeDeadline.Set(time.Time{})
+
+		_ = q.SetWriteDeadline(time.Now().Add(-time.Second))
+		if _, err := q.WriteToAddrPort([]byte("hello"), dst); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if c.closed.Load() {
+			t.Fatal("local write deadline closed shared TUIC client")
+		}
+
+		_ = q.SetWriteDeadline(time.Time{})
+		q.closed.Store(true)
+		if _, err := q.WriteToAddrPort([]byte("hello"), dst); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("err = %v, want net.ErrClosed", err)
+		}
+		if c.closed.Load() {
+			t.Fatal("closed association closed shared TUIC client")
+		}
+	})
+
+	t.Run("native SendDatagram error tears down client", func(t *testing.T) {
+		closedCh := make(chan struct{}, 1)
+		c := &clientImpl{onClose: func() { closedCh <- struct{}{} }}
+		q := &quicStreamPacketConn{
+			client:                c,
+			quicConn:              &errQuicConn{sendErr: &quic.IdleTimeoutError{}},
+			udpRelayMode:          common.NATIVE,
+			maxUdpRelayPacketSize: 1200,
+			incomingPackets:       NewPackets(4),
+			readDeadline:          protocol.MakeDeadline(),
+			writeDeadline:         protocol.MakeDeadline(),
+		}
+		if _, err := q.WriteToAddrPort([]byte("hello"), dst); err == nil {
+			t.Fatal("expected SendDatagram error")
+		}
+		if !c.closed.Load() {
+			t.Fatal("expected client.closed to be true after IdleTimeoutError")
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected onClose to be invoked")
+		}
+	})
+
+	t.Run("quic OpenUniStream error tears down client", func(t *testing.T) {
+		closedCh := make(chan struct{}, 1)
+		c := &clientImpl{onClose: func() { closedCh <- struct{}{} }}
+		q := &quicStreamPacketConn{
+			client:                c,
+			quicConn:              &errQuicConn{openUniErr: &quic.ApplicationError{ErrorCode: 1, ErrorMessage: "peer closed"}},
+			udpRelayMode:          common.QUIC,
+			maxUdpRelayPacketSize: 1200,
+			incomingPackets:       NewPackets(4),
+			readDeadline:          protocol.MakeDeadline(),
+			writeDeadline:         protocol.MakeDeadline(),
+		}
+		if _, err := q.WriteToAddrPort([]byte("hello"), dst); err == nil {
+			t.Fatal("expected OpenUniStream error")
+		}
+		if !c.closed.Load() {
+			t.Fatal("expected client.closed to be true after ApplicationError")
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected onClose to be invoked")
+		}
+	})
+}

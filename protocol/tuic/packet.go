@@ -465,6 +465,10 @@ func (q *quicStreamPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n i
 		defer func() {
 			q.deferQuicConnFn(q.quicConn, err)
 		}()
+	} else if q.client != nil {
+		defer func() {
+			q.client.deferQuicConn(q.quicConn, err)
+		}()
 	}
 	pktId := uint16(fastrand.Uint32())
 	switch q.udpRelayMode {
