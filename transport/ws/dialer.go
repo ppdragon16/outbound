@@ -44,6 +44,7 @@ type Ws struct {
 	// when utlsEnabled the wss dial impersonates the chosen browser.
 	utlsEnabled bool
 	utlsID      utls.ClientHelloID
+	utlsConfig  *utls.Config
 	// alpn forced to http/1.1 unless the link overrides it: browser
 	// fingerprints advertise h2, and a server picking h2 breaks HTTP/1.1
 	// WebSocket Upgrade.
@@ -54,7 +55,6 @@ type Ws struct {
 	echServerName       string
 }
 
-type wsECHCtxKey struct{}
 type wsConnSlotKey struct{}
 
 type wsConnSlot struct {
@@ -72,6 +72,7 @@ func (s *wsConnSlot) set(c net.Conn) {
 	aborted := s.aborted
 	s.mu.Unlock()
 	if aborted {
+		_ = c.SetDeadline(time.Unix(1, 0))
 		_ = c.Close()
 	}
 }
@@ -85,6 +86,7 @@ func (s *wsConnSlot) abort() {
 	c := s.c
 	s.mu.Unlock()
 	if c != nil {
+		_ = c.SetDeadline(time.Unix(1, 0))
 		_ = c.Close()
 	}
 }
@@ -159,6 +161,9 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		option = &dialer.ExtraOption{}
 	}
 	wsPath, wsQuery, hasQuery := strings.Cut(s.Path, "?")
+	if wsPath != "" && !strings.HasPrefix(wsPath, "/") {
+		wsPath = "/" + wsPath
+	}
 	maxED := s.MaxEarlyData
 	edHeader := s.EarlyDataHeaderName
 	if hasQuery {
@@ -243,6 +248,14 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		}
 	}
 	ws.tlsClientConfig.NextProtos = ws.alpn
+	if ws.utlsEnabled {
+		ws.utlsConfig = &utls.Config{
+			ServerName:         ws.tlsClientConfig.ServerName,
+			NextProtos:         ws.alpn,
+			InsecureSkipVerify: ws.tlsClientConfig.InsecureSkipVerify,
+			RootCAs:            ws.tlsClientConfig.RootCAs,
+		}
+	}
 	var err error
 	if ws.fragment, err = transportTls.ParseFragmentConfig(ws.wssScheme, option); err != nil {
 		return nil, err
@@ -276,14 +289,13 @@ func (s *Ws) dialTLSConn(ctx context.Context, addr string, echList []byte) (net.
 	}
 	serverName := s.tlsServerName(addr)
 	if s.utlsEnabled {
-		tlsCfg := &utls.Config{
-			ServerName:         serverName,
-			NextProtos:         s.alpn,
-			InsecureSkipVerify: s.tlsClientConfig.InsecureSkipVerify,
-			RootCAs:            s.tlsClientConfig.RootCAs,
-		}
-		if len(echList) > 0 {
-			ech.ApplyUTLS(tlsCfg, echList)
+		tlsCfg := s.utlsConfig
+		if len(echList) > 0 || serverName != tlsCfg.ServerName {
+			tlsCfg = tlsCfg.Clone()
+			tlsCfg.ServerName = serverName
+			if len(echList) > 0 {
+				ech.ApplyUTLS(tlsCfg, echList)
+			}
 		}
 		uConn, err := transportTls.NewUClient(c, tlsCfg, s.utlsID)
 		if err != nil {
@@ -296,10 +308,13 @@ func (s *Ws) dialTLSConn(ctx context.Context, addr string, echList []byte) (net.
 		}
 		return uConn, nil
 	}
-	tlsCfg := s.tlsClientConfig.Clone()
-	tlsCfg.ServerName = serverName
-	if len(echList) > 0 {
-		ech.ApplyStdTLS(tlsCfg, echList)
+	tlsCfg := s.tlsClientConfig
+	if len(echList) > 0 || serverName != tlsCfg.ServerName {
+		tlsCfg = tlsCfg.Clone()
+		tlsCfg.ServerName = serverName
+		if len(echList) > 0 {
+			ech.ApplyStdTLS(tlsCfg, echList)
+		}
 	}
 	tConn := tls.Client(c, tlsCfg)
 	if err := tConn.HandshakeContext(ctx); err != nil {
@@ -309,17 +324,17 @@ func (s *Ws) dialTLSConn(ctx context.Context, addr string, echList []byte) (net.
 	return tConn, nil
 }
 
-func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header) (*conn, error) {
-	slot := &wsConnSlot{}
-	attemptCtx := context.WithValue(ctx, wsConnSlotKey{}, slot)
+func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header, echList []byte) (*conn, error) {
+	attemptCtx := ctx
 	var stop func() bool
 	if ctx.Done() != nil {
+		slot := &wsConnSlot{}
+		attemptCtx = context.WithValue(ctx, wsConnSlotKey{}, slot)
 		stop = context.AfterFunc(ctx, slot.abort)
 	}
 	var raw net.Conn
 	var err error
 	if s.wssScheme {
-		echList, _ := ctx.Value(wsECHCtxKey{}).([]byte)
 		raw, err = s.dialTLSConn(attemptCtx, s.dialAddr, echList)
 	} else {
 		raw, err = s.rawDial(attemptCtx, s.dialAddr)
@@ -353,11 +368,10 @@ func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header) (*conn, error) 
 
 func (s *Ws) dialWS(ctx context.Context, hdr http.Header) (*conn, error) {
 	if s.ech == nil {
-		return s.dialWithAbort(ctx, hdr)
+		return s.dialWithAbort(ctx, hdr, nil)
 	}
 	return ech.DialRetry(ctx, s.ech, s.echServerName, func(retryCtx context.Context, echList []byte) (*conn, error) {
-		dialCtx := context.WithValue(retryCtx, wsECHCtxKey{}, echList)
-		return s.dialWithAbort(dialCtx, hdr)
+		return s.dialWithAbort(retryCtx, hdr, echList)
 	})
 }
 

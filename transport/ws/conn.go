@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -36,8 +37,11 @@ const (
 
 	// maxWriteFramePayload caps each outgoing frame so header + payload fits
 	// inside outbound/pool's 64 KiB class (65536B). Larger Write calls are
-	// split into RFC 6455 continuation fragments reusing one 64 KiB buffer.
+	// split into independent binary frames reusing one 64 KiB buffer.
 	maxWriteFramePayload = 65536 - 14
+
+	// ctrlWriteTimeout bounds control-frame replies (Pong/Close) sent from Read.
+	ctrlWriteTimeout = 250 * time.Millisecond
 )
 
 var (
@@ -56,15 +60,27 @@ var (
 type conn struct {
 	raw net.Conn
 
-	readMu    sync.Mutex
-	rbuf      []byte // pooled read scratch; nil whenever rpos == rend
-	rpos      int
-	rend      int
-	readErr   error // deferred error observed alongside n > 0 bytes
-	remaining int64 // unread bytes left in current data frame
-	inMessage bool  // true while inside a multi-frame fragmented data message
+	readMu        sync.Mutex
+	rbuf          []byte // pooled read scratch; nil whenever rpos == rend
+	rpos          int
+	rend          int
+	readErr       error // deferred error observed alongside n > 0 bytes
+	remaining     int64 // unread bytes left in current data frame
+	inMessage     bool  // true while inside a multi-frame fragmented data message
+	closeReceived bool  // true after peer Close frame received
 
 	writeMu   sync.Mutex
+	writeErr  error // sticky error after a partial frame write (wn > 0)
+	writeDLMu sync.Mutex
+
+	userReadDL  atomic.Int64
+	userWriteDL atomic.Int64
+
+	pongMu         sync.Mutex
+	hasPendingPong atomic.Bool
+	pendingPong    [125]byte
+	pendingPongLen int
+
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeSent atomic.Bool
@@ -91,69 +107,71 @@ func (c *conn) releaseReadBufLocked() {
 	}
 }
 
-// fillReadBufLocked refills c.rbuf with at least one byte from c.raw.
-// Caller must hold c.readMu and ensure c.rpos == c.rend.
-func (c *conn) fillReadBufLocked() error {
-	if c.readErr != nil {
-		err := c.readErr
-		c.readErr = nil
-		return err
-	}
-	if c.rbuf == nil {
-		c.rbuf = pool.GetBuffer(readBufSize)
-	}
-	c.rpos = 0
-	c.rend = 0
-	for {
-		n, err := c.raw.Read(c.rbuf)
-		if n > 0 {
+// ensureBufferedLocked ensures at least need unread bytes are available in
+// c.rbuf without consuming them, so a read timeout mid-header or mid-control
+// leaves framing state intact for the next Read call.
+// Caller must hold c.readMu and ensure need <= readBufSize.
+func (c *conn) ensureBufferedLocked(need int) error {
+	for c.rend-c.rpos < need {
+		if c.readErr != nil {
+			err := c.readErr
+			c.readErr = nil
+			return err
+		}
+		if c.rbuf == nil {
+			c.rbuf = pool.GetBuffer(readBufSize)
+			c.rpos = 0
+			c.rend = 0
+		} else if c.rpos > 0 && len(c.rbuf)-c.rpos < need {
+			n := copy(c.rbuf, c.rbuf[c.rpos:c.rend])
+			c.rpos = 0
 			c.rend = n
+		}
+		rn, err := c.raw.Read(c.rbuf[c.rend:])
+		if rn > 0 {
+			c.rend += rn
 			if err != nil {
 				c.readErr = err
 			}
-			return nil
-		}
-		if err != nil {
-			c.releaseReadBufLocked()
-			return err
-		}
-	}
-}
-
-// readExactLocked reads exactly len(dst) bytes from the buffered stream.
-// Caller must hold c.readMu.
-func (c *conn) readExactLocked(dst []byte) error {
-	off := 0
-	for off < len(dst) {
-		if c.rpos < c.rend {
-			n := copy(dst[off:], c.rbuf[c.rpos:c.rend])
-			c.rpos += n
-			off += n
-			if c.rpos == c.rend {
-				c.releaseReadBufLocked()
-			}
 			continue
 		}
-		if err := c.fillReadBufLocked(); err != nil {
-			if off > 0 && errors.Is(err, io.EOF) {
-				return io.ErrUnexpectedEOF
-			}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (c *conn) consumeBufferedLocked(n int) {
+	c.rpos += n
+	if c.rpos == c.rend {
+		c.releaseReadBufLocked()
+	}
+}
+
+func isResumableReadErr(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func isValidCloseCode(code uint16) bool {
+	return (code >= 1000 && code <= 1003) ||
+		(code >= 1007 && code <= 1014) ||
+		(code >= 3000 && code <= 4999)
+}
+
 // nextDataFrameLocked advances past any control frames (Ping/Pong/Close) until
 // a non-empty data frame header has been parsed into c.remaining.
 // Caller must hold c.readMu.
 func (c *conn) nextDataFrameLocked() error {
-	var hdr [10]byte
 	for {
-		if err := c.readExactLocked(hdr[:2]); err != nil {
+		if err := c.ensureBufferedLocked(2); err != nil {
+			if errors.Is(err, io.EOF) && (c.inMessage || c.rend > c.rpos) {
+				return io.ErrUnexpectedEOF
+			}
 			return err
 		}
-		b0, b1 := hdr[0], hdr[1]
+		b0, b1 := c.rbuf[c.rpos], c.rbuf[c.rpos+1]
 		if b0&rsvMask != 0 {
 			return errReservedBits
 		}
@@ -162,53 +180,76 @@ func (c *conn) nextDataFrameLocked() error {
 		}
 		fin := b0&finBit != 0
 		opcode := b0 & opMask
-		plen := int64(b1 & lenMask)
+		lenCode := b1 & lenMask
 
-		switch plen {
+		// RFC 6455 §5.5: control frames must be unfragmented and <= 125 bytes
+		// (extended 126/127 encodings are forbidden on control frames).
+		isControl := opcode&0x08 != 0
+		if isControl && (!fin || lenCode > 125) {
+			return errBadControl
+		}
+
+		hdrLen := 2
+		plen := int64(lenCode)
+		switch lenCode {
 		case 126:
-			if err := c.readExactLocked(hdr[2:4]); err != nil {
+			hdrLen = 4
+			if err := c.ensureBufferedLocked(hdrLen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
 				return err
 			}
-			plen = int64(binary.BigEndian.Uint16(hdr[2:4]))
+			plen = int64(binary.BigEndian.Uint16(c.rbuf[c.rpos+2 : c.rpos+4]))
+			if plen < 126 {
+				return errInvalidLength
+			}
 		case 127:
-			if err := c.readExactLocked(hdr[2:10]); err != nil {
+			hdrLen = 10
+			if err := c.ensureBufferedLocked(hdrLen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
 				return err
 			}
-			rawLen := binary.BigEndian.Uint64(hdr[2:10])
-			if rawLen&(1<<63) != 0 {
+			rawLen := binary.BigEndian.Uint64(c.rbuf[c.rpos+2 : c.rpos+10])
+			if rawLen&(1<<63) != 0 || rawLen < 65536 {
 				return errInvalidLength
 			}
 			plen = int64(rawLen)
 		}
 
-		// Control frames (opcode 0x8..0xF) may be interleaved inside fragmented
-		// data messages and must be unfragmented with payload <= 125 bytes.
-		if opcode&0x08 != 0 {
-			if !fin || plen > 125 {
-				return errBadControl
+		if isControl {
+			total := hdrLen + int(plen)
+			if err := c.ensureBufferedLocked(total); err != nil {
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
 			}
 			var ctrl [125]byte
 			if plen > 0 {
-				if err := c.readExactLocked(ctrl[:plen]); err != nil {
-					return err
-				}
+				copy(ctrl[:plen], c.rbuf[c.rpos+hdrLen:c.rpos+total])
 			}
+			c.consumeBufferedLocked(total)
+
 			switch opcode {
 			case opPing:
-				// RFC 6455 §5.5.3: reply to Ping with Pong carrying identical payload.
-				_ = c.writeControl(opPong, ctrl[:plen])
+				// RFC 6455 §5.5.3: reply to Ping without blocking Read indefinitely.
+				c.replyPongFromRead(ctrl[:plen])
 			case opPong:
 				// Unsolicited or solicited Pong: ignore.
 			case opClose:
 				if plen == 1 {
 					return errBadControl
 				}
+				c.closeReceived = true
 				if c.closeSent.CompareAndSwap(false, true) {
-					if plen >= 2 {
-						_ = c.writeControl(opClose, ctrl[:2])
-					} else {
-						_ = c.writeControl(opClose, nil)
+					var closeBody []byte
+					if plen >= 2 && isValidCloseCode(binary.BigEndian.Uint16(ctrl[:2])) {
+						closeBody = ctrl[:2]
 					}
+					c.tryWriteControlBounded(opClose, closeBody)
 				}
 				c.releaseReadBufLocked()
 				return io.EOF
@@ -217,6 +258,8 @@ func (c *conn) nextDataFrameLocked() error {
 			}
 			continue
 		}
+
+		c.consumeBufferedLocked(hdrLen)
 
 		switch opcode {
 		case opBinary, opText:
@@ -249,6 +292,9 @@ func (c *conn) Read(p []byte) (int, error) {
 		c.releaseReadBufLocked()
 		return 0, net.ErrClosed
 	}
+	if c.closeReceived {
+		return 0, io.EOF
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -256,6 +302,10 @@ func (c *conn) Read(p []byte) (int, error) {
 	if c.remaining == 0 {
 		if err := c.nextDataFrameLocked(); err != nil {
 			if c.closed.Load() {
+				c.releaseReadBufLocked()
+				return 0, net.ErrClosed
+			}
+			if !isResumableReadErr(err) {
 				c.releaseReadBufLocked()
 			}
 			return 0, err
@@ -271,17 +321,20 @@ func (c *conn) Read(p []byte) (int, error) {
 	// moment it is drained.
 	if c.rpos < c.rend {
 		n := copy(p[:want], c.rbuf[c.rpos:c.rend])
-		c.rpos += n
 		c.remaining -= int64(n)
-		if c.rpos == c.rend {
-			c.releaseReadBufLocked()
-		}
+		c.consumeBufferedLocked(n)
 		return n, nil
 	}
 
 	if c.readErr != nil {
 		err := c.readErr
 		c.readErr = nil
+		if c.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		if errors.Is(err, io.EOF) && (c.remaining > 0 || c.inMessage) {
+			return 0, io.ErrUnexpectedEOF
+		}
 		return 0, err
 	}
 
@@ -292,6 +345,14 @@ func (c *conn) Read(p []byte) (int, error) {
 		c.readErr = err
 		return n, nil
 	}
+	if err != nil {
+		if c.closed.Load() {
+			return n, net.ErrClosed
+		}
+		if errors.Is(err, io.EOF) && (c.remaining > 0 || c.inMessage) {
+			return n, io.ErrUnexpectedEOF
+		}
+	}
 	return n, err
 }
 
@@ -301,12 +362,15 @@ func (c *conn) Write(b []byte) (int, error) {
 	return c.writeBinaryLocked(b)
 }
 
-// writeBinaryLocked writes b as one binary WebSocket message (fragmented into
-// <= maxWriteFramePayload chunks if larger than a 64 KiB pooled buffer).
+// writeBinaryLocked writes b as one or more independent binary WebSocket frames
+// (each <= maxWriteFramePayload so header + payload fits in a 64 KiB pooled buffer).
 // Caller must hold c.writeMu.
 func (c *conn) writeBinaryLocked(b []byte) (int, error) {
-	if c.closed.Load() {
+	if c.closed.Load() || c.closeSent.Load() {
 		return 0, net.ErrClosed
+	}
+	if c.writeErr != nil {
+		return 0, c.writeErr
 	}
 	if len(b) == 0 {
 		return 0, nil
@@ -316,11 +380,18 @@ func (c *conn) writeBinaryLocked(b []byte) (int, error) {
 		hdrLen := frameHeaderLen(len(b))
 		buf := pool.GetBuffer(hdrLen + len(b))
 		n := encodeClientFrame(buf, true, opBinary, b)
-		_, err := iout.WriteFull(c.raw, buf[:n])
+		wn, err := iout.WriteFull(c.raw, buf[:n])
 		pool.PutBuffer(buf)
 		if err != nil {
+			if wn > 0 {
+				c.writeErr = err
+			}
+			if c.closed.Load() {
+				return 0, net.ErrClosed
+			}
 			return 0, err
 		}
+		c.flushPendingPongLocked()
 		return len(b), nil
 	}
 
@@ -331,32 +402,98 @@ func (c *conn) writeBinaryLocked(b []byte) (int, error) {
 	for written < len(b) {
 		end := min(written+maxWriteFramePayload, len(b))
 		chunk := b[written:end]
-		opcode := opContinuation
-		if written == 0 {
-			opcode = opBinary
-		}
-		fin := end == len(b)
-		n := encodeClientFrame(buf, fin, opcode, chunk)
-		if _, err := iout.WriteFull(c.raw, buf[:n]); err != nil {
+		n := encodeClientFrame(buf, true, opBinary, chunk)
+		wn, err := iout.WriteFull(c.raw, buf[:n])
+		if err != nil {
+			if wn > 0 {
+				c.writeErr = err
+			}
+			if c.closed.Load() {
+				return written, net.ErrClosed
+			}
 			return written, err
 		}
 		written = end
 	}
+	c.flushPendingPongLocked()
 	return written, nil
 }
 
-func (c *conn) writeControl(opcode byte, payload []byte) error {
+func (c *conn) replyPongFromRead(payload []byte) {
+	if c.tryWriteControlBounded(opPong, payload) {
+		return
+	}
+	c.pongMu.Lock()
+	c.pendingPongLen = copy(c.pendingPong[:], payload)
+	c.hasPendingPong.Store(true)
+	c.pongMu.Unlock()
+}
+
+func (c *conn) flushPendingPongLocked() {
+	if !c.hasPendingPong.Load() || c.closed.Load() || c.closeSent.Load() || c.writeErr != nil {
+		return
+	}
+	c.pongMu.Lock()
+	if !c.hasPendingPong.Swap(false) {
+		c.pongMu.Unlock()
+		return
+	}
+	var payload [125]byte
+	n := copy(payload[:], c.pendingPong[:c.pendingPongLen])
+	c.pongMu.Unlock()
+	_ = c.writeControlBoundedLocked(opPong, payload[:n])
+}
+
+func (c *conn) tryWriteControlBounded(opcode byte, payload []byte) bool {
+	if !c.writeMu.TryLock() {
+		return false
+	}
+	defer c.writeMu.Unlock()
+	if c.closed.Load() || c.writeErr != nil {
+		return true
+	}
+	if opcode != opClose && c.closeSent.Load() {
+		return true
+	}
+	_ = c.writeControlBoundedLocked(opcode, payload)
+	return true
+}
+
+func (c *conn) writeControlBoundedLocked(opcode byte, payload []byte) error {
 	if len(payload) > 125 {
 		return errBadControl
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed.Load() {
-		return net.ErrClosed
+	dl := time.Now().Add(ctrlWriteTimeout)
+	if rdl := c.userReadDL.Load(); rdl > 0 {
+		if t := time.Unix(0, rdl); t.Before(dl) {
+			dl = t
+		}
 	}
+	c.writeDLMu.Lock()
+	if wdl := c.userWriteDL.Load(); wdl > 0 {
+		if t := time.Unix(0, wdl); t.Before(dl) {
+			dl = t
+		}
+	}
+	_ = c.raw.SetWriteDeadline(dl)
+	c.writeDLMu.Unlock()
+
 	var frame [2 + 4 + 125]byte
 	n := encodeClientFrame(frame[:], true, opcode, payload)
-	_, err := iout.WriteFull(c.raw, frame[:n])
+	wn, err := iout.WriteFull(c.raw, frame[:n])
+	if err != nil && wn > 0 {
+		c.writeErr = err
+	}
+
+	c.writeDLMu.Lock()
+	if !c.closed.Load() {
+		var restore time.Time
+		if wdl := c.userWriteDL.Load(); wdl > 0 {
+			restore = time.Unix(0, wdl)
+		}
+		_ = c.raw.SetWriteDeadline(restore)
+	}
+	c.writeDLMu.Unlock()
 	return err
 }
 
@@ -432,7 +569,9 @@ func (c *conn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		_ = c.raw.SetDeadline(time.Now())
+		c.writeDLMu.Lock()
+		_ = c.raw.SetDeadline(time.Unix(1, 0))
+		c.writeDLMu.Unlock()
 		err = c.raw.Close()
 		c.readMu.Lock()
 		c.releaseReadBufLocked()
@@ -450,13 +589,24 @@ func (c *conn) RemoteAddr() net.Addr {
 }
 
 func (c *conn) SetDeadline(t time.Time) error {
-	return c.raw.SetDeadline(t)
+	ns := common.DeadlineUnixNano(t)
+	c.userReadDL.Store(ns)
+	c.writeDLMu.Lock()
+	c.userWriteDL.Store(ns)
+	err := c.raw.SetDeadline(t)
+	c.writeDLMu.Unlock()
+	return err
 }
 
 func (c *conn) SetReadDeadline(t time.Time) error {
+	c.userReadDL.Store(common.DeadlineUnixNano(t))
 	return c.raw.SetReadDeadline(t)
 }
 
 func (c *conn) SetWriteDeadline(t time.Time) error {
-	return c.raw.SetWriteDeadline(t)
+	c.writeDLMu.Lock()
+	c.userWriteDL.Store(common.DeadlineUnixNano(t))
+	err := c.raw.SetWriteDeadline(t)
+	c.writeDLMu.Unlock()
+	return err
 }

@@ -504,3 +504,167 @@ func BenchmarkWSConnClientRead16K(b *testing.B) {
 		}
 	}
 }
+
+func TestRFC6455HardeningRegressions(t *testing.T) {
+	t.Run("relative_path_prepends_slash", func(t *testing.T) {
+		cfg := &WsConfig{Scheme: "ws", Host: "example.com:80", Path: "custom?ed=64", Hostname: "example.com"}
+		d, err := cfg.Dialer(nil, stdTCPDialer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.(*Ws).reqURI; got != "/custom" {
+			t.Fatalf("reqURI = %q, want /custom", got)
+		}
+	})
+
+	t.Run("mid_header_timeout_preserves_framing", func(t *testing.T) {
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+		wc := newConn(p1, nil, 0, 0)
+		go func() {
+			_, _ = p2.Write([]byte{finBit | opBinary})
+			time.Sleep(60 * time.Millisecond)
+			_, _ = p2.Write([]byte{2, 'o', 'k'})
+		}()
+		_ = wc.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+		var out [2]byte
+		if _, err := wc.Read(out[:]); !errors.Is(err, errDeadlineExceededForTest) {
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				t.Fatalf("expected timeout on partial header, got %v", err)
+			}
+		}
+		_ = wc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(wc, out[:]); err != nil || string(out[:]) != "ok" {
+			t.Fatalf("ReadFull after partial header timeout = (%q, %v), want (\"ok\", nil)", out[:], err)
+		}
+	})
+
+	t.Run("truncated_eof_returns_unexpected_eof", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			data []byte
+		}{
+			{"after_2b_ext16", []byte{finBit | opBinary, 126}},
+			{"mid_control", []byte{finBit | opPing, 4, 'a'}},
+			{"truncated_body", []byte{finBit | opBinary, 4, 'a', 'b'}},
+			{"unterminated_fragment", []byte{opBinary, 2, 'a', 'b'}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p1, p2 := net.Pipe()
+				defer p1.Close()
+				wc := newConn(p1, nil, 0, 0)
+				go func() {
+					_, _ = p2.Write(tc.data)
+					_ = p2.Close()
+				}()
+				_, err := io.ReadAll(wc)
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("%s: got %v, want io.ErrUnexpectedEOF", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("reject_extended_control_length_and_post_close", func(t *testing.T) {
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+		wc := newConn(p1, nil, 0, 0)
+		go func() {
+			_, _ = p2.Write([]byte{finBit | opPing, 126, 0, 2, 'h', 'i'})
+		}()
+		var b [4]byte
+		if _, err := wc.Read(b[:]); !errors.Is(err, errBadControl) {
+			t.Fatalf("expected errBadControl for extended control len, got %v", err)
+		}
+		wc.readMu.Lock()
+		hasBuf := wc.rbuf != nil
+		wc.readMu.Unlock()
+		if hasBuf {
+			t.Fatal("fatal protocol error retained rbuf")
+		}
+
+		// Post-Close-frame Read returns io.EOF repeatedly; Write returns net.ErrClosed.
+		q1, q2 := net.Pipe()
+		defer q1.Close()
+		defer q2.Close()
+		wc2 := newConn(q1, nil, 0, 0)
+		go func() {
+			// Invalid status code 1005 must not be echoed verbatim.
+			_, _ = q2.Write([]byte{finBit | opClose, 2, 0x03, 0xed})
+			buf := make([]byte, 16)
+			_, _ = q2.Read(buf)
+		}()
+		if _, err := wc2.Read(b[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("first Read on Close: %v", err)
+		}
+		if _, err := wc2.Read(b[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("second Read after Close frame: %v", err)
+		}
+		if _, err := wc2.Write([]byte("nope")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after Close frame: %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("close_unblocks_with_err_closed_and_ping_no_deadlock", func(t *testing.T) {
+		p1, p2 := net.Pipe()
+		defer p2.Close()
+		wc := newConn(p1, nil, 0, 0)
+		rErr := make(chan error, 1)
+		go func() {
+			var b [4]byte
+			_, err := wc.Read(b[:])
+			rErr <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		_ = wc.Close()
+		if err := <-rErr; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read after Close() = %v, want net.ErrClosed", err)
+		}
+
+		// Blocked Write holding writeMu + incoming Ping must NOT deadlock Read.
+		q1, q2 := net.Pipe()
+		defer q1.Close()
+		defer q2.Close()
+		wc2 := newConn(q1, nil, 0, 0)
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			_, _ = wc2.Write([]byte("blocked"))
+		}()
+		time.Sleep(15 * time.Millisecond)
+		go func() {
+			_, _ = q2.Write([]byte{finBit | opPing, 2, 'p', '1', finBit | opBinary, 2, 'o', 'k'})
+		}()
+		var out [2]byte
+		_ = wc2.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := io.ReadFull(wc2, out[:]); err != nil || string(out[:]) != "ok" {
+			t.Fatalf("Read during blocked Write+Ping failed: (%q, %v)", out[:], err)
+		}
+		_ = wc2.Close()
+		<-wDone
+	})
+
+	t.Run("handshake_security_and_strict_headers", func(t *testing.T) {
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+		if _, err := handshake(context.Background(), p1, "/a\r\nX-Evil: 1", "h", nil); !errors.Is(err, ErrBadHandshake) {
+			t.Fatalf("CRLF reqURI not rejected: %v", err)
+		}
+		var secKey [24]byte
+		copy(secKey[:], "dGhlIHNhbXBsZSBub25jZQ==")
+		accept := computeAcceptKey(secKey[:])
+		dup := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + string(accept[:]) + "\r\nSec-WebSocket-Accept: " + string(accept[:])
+		if err := validateHandshakeResponse([]byte(dup), accept[:]); !errors.Is(err, ErrBadHandshake) {
+			t.Fatalf("duplicate Accept not rejected: %v", err)
+		}
+		ext := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + string(accept[:]) + "\r\nSec-WebSocket-Extensions: permessage-deflate"
+		if err := validateHandshakeResponse([]byte(ext), accept[:]); !errors.Is(err, ErrBadHandshake) {
+			t.Fatalf("unexpected Extensions not rejected: %v", err)
+		}
+	})
+}
+
+var errDeadlineExceededForTest = errors.New("unused")

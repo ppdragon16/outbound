@@ -21,12 +21,22 @@ import (
 const (
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-	handshakeReqInitSize   = 1024
 	handshakeRespInitSize  = 4096
 	maxHandshakeHeaderSize = 64 << 10
 )
 
-var crlfcrlf = []byte("\r\n\r\n")
+var (
+	crlfcrlf          = []byte("\r\n\r\n")
+	crlf              = crlfcrlf[:2]
+	http11Bytes       = []byte("HTTP/1.1")
+	code101Bytes      = []byte("101")
+	hdrUpgrade        = []byte("Upgrade")
+	hdrConnection     = []byte("Connection")
+	hdrAccept         = []byte("Sec-WebSocket-Accept")
+	hdrExtensions     = []byte("Sec-WebSocket-Extensions")
+	tokWebSocket      = []byte("websocket")
+	tokUpgrade        = []byte("upgrade")
+)
 
 // ErrBadHandshake is returned when the server's HTTP Upgrade response is not a
 // valid RFC 6455 101 Switching Protocols reply.
@@ -45,44 +55,13 @@ func wsDialAddr(u *url.URL) string {
 }
 
 func computeAcceptKey(secKey []byte) [28]byte {
-	h := sha1.New()
-	_, _ = h.Write(secKey)
-	_, _ = h.Write([]byte(wsGUID))
-	var sum [sha1.Size]byte
-	h.Sum(sum[:0])
+	var in [24 + len(wsGUID)]byte
+	n := copy(in[:], secKey)
+	n += copy(in[n:], wsGUID)
+	sum := sha1.Sum(in[:n])
 	var accept [28]byte
 	base64.StdEncoding.Encode(accept[:], sum[:])
 	return accept
-}
-
-func appendPooled(buf []byte, data []byte) []byte {
-	if len(buf)+len(data) <= cap(buf) {
-		return append(buf, data...)
-	}
-	need := len(buf) + len(data)
-	nextCap := cap(buf) * 2
-	if nextCap < need {
-		nextCap = need
-	}
-	next := pool.GetBuffer(nextCap)[:len(buf)]
-	copy(next, buf)
-	pool.PutBuffer(buf)
-	return append(next, data...)
-}
-
-func appendPooledString(buf []byte, s string) []byte {
-	if len(buf)+len(s) <= cap(buf) {
-		return append(buf, s...)
-	}
-	need := len(buf) + len(s)
-	nextCap := cap(buf) * 2
-	if nextCap < need {
-		nextCap = need
-	}
-	next := pool.GetBuffer(nextCap)[:len(buf)]
-	copy(next, buf)
-	pool.PutBuffer(buf)
-	return append(next, s...)
 }
 
 func isReservedUpgradeHeader(key string) bool {
@@ -93,9 +72,34 @@ func isReservedUpgradeHeader(key string) bool {
 		strings.EqualFold(key, "Sec-WebSocket-Version")
 }
 
-func headerContainsToken(value, token string) bool {
-	for part := range strings.SplitSeq(value, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), token) {
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c >= 0x7f || c == ':' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func bytesHeaderContainsToken(value, token []byte) bool {
+	for len(value) > 0 {
+		var part []byte
+		if idx := bytes.IndexByte(value, ','); idx >= 0 {
+			part = value[:idx]
+			value = value[idx+1:]
+		} else {
+			part = value
+			value = nil
+		}
+		if bytes.EqualFold(bytes.TrimSpace(part), token) {
 			return true
 		}
 	}
@@ -110,6 +114,26 @@ func handshake(ctx context.Context, raw net.Conn, reqURI, defaultHost string, hd
 		return nil, err
 	}
 
+	host := defaultHost
+	if hdr != nil {
+		if h := hdr.Get("Host"); h != "" {
+			host = h
+		}
+	}
+	if hasCRLF(reqURI) {
+		return nil, fmt.Errorf("%w: invalid request URI", ErrBadHandshake)
+	}
+	if hasCRLF(host) {
+		return nil, fmt.Errorf("%w: invalid Host header", ErrBadHandshake)
+	}
+
+	const (
+		reqPfx1 = "GET "
+		reqPfx2 = " HTTP/1.1\r\nHost: "
+		reqPfx3 = "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+		reqPfx4 = "\r\nSec-WebSocket-Version: 13\r\n"
+	)
+
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, fmt.Errorf("websocket: generate key: %w", err)
@@ -118,35 +142,45 @@ func handshake(ctx context.Context, raw net.Conn, reqURI, defaultHost string, hd
 	base64.StdEncoding.Encode(secKey[:], nonce[:])
 	expectedAccept := computeAcceptKey(secKey[:])
 
-	host := defaultHost
-	if hdr != nil {
-		if h := hdr.Get("Host"); h != "" {
-			host = h
+	reqLen := len(reqPfx1) + len(reqURI) + len(reqPfx2) + len(host) + len(reqPfx3) + len(secKey) + len(reqPfx4) + 2
+	for k, vals := range hdr {
+		if isReservedUpgradeHeader(k) {
+			continue
+		}
+		if !isValidHeaderName(k) {
+			return nil, fmt.Errorf("%w: invalid header name %q", ErrBadHandshake, k)
+		}
+		for _, v := range vals {
+			if hasCRLF(v) {
+				return nil, fmt.Errorf("%w: invalid header value for %q", ErrBadHandshake, k)
+			}
+			reqLen += len(k) + 2 + len(v) + 2
 		}
 	}
 
-	reqBuf := pool.GetBuffer(handshakeReqInitSize)[:0]
-	reqBuf = appendPooledString(reqBuf, "GET ")
-	reqBuf = appendPooledString(reqBuf, reqURI)
-	reqBuf = appendPooledString(reqBuf, " HTTP/1.1\r\nHost: ")
-	reqBuf = appendPooledString(reqBuf, host)
-	reqBuf = appendPooledString(reqBuf, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
-	reqBuf = appendPooled(reqBuf, secKey[:])
-	reqBuf = appendPooledString(reqBuf, "\r\nSec-WebSocket-Version: 13\r\n")
+	reqBuf := pool.GetBuffer(reqLen)[:0]
+	reqBuf = append(reqBuf, reqPfx1...)
+	reqBuf = append(reqBuf, reqURI...)
+	reqBuf = append(reqBuf, reqPfx2...)
+	reqBuf = append(reqBuf, host...)
+	reqBuf = append(reqBuf, reqPfx3...)
+	reqBuf = append(reqBuf, secKey[:]...)
+	reqBuf = append(reqBuf, reqPfx4...)
 	for k, vals := range hdr {
 		if isReservedUpgradeHeader(k) {
 			continue
 		}
 		for _, v := range vals {
-			reqBuf = appendPooledString(reqBuf, k)
-			reqBuf = appendPooledString(reqBuf, ": ")
-			reqBuf = appendPooledString(reqBuf, v)
-			reqBuf = appendPooledString(reqBuf, "\r\n")
+			reqBuf = append(reqBuf, k...)
+			reqBuf = append(reqBuf, ':', ' ')
+			reqBuf = append(reqBuf, v...)
+			reqBuf = append(reqBuf, '\r', '\n')
 		}
 	}
-	reqBuf = appendPooledString(reqBuf, "\r\n")
+	reqBuf = append(reqBuf, '\r', '\n')
 
-	if dl, ok := ctx.Deadline(); ok {
+	dl, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		_ = raw.SetDeadline(dl)
 	}
 
@@ -192,7 +226,9 @@ func handshake(ctx context.Context, raw net.Conn, reqURI, defaultHost string, hd
 		return nil, err
 	}
 
-	_ = raw.SetDeadline(time.Time{})
+	if hasDeadline {
+		_ = raw.SetDeadline(time.Time{})
+	}
 
 	bodyStart := hdrEnd + len(crlfcrlf)
 	if bodyStart == n {
@@ -207,7 +243,7 @@ func handshake(ctx context.Context, raw net.Conn, reqURI, defaultHost string, hd
 }
 
 func validateHandshakeResponse(hdrBytes, expectedAccept []byte) error {
-	lineEnd := bytes.Index(hdrBytes, []byte("\r\n"))
+	lineEnd := bytes.Index(hdrBytes, crlf)
 	var statusLine []byte
 	var rest []byte
 	if lineEnd < 0 {
@@ -230,14 +266,14 @@ func validateHandshakeResponse(hdrBytes, expectedAccept []byte) error {
 	} else {
 		code = afterProto
 	}
-	if string(proto) != "HTTP/1.1" || string(code) != "101" {
+	if !bytes.Equal(proto, http11Bytes) || !bytes.Equal(code, code101Bytes) {
 		return fmt.Errorf("%w: %s", ErrBadHandshake, statusLine)
 	}
 
 	var gotUpgrade, gotConn, gotAccept bool
 	for len(rest) > 0 {
 		var line []byte
-		if idx := bytes.Index(rest, []byte("\r\n")); idx >= 0 {
+		if idx := bytes.Index(rest, crlf); idx >= 0 {
 			line = rest[:idx]
 			rest = rest[idx+2:]
 		} else {
@@ -251,20 +287,25 @@ func validateHandshakeResponse(hdrBytes, expectedAccept []byte) error {
 		if colon <= 0 {
 			continue
 		}
-		name := strings.TrimSpace(string(line[:colon]))
-		val := strings.TrimSpace(string(line[colon+1:]))
+		name := bytes.TrimSpace(line[:colon])
+		val := bytes.TrimSpace(line[colon+1:])
 		switch {
-		case strings.EqualFold(name, "Upgrade"):
-			if headerContainsToken(val, "websocket") {
+		case bytes.EqualFold(name, hdrUpgrade):
+			if bytesHeaderContainsToken(val, tokWebSocket) {
 				gotUpgrade = true
 			}
-		case strings.EqualFold(name, "Connection"):
-			if headerContainsToken(val, "upgrade") {
+		case bytes.EqualFold(name, hdrConnection):
+			if bytesHeaderContainsToken(val, tokUpgrade) {
 				gotConn = true
 			}
-		case strings.EqualFold(name, "Sec-WebSocket-Accept"):
-			if bytes.Equal([]byte(val), expectedAccept) {
-				gotAccept = true
+		case bytes.EqualFold(name, hdrAccept):
+			if gotAccept || !bytes.Equal(val, expectedAccept) {
+				return fmt.Errorf("%w: invalid or duplicate Sec-WebSocket-Accept", ErrBadHandshake)
+			}
+			gotAccept = true
+		case bytes.EqualFold(name, hdrExtensions):
+			if len(val) > 0 {
+				return fmt.Errorf("%w: unexpected Sec-WebSocket-Extensions: %s", ErrBadHandshake, val)
 			}
 		}
 	}
