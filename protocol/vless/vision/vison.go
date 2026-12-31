@@ -26,7 +26,7 @@ func NewPacketConn(conn net.Conn, userUUID []byte, network string, addr string) 
 	pc := &PacketConn{Conn: c, network: network, addr: addr}
 	if network == "udp" && addr != "" {
 		if ap, perr := netip.ParseAddrPort(addr); perr == nil {
-			pc.addrPort = ap.Unmap()
+			pc.addrPort = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		}
 	}
 	return pc, nil
