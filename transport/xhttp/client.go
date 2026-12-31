@@ -255,7 +255,7 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed {
+	if w.closed || w.aborted {
 		return 0, io.ErrClosedPipe
 	}
 	if w.flushErr != nil {
@@ -273,10 +273,10 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 		if len(w.buf) >= w.scMaxEachPostBytes {
 			// Wait for any in-flight flush, then flush immediately once the
 			// minimum inter-post interval has elapsed.
-			for w.flushing && !w.closed && w.flushErr == nil {
+			for w.flushing && !w.closed && !w.aborted && w.flushErr == nil {
 				w.cond.Wait()
 			}
-			if w.closed {
+			if w.closed || w.aborted {
 				return len(p) - len(remaining), io.ErrClosedPipe
 			}
 			if w.flushErr != nil {
@@ -284,7 +284,7 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 			}
 			if delay := w.nextPostDelayLocked(true); delay <= 0 {
 				w.flushLocked()
-				if w.closed {
+				if w.closed || w.aborted {
 					return len(p) - len(remaining), io.ErrClosedPipe
 				}
 				if w.flushErr != nil {
@@ -293,7 +293,7 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 			} else {
 				w.scheduleTimerLocked(delay)
 				w.cond.Wait()
-				if w.closed {
+				if w.closed || w.aborted {
 					return len(p) - len(remaining), io.ErrClosedPipe
 				}
 				if w.flushErr != nil {
@@ -898,6 +898,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	conn.onClose = func() {
 		writer.mu.Lock()
 		writer.aborted = true
+		writer.cond.Broadcast()
 		writer.mu.Unlock()
 		writerCancel()
 		reqCancel()
