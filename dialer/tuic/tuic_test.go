@@ -151,3 +151,20 @@ func TestTuicURLMaxRx(t *testing.T) {
 		t.Fatalf("round trip lost rtt: %q", withRTT.ExportToURL())
 	}
 }
+
+func TestTuicURLUDPOverStreamAndQuicModeRoundTrip(t *testing.T) {
+	parsed, err := ParseTuicURL("tuic://uuid:pass@example.com:443?udp_over_stream=1&udp_relay_mode=quic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parsed.UDPOverStream || parsed.UdpRelayMode != "quic" {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+	reparsed, err := ParseTuicURL(parsed.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reparsed.UDPOverStream || reparsed.UdpRelayMode != "quic" {
+		t.Fatalf("round trip = %+v (%q)", reparsed, parsed.ExportToURL())
+	}
+}

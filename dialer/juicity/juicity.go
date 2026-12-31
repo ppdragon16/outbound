@@ -34,6 +34,7 @@ type Juicity struct {
 	Sni                   string
 	AllowInsecure         bool
 	CongestionControl     string
+	Cwnd                  int
 	PinnedCertchainSha256 string
 	// MaxRx is the link's declared receive bandwidth (bytes/s) from ?maxRx=,
 	// used to size the QUIC receive windows; 0 means "use the global option".
@@ -97,6 +98,7 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 		QuicRxBytesPerSec: rxBytesPerSec,
 		QuicRxRTT:         rtt,
 		Feature1:          s.CongestionControl,
+		Feature2:          s.Cwnd,
 		TlsConfig:         tlsConfig,
 		User:              s.User,
 		Password:          s.Password,
@@ -166,6 +168,7 @@ func ParseJuicityURL(u string) (data *Juicity, err error) {
 		Sni:                   sni,
 		AllowInsecure:         allowInsecure,
 		CongestionControl:     q.Get("congestion_control"),
+		Cwnd:                  dialer.ParseCWND(q),
 		QuicV2:                dialer.QuicV2Requested(q),
 		PinnedCertchainSha256: q.Get("pinned_certchain_sha256"),
 		MaxRx:                 maxRx,
@@ -188,6 +191,9 @@ func (t *Juicity) ExportToURL() string {
 	}
 	common.SetValue(&q, "sni", t.Sni)
 	common.SetValue(&q, "congestion_control", t.CongestionControl)
+	if t.Cwnd > 0 {
+		common.SetValue(&q, "cwnd", strconv.Itoa(t.Cwnd))
+	}
 	common.SetValue(&q, "pinned_certchain_sha256", t.PinnedCertchainSha256)
 	if t.MaxRx > 0 {
 		q.Set("maxRx", strconv.FormatUint(t.MaxRx, 10))

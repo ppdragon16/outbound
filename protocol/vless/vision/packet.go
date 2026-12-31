@@ -19,6 +19,19 @@ import (
 
 type PacketConn struct {
 	*Conn
+	xudp xudpBase
+}
+
+type XUDPPacketConn struct {
+	net.Conn
+	xudp          xudpBase
+	muWrite       sync.Mutex
+	writeBroken   bool
+	writeErr      error
+	needHandshake bool
+}
+
+type xudpBase struct {
 	readMu      sync.Mutex
 	readScratch [32]byte // embedded to avoid per-packet stack-array escape through io.ReadFull (6B header + up to 26B inline addr)
 	udpReader   *iout.AdaptiveReader
@@ -30,26 +43,55 @@ type PacketConn struct {
 	addrPort    netip.AddrPort
 }
 
-func (c *PacketConn) getUDPReaderLocked() *iout.AdaptiveReader {
-	if c.udpReader == nil {
-		c.udpReader = iout.NewAdaptiveReader(c.Conn)
+func (x *xudpBase) init(network, addr string) {
+	x.network = network
+	x.addr = addr
+	if network == "udp" && addr != "" {
+		if ap, perr := netip.ParseAddrPort(addr); perr == nil {
+			x.addrPort = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		}
 	}
-	return c.udpReader
+}
+
+// NewXUDPPacketConn wraps a raw VLESS Mux connection for standalone XUDP without
+// Vision TLS filtering or padding.
+func NewXUDPPacketConn(conn net.Conn, network, addr string) *XUDPPacketConn {
+	pc := &XUDPPacketConn{
+		Conn:          conn,
+		needHandshake: true,
+	}
+	pc.xudp.init(network, addr)
+	return pc
+}
+
+func (x *xudpBase) getUDPReaderLocked(conn net.Conn) *iout.AdaptiveReader {
+	if x.udpReader == nil {
+		x.udpReader = iout.NewAdaptiveReader(conn)
+	}
+	return x.udpReader
+}
+
+func (x *xudpBase) close(conn net.Conn) error {
+	x.closeOnce.Do(func() {
+		x.readClosed.Store(true)
+		x.closeErr = conn.Close()
+		if x.readMu.TryLock() {
+			if x.udpReader != nil {
+				x.udpReader.Release()
+				x.udpReader = nil
+			}
+			x.readMu.Unlock()
+		}
+	})
+	return x.closeErr
 }
 
 func (c *PacketConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.readClosed.Store(true)
-		c.closeErr = c.Conn.Close()
-		if c.readMu.TryLock() {
-			if c.udpReader != nil {
-				c.udpReader.Release()
-				c.udpReader = nil
-			}
-			c.readMu.Unlock()
-		}
-	})
-	return c.closeErr
+	return c.xudp.close(c.Conn)
+}
+
+func (c *XUDPPacketConn) Close() error {
+	return c.xudp.close(c.Conn)
 }
 
 type stringAddr string
@@ -58,28 +100,28 @@ func (s stringAddr) Network() string { return "udp" }
 func (s stringAddr) String() string  { return string(s) }
 
 func (c *PacketConn) Read(b []byte) (n int, err error) {
-	switch c.network {
+	switch c.xudp.network {
 	case "tcp":
 		return c.Conn.Read(b)
 	case "udp":
 		n, _, err = c.ReadFromAddrPort(b)
 		return n, err
 	default:
-		return 0, fmt.Errorf("unsupported network: %s", c.network)
+		return 0, fmt.Errorf("unsupported network: %s", c.xudp.network)
 	}
 }
 
 func (c *PacketConn) Write(b []byte) (n int, err error) {
-	switch c.network {
+	switch c.xudp.network {
 	case "tcp":
 		return c.Conn.Write(b)
 	case "udp":
-		if c.addrPort.IsValid() {
-			return c.WriteToAddrPort(b, c.addrPort)
+		if c.xudp.addrPort.IsValid() {
+			return c.WriteToAddrPort(b, c.xudp.addrPort)
 		}
-		return c.WriteTo(b, stringAddr(c.addr))
+		return c.WriteTo(b, stringAddr(c.xudp.addr))
 	default:
-		return 0, fmt.Errorf("unsupported network: %s", c.network)
+		return 0, fmt.Errorf("unsupported network: %s", c.xudp.network)
 	}
 }
 
@@ -91,6 +133,46 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
+func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
+	return c.xudp.readFromAddrPort(c.Conn, p)
+}
+
+func (c *XUDPPacketConn) Read(b []byte) (n int, err error) {
+	n, _, err = c.ReadFromAddrPort(b)
+	return n, err
+}
+
+func (c *XUDPPacketConn) Write(b []byte) (n int, err error) {
+	if c.xudp.addrPort.IsValid() {
+		return c.WriteToAddrPort(b, c.xudp.addrPort)
+	}
+	return c.WriteTo(b, stringAddr(c.xudp.addr))
+}
+
+func (c *XUDPPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	n, ap, err := c.ReadFromAddrPort(p)
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (c *XUDPPacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
+	return c.xudp.readFromAddrPort(c.Conn, p)
+}
+
+func (c *XUDPPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	ap, aErr := protocol.ToAddrPort(addr)
+	if aErr != nil {
+		return 0, aErr
+	}
+	return c.WriteToAddrPort(p, ap)
+}
+
+func (c *XUDPPacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
+	return writeXUDPPacket(c.Conn, &c.muWrite, &c.writeBroken, &c.writeErr, &c.needHandshake, p, ap)
+}
+
 // +-------------------+-------------------+
 // | Frame Length (2B) | Frame Header (4B) |
 // +-------------------+-------------------+
@@ -98,28 +180,28 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // +-------------------+-------------------+
 // |   Length Data     |     Payload      |
 // +-------------------+-------------------+
-func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
-	c.readMu.Lock()
+func (x *xudpBase) readFromAddrPort(conn net.Conn, p []byte) (n int, addr netip.AddrPort, err error) {
+	x.readMu.Lock()
 	defer func() {
-		if c.readClosed.Load() && c.udpReader != nil {
-			c.udpReader.Release()
-			c.udpReader = nil
+		if x.readClosed.Load() && x.udpReader != nil {
+			x.udpReader.Release()
+			x.udpReader = nil
 		}
-		c.readMu.Unlock()
-		if c.readClosed.Load() {
-			c.readMu.Lock()
-			if c.udpReader != nil {
-				c.udpReader.Release()
-				c.udpReader = nil
+		x.readMu.Unlock()
+		if x.readClosed.Load() {
+			x.readMu.Lock()
+			if x.udpReader != nil {
+				x.udpReader.Release()
+				x.udpReader = nil
 			}
-			c.readMu.Unlock()
+			x.readMu.Unlock()
 		}
 	}()
-	r := c.getUDPReaderLocked()
+	r := x.getUDPReaderLocked(conn)
 	// Loop rather than recurse: a stream of KeepAlive or option-less frames
 	// would otherwise grow the stack unboundedly.
-	frameLengthBytes := c.readScratch[:2]
-	frameHeaderBytes := c.readScratch[2:6]
+	frameLengthBytes := x.readScratch[:2]
+	frameHeaderBytes := x.readScratch[2:6]
 	for {
 		addr = netip.AddrPort{}
 
@@ -146,8 +228,8 @@ func (c *PacketConn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err
 				addrLen := int(frameLength - 4)
 				var addrData []byte
 				var pooled bool
-				if addrLen <= len(c.readScratch)-6 {
-					addrData = c.readScratch[6 : 6+addrLen]
+				if addrLen <= len(x.readScratch)-6 {
+					addrData = x.readScratch[6 : 6+addrLen]
 				} else {
 					addrData = pool.GetBuffer(addrLen)
 					pooled = true
@@ -247,6 +329,10 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err error) {
+	return writeXUDPPacket(&pc.writer, &pc.muWrite, &pc.writeBroken, &pc.writeErr, &pc.needHandshake, p, ap)
+}
+
+func writeXUDPPacket(w io.Writer, muWrite *sync.Mutex, writeBroken *bool, writeErr *error, needHandshake *bool, p []byte, ap netip.AddrPort) (n int, err error) {
 	dataLen := len(p)
 	if dataLen > math.MaxUint16 {
 		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
@@ -272,26 +358,26 @@ func (pc *PacketConn) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err e
 	buf[prefixLen+1] = byte(dataLen)
 	copy(buf[prefixLen+2:], p)
 
-	pc.muWrite.Lock()
-	defer pc.muWrite.Unlock()
-	if pc.writeBroken {
-		return 0, pc.writeErr
+	muWrite.Lock()
+	defer muWrite.Unlock()
+	if *writeBroken {
+		return 0, *writeErr
 	}
-	if pc.needHandshake {
+	if *needHandshake {
 		buf[4] = 1 // new
 	} else {
 		buf[4] = 2 // keep
 	}
-	written, err := iout.WriteFull(&pc.writer, buf)
+	written, err := iout.WriteFull(w, buf)
 	if err != nil {
 		if written > 0 {
-			pc.writeBroken = true
-			pc.writeErr = err
+			*writeBroken = true
+			*writeErr = err
 		}
 		return 0, err
 	}
-	if pc.needHandshake {
-		pc.needHandshake = false
+	if *needHandshake {
+		*needHandshake = false
 	}
 	return dataLen, nil
 }

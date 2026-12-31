@@ -28,6 +28,8 @@ type Flags uint64
 const (
 	Flags_VMess_UsePacketAddr = 1 << iota
 	Flags_VLess_TcpMux
+	Flags_VLess_UseXUDP
+	Flags_VLess_UsePacketAddr
 )
 
 const (

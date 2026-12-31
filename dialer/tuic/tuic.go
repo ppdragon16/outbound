@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/uot"
 )
 
 func init() {
@@ -44,10 +45,11 @@ type Tuic struct {
 	// used to size the QUIC receive windows; 0 means "use the global option".
 	MaxRx uint64
 	// RTT overrides the global RTT assumption used for window sizing.
-	RTT          time.Duration
-	Alpn         []string
-	Protocol     string
-	UdpRelayMode string
+	RTT           time.Duration
+	Alpn          []string
+	Protocol      string
+	UdpRelayMode  string
+	UDPOverStream bool
 }
 
 func NewTuic(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -102,6 +104,9 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 	}); err != nil {
 		return nil, err
 	}
+	if s.UDPOverStream {
+		return uot.WrapDialer(d), nil
+	}
 	return d, nil
 }
 
@@ -113,13 +118,7 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 		return
 	}
 	q := t.Query()
-	var alpn []string
-	if q.Has("alpn") {
-		alpn = strings.Split(q.Get("alpn"), ",")
-		for i := range alpn {
-			alpn[i] = strings.TrimSpace(alpn[i])
-		}
-	}
+	alpn := dialer.ParseALPN(q)
 	allowInsecure := dialer.ParseAllowInsecure(q)
 	sni := q.Get("peer")
 	if sni == "" {
@@ -158,25 +157,15 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 		CongestionControl: q.Get("congestion_control"),
 		QuicV2:            dialer.QuicV2Requested(q),
 		ZeroRTT:           protocol.ZeroRTTRequested(q),
-		Cwnd:              cwndFromQuery(q),
+		Cwnd:              dialer.ParseCWND(q),
 		MaxRx:             maxRx,
 		RTT:               rtt,
 		Alpn:              alpn,
 		UdpRelayMode:      strings.ToLower(q.Get("udp_relay_mode")),
+		UDPOverStream:     dialer.ParseBoolQuery(q, "udp_over_stream", "udp-over-stream", "uos"),
 		Protocol:          "tuic",
 	}
 	return data, nil
-}
-
-// cwndFromQuery parses the "cwnd" query parameter. Negative values are
-// treated as unset so a malformed link degrades to the default congestion
-// controller instead of panicking downstream.
-func cwndFromQuery(q url.Values) int {
-	cwnd, err := strconv.Atoi(q.Get("cwnd"))
-	if err != nil || cwnd < 0 {
-		return 0
-	}
-	return cwnd
 }
 
 func (t *Tuic) ExportToURL() string {
@@ -211,6 +200,9 @@ func (t *Tuic) ExportToURL() string {
 	}
 	if t.UdpRelayMode != "" {
 		common.SetValue(&q, "udp_relay_mode", t.UdpRelayMode)
+	}
+	if t.UDPOverStream {
+		common.SetValue(&q, "udp_over_stream", "1")
 	}
 	if t.QuicV2 {
 		common.SetValue(&q, "quic_version", "2")

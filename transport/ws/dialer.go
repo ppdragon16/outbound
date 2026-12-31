@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
@@ -46,19 +47,23 @@ type Ws struct {
 	// alpn forced to http/1.1 unless the link overrides it: browser
 	// fingerprints advertise h2, and a server picking h2 breaks gorilla's
 	// HTTP/1.1 upgrade.
-	alpn     []string
-	wsDialer *websocket.Dialer
+	alpn                []string
+	maxEarlyData        int
+	earlyDataHeaderName string
+	wsDialer            *websocket.Dialer
 }
 
 type WsConfig struct {
-	Scheme         string
-	Host           string
-	Path           string
-	Hostname       string // Hostname in Http Header
-	Alpn           string
-	Sni            string
-	AllowInsecure  bool
-	PassthroughUdp bool
+	Scheme              string
+	Host                string
+	Path                string
+	Hostname            string // Hostname in Http Header
+	Alpn                string
+	Sni                 string
+	AllowInsecure       bool
+	PassthroughUdp      bool
+	MaxEarlyData        int
+	EarlyDataHeaderName string
 }
 
 // NewWs returns a Ws infra.
@@ -93,6 +98,7 @@ func NewWs(link string) (dialer.Dialer, *dialer.Property, error) {
 		t.Hostname = u.Hostname()
 	}
 	t.PassthroughUdp, _ = strconv.ParseBool(query.Get("passthroughUdp"))
+	t.MaxEarlyData, t.EarlyDataHeaderName = dialer.ParseEarlyDataParams(query)
 
 	if u.Scheme == "wss" {
 		t.AllowInsecure = dialer.ParseAllowInsecure(query)
@@ -110,7 +116,29 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	if option == nil {
 		option = &dialer.ExtraOption{}
 	}
-	wsPath, wsQuery, _ := strings.Cut(s.Path, "?")
+	wsPath, wsQuery, hasQuery := strings.Cut(s.Path, "?")
+	maxED := s.MaxEarlyData
+	edHeader := s.EarlyDataHeaderName
+	if hasQuery {
+		if q, qerr := url.ParseQuery(wsQuery); qerr == nil &&
+			(q.Has("ed") || q.Has("eh") || q.Has("early-data-header-name") || q.Has("early_data_header_name")) {
+			qMaxED, qHeader := dialer.ParseEarlyDataParams(q)
+			if maxED <= 0 && qMaxED > 0 {
+				maxED = qMaxED
+			}
+			if edHeader == "" && qHeader != "" {
+				edHeader = qHeader
+			}
+			q.Del("ed")
+			q.Del("eh")
+			q.Del("early-data-header-name")
+			q.Del("early_data_header_name")
+			wsQuery = q.Encode()
+		}
+	}
+	if maxED > 0 && edHeader == "" {
+		edHeader = "Sec-WebSocket-Protocol"
+	}
 	wsUrl := url.URL{
 		Scheme:   s.Scheme,
 		Host:     s.Host,
@@ -121,10 +149,12 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
 		},
-		wssScheme:      s.Scheme == "wss",
-		wsAddr:         wsUrl.String(),
-		passthroughUdp: s.PassthroughUdp,
-		header:         http.Header{},
+		wssScheme:           s.Scheme == "wss",
+		wsAddr:              wsUrl.String(),
+		passthroughUdp:      s.PassthroughUdp,
+		maxEarlyData:        maxED,
+		earlyDataHeaderName: edHeader,
+		header:              http.Header{},
 		tlsClientConfig: &tls.Config{
 			ServerName:         s.Sni,
 			InsecureSkipVerify: s.AllowInsecure || option.AllowInsecure,
@@ -223,6 +253,19 @@ func (s *Ws) rawDial(ctx context.Context, addr string) (net.Conn, error) {
 func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
 	switch network {
 	case "tcp":
+		if s.maxEarlyData > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var timeout time.Duration
+			if dl, ok := ctx.Deadline(); ok {
+				timeout = time.Until(dl)
+				if timeout <= 0 {
+					return nil, context.DeadlineExceeded
+				}
+			}
+			return newEarlyDataConn(s, timeout), nil
+		}
 		rc, _, err := s.wsDialer.DialContext(ctx, s.wsAddr, s.header)
 		if err != nil {
 			return nil, fmt.Errorf("[Ws]: dial to %s: %w", s.wsAddr, err)

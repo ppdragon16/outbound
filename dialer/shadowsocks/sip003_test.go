@@ -1,8 +1,15 @@
 package shadowsocks
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/daeuniverse/outbound/protocol/shadowsocks"
+	_ "github.com/daeuniverse/outbound/protocol/shadowsocks_2022"
+	"github.com/daeuniverse/outbound/protocol/uot"
+	"github.com/daeuniverse/outbound/transport/mux"
 )
 
 // TestParseSip003OptsPath pins the leading-slash rule: a plugin path without
@@ -33,6 +40,93 @@ func TestSip003StringRoundTrip(t *testing.T) {
 	again := ParseSip003(got)
 	if got, want := again.Opts, s.Opts; got != want {
 		t.Fatalf("round trip options = %+v, want %+v", got, want)
+	}
+
+	noMux := ParseSip003("v2ray-plugin;mode=websocket;host=example.com;path=/ws;mux=0")
+	if !noMux.Opts.NoMux {
+		t.Fatal("expected NoMux=true for mux=0")
+	}
+	if s2 := noMux.String(); !strings.Contains(s2, "mux=0") {
+		t.Fatalf("String() = %q, want mux=0", s2)
+	} else if again2 := ParseSip003(s2); again2.Opts != noMux.Opts {
+		t.Fatalf("mux=0 round trip = %+v, want %+v", again2.Opts, noMux.Opts)
+	}
+}
+
+func TestShadowsocksV2rayPluginMuxAndUnknownPlugin(t *testing.T) {
+	// Default v2ray-plugin wraps parent dialer with *mux.Mux; mux=0 skips it.
+	for _, tc := range []struct {
+		plugin  string
+		wantMux bool
+	}{
+		{"v2ray-plugin;mode=websocket;host=example.com;path=/ws", true},
+		{"v2ray-plugin;mode=websocket;host=example.com;path=/ws;mux=0", false},
+	} {
+		ss := &Shadowsocks{
+			Server:   "example.com",
+			Port:     8388,
+			Cipher:   "aes-128-gcm",
+			Password: "pw",
+			Plugin:   ParseSip003(tc.plugin),
+		}
+		d, err := ss.Dialer(nil, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.plugin, err)
+		}
+		ssd, ok := d.(*shadowsocks.Dialer)
+		if !ok {
+			t.Fatalf("%s: expected *shadowsocks.Dialer, got %T", tc.plugin, d)
+		}
+		_, hasMux := ssd.ParentDialer.(*mux.Mux)
+		if hasMux != tc.wantMux {
+			t.Fatalf("%s: hasMux = %v, want %v (parent=%T)", tc.plugin, hasMux, tc.wantMux, ssd.ParentDialer)
+		}
+	}
+
+	unknown := &Shadowsocks{
+		Server:   "example.com",
+		Port:     8388,
+		Cipher:   "aes-128-gcm",
+		Password: "pw",
+		Plugin:   ParseSip003("totally-unknown-plugin;foo=bar"),
+	}
+	if _, err := unknown.Dialer(nil, nil); err == nil {
+		t.Fatal("expected error for unknown SIP003 plugin")
+	}
+}
+
+func TestShadowsocksUoTAndNewCiphers(t *testing.T) {
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	pskB64 := base64.StdEncoding.EncodeToString(psk)
+
+	for _, tc := range []struct {
+		cipher string
+		pw     string
+	}{
+		{"aes-192-gcm", "pw"},
+		{"xchacha20-ietf-poly1305", "pw"},
+		{"2022-blake3-chacha20-poly1305", pskB64},
+	} {
+		link := "ss://" + base64.RawURLEncoding.EncodeToString([]byte(tc.cipher+":"+tc.pw)) + "@example.com:8388?uot=1#n"
+		ss, err := ParseSSURL(link)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.cipher, err)
+		}
+		if !ss.UoT || !ss.UDP {
+			t.Fatalf("%s: expected UoT=true and UDP=true", tc.cipher)
+		}
+		d, err := ss.Dialer(nil, nil)
+		if err != nil {
+			t.Fatalf("%s Dialer: %v", tc.cipher, err)
+		}
+		if _, ok := d.(*uot.Dialer); !ok {
+			t.Fatalf("%s: expected *uot.Dialer wrapper, got %T", tc.cipher, d)
+		}
+		reparsed, err := ParseSSURL(ss.ExportToURL())
+		if err != nil || !reparsed.UoT {
+			t.Fatalf("%s: UoT round trip failed: %q err=%v", tc.cipher, ss.ExportToURL(), err)
+		}
 	}
 }
 

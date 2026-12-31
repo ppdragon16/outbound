@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	XRV = "xtls-rprx-vision"
+	XRV       = "xtls-rprx-vision"
+	XRVUDP443 = "xtls-rprx-vision-udp443"
 )
 
 func init() {
@@ -26,6 +27,7 @@ type Dialer struct {
 	proxyAddress string
 	flow         string
 	xudp         bool
+	packetAddr   bool
 	tcpMux       bool
 	key          []byte
 	addonsBytes  []byte
@@ -48,7 +50,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	}
 
 	switch flowStr {
-	case XRV:
+	case XRV, XRVUDP443:
+		flowStr = XRV
 	case "":
 	default:
 		return nil, fmt.Errorf("unsupported xtls flow type: %v", flowStr)
@@ -79,13 +82,17 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 	}
 
+	xudp := flowStr == XRV || header.Flags&protocol.Flags_VLess_UseXUDP != 0
+	packetAddr := !xudp && header.Flags&protocol.Flags_VLess_UsePacketAddr != 0
+
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: nextDialer,
 		},
 		proxyAddress: header.ProxyAddress,
 		flow:         flowStr,
-		xudp:         flowStr == XRV,
+		xudp:         xudp,
+		packetAddr:   packetAddr,
 		tcpMux:       header.Flags&protocol.Flags_VLess_TcpMux != 0,
 		key:          id,
 		addonsBytes:  addonsBytes,
@@ -161,8 +168,8 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 		if err != nil {
 			return nil, err
 		}
-		if d.flow == XRV {
-			return pc.(*vision.PacketConn), nil
+		if d.xudp {
+			return pc.(net.Conn), nil
 		}
 		return &netproxy.BindPacketConn{
 			PacketConn: pc,
@@ -174,17 +181,23 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 }
 
 func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn, error) {
-	vConn, err := d.dialVLESS(ctx, "udp", addr, d.xudp)
-	if err != nil {
-		return nil, err
-	}
-	if d.flow == XRV {
-		pc, err := vision.NewPacketConn(vConn, d.key, "udp", addr)
+	if d.xudp {
+		vConn, err := d.dialVLESS(ctx, "udp", addr, true)
 		if err != nil {
-			_ = vConn.Close()
 			return nil, err
 		}
-		return pc, nil
+		if d.flow == XRV {
+			pc, err := vision.NewPacketConn(vConn, d.key, "udp", addr)
+			if err != nil {
+				_ = vConn.Close()
+				return nil, err
+			}
+			return pc, nil
+		}
+		return vision.NewXUDPPacketConn(vConn, "udp", addr), nil
 	}
-	return vConn, nil
+	if d.packetAddr {
+		return d.dialVLESS(ctx, "udp", vmess.SeqPacketMagicAddress+":0", false)
+	}
+	return d.dialVLESS(ctx, "udp", addr, false)
 }

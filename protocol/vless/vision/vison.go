@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"reflect"
 	"unsafe"
 
@@ -23,12 +22,8 @@ func NewPacketConn(conn net.Conn, userUUID []byte, network string, addr string) 
 	if err != nil {
 		return nil, err
 	}
-	pc := &PacketConn{Conn: c, network: network, addr: addr}
-	if network == "udp" && addr != "" {
-		if ap, perr := netip.ParseAddrPort(addr); perr == nil {
-			pc.addrPort = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-		}
-	}
+	pc := &PacketConn{Conn: c}
+	pc.xudp.init(network, addr)
 	return pc, nil
 }
 

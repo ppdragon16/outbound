@@ -46,6 +46,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	}
 	if header.TlsConfig != nil {
 		config.TLSConfig.ServerName = header.TlsConfig.ServerName
+		config.TLSConfig.NextProtos = header.TlsConfig.NextProtos
 		config.TLSConfig.InsecureSkipVerify = header.TlsConfig.InsecureSkipVerify
 		config.TLSConfig.VerifyPeerCertificate = header.TlsConfig.VerifyPeerCertificate
 		config.TLSConfig.RootCAs = header.TlsConfig.RootCAs

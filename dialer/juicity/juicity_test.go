@@ -67,3 +67,20 @@ func TestJuicityURLRTT(t *testing.T) {
 		t.Fatalf("round trip lost rtt: %q", parsed.ExportToURL())
 	}
 }
+
+func TestJuicityURLCwnd(t *testing.T) {
+	parsed, err := ParseJuicityURL("juicity://uuid:pass@example.com:443?congestion_control=brutal&cwnd=80000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Cwnd != 80000000 {
+		t.Fatalf("Cwnd = %d, want 80000000", parsed.Cwnd)
+	}
+	reparsed, err := ParseJuicityURL(parsed.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.Cwnd != 80000000 {
+		t.Fatalf("round trip lost cwnd: %q", parsed.ExportToURL())
+	}
+}

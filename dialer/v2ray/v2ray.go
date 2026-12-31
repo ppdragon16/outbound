@@ -34,36 +34,39 @@ func init() {
 }
 
 type V2Ray struct {
-	Ps             string         `json:"ps"`
-	Add            string         `json:"add"`
-	Port           FlexibleString `json:"port"`
-	ID             string         `json:"id"`
-	Aid            FlexibleString `json:"aid"`
-	Net            string         `json:"net"`
-	Type           string         `json:"type"`
-	Host           string         `json:"host"`
-	SNI            string         `json:"sni"`
-	Path           string         `json:"path"`
-	TLS            string         `json:"tls"`
-	Flow           string         `json:"flow,omitempty"`
-	Encryption     string         `json:"encryption,omitempty"`
-	Stls           string         `json:"stls,omitempty"`
-	StlsPass       string         `json:"stlspass,omitempty"`
-	StlsSni        string         `json:"stlsni,omitempty"`
-	Alpn           string         `json:"alpn,omitempty"`
-	AllowInsecure  FlexibleBool   `json:"allowInsecure"`
-	Fingerprint    string         `json:"fp,omitempty"`
-	PublicKey      string         `json:"pbk,omitempty"`
-	ShortId        string         `json:"sid,omitempty"`
-	SpiderX        string         `json:"spx,omitempty"`
-	V              string         `json:"v"`
-	Protocol       string         `json:"protocol"`
-	Mux            FlexibleBool   `json:"mux,omitempty"`
-	MuxConcurrency FlexibleInt    `json:"muxConcurrency,omitempty"`
-	MuxIdleTimeout FlexibleInt    `json:"muxIdleTimeout,omitempty"`
-	MuxMinSpare    FlexibleInt    `json:"muxMinSpare,omitempty"`
-	MuxMaxDialing  FlexibleInt    `json:"muxMaxDialing,omitempty"`
-	Smux           FlexibleBool   `json:"smux,omitempty"`
+	Ps                  string         `json:"ps"`
+	Add                 string         `json:"add"`
+	Port                FlexibleString `json:"port"`
+	ID                  string         `json:"id"`
+	Aid                 FlexibleString `json:"aid"`
+	Net                 string         `json:"net"`
+	Type                string         `json:"type"`
+	Host                string         `json:"host"`
+	SNI                 string         `json:"sni"`
+	Path                string         `json:"path"`
+	TLS                 string         `json:"tls"`
+	Flow                string         `json:"flow,omitempty"`
+	Encryption          string         `json:"encryption,omitempty"`
+	PacketEncoding      string         `json:"packetEncoding,omitempty"`
+	MaxEarlyData        FlexibleInt    `json:"ed,omitempty"`
+	EarlyDataHeaderName string         `json:"eh,omitempty"`
+	Stls                string         `json:"stls,omitempty"`
+	StlsPass            string         `json:"stlspass,omitempty"`
+	StlsSni             string         `json:"stlsni,omitempty"`
+	Alpn                string         `json:"alpn,omitempty"`
+	AllowInsecure       FlexibleBool   `json:"allowInsecure"`
+	Fingerprint         string         `json:"fp,omitempty"`
+	PublicKey           string         `json:"pbk,omitempty"`
+	ShortId             string         `json:"sid,omitempty"`
+	SpiderX             string         `json:"spx,omitempty"`
+	V                   string         `json:"v"`
+	Protocol            string         `json:"protocol"`
+	Mux                 FlexibleBool   `json:"mux,omitempty"`
+	MuxConcurrency      FlexibleInt    `json:"muxConcurrency,omitempty"`
+	MuxIdleTimeout      FlexibleInt    `json:"muxIdleTimeout,omitempty"`
+	MuxMinSpare         FlexibleInt    `json:"muxMinSpare,omitempty"`
+	MuxMaxDialing       FlexibleInt    `json:"muxMaxDialing,omitempty"`
+	Smux                FlexibleBool   `json:"smux,omitempty"`
 }
 
 func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -156,13 +159,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			sni = s.Host
 		}
 		wsConfig := &ws.WsConfig{
-			Scheme:        scheme,
-			Host:          net.JoinHostPort(s.Add, string(s.Port)),
-			Path:          s.Path,
-			Hostname:      s.Host,
-			Alpn:          s.Alpn,
-			Sni:           sni,
-			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+			Scheme:              scheme,
+			Host:                net.JoinHostPort(s.Add, string(s.Port)),
+			Path:                s.Path,
+			Hostname:            s.Host,
+			Alpn:                s.Alpn,
+			Sni:                 sni,
+			AllowInsecure:       bool(s.AllowInsecure) || option.AllowInsecure,
+			MaxEarlyData:        int(s.MaxEarlyData),
+			EarlyDataHeaderName: s.EarlyDataHeaderName,
 		}
 		d, err = wsConfig.Dialer(option, d)
 		if err != nil {
@@ -290,19 +295,34 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		return nil, fmt.Errorf("%w: network: %v", dialer.UnexpectedFieldErr, s.Net)
 	}
 
+	var flags protocol.Flags
+	if s.Mux && !s.Smux {
+		flags |= protocol.Flags_VLess_TcpMux
+	}
+	if s.PacketEncoding != "" {
+		switch strings.ToLower(s.PacketEncoding) {
+		case "xudp":
+			if s.Protocol != "vless" {
+				return nil, fmt.Errorf("%w: packet_encoding=xudp is only supported for vless", dialer.UnexpectedFieldErr)
+			}
+			flags |= protocol.Flags_VLess_UseXUDP
+		case "packetaddr":
+			if s.Protocol == "vless" {
+				flags |= protocol.Flags_VLess_UsePacketAddr
+			} else {
+				flags |= protocol.Flags_VMess_UsePacketAddr
+			}
+		default:
+			return nil, fmt.Errorf("%w: packet_encoding: %v", dialer.UnexpectedFieldErr, s.PacketEncoding)
+		}
+	}
 	if d, err = protocol.NewDialer(s.Protocol, d, protocol.Header{
 		ProxyAddress: net.JoinHostPort(s.Add, string(s.Port)),
 		Cipher:       getAutoCipher(),
 		Password:     s.ID,
 		Feature1:     s.Flow,
 		Feature2:     s.Encryption,
-		Flags: func() protocol.Flags {
-			if s.Mux && !s.Smux {
-				return protocol.Flags_VLess_TcpMux
-			}
-			return 0
-		}(),
-		//Flags:        protocol.Flags_VMess_UsePacketAddr,
+		Flags:        flags,
 	}); err != nil {
 		return nil, err
 	}
@@ -357,30 +377,34 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		return nil, err
 	}
 	q := u.Query()
+	maxED, edHeader := dialer.ParseEarlyDataParams(q)
 	data = &V2Ray{
-		Ps:            u.Fragment,
-		Add:           u.Hostname(),
-		Port:          FlexibleString(u.Port()),
-		ID:            u.User.Username(),
-		Net:           q.Get("type"),
-		Type:          q.Get("headerType"),
-		Host:          q.Get("host"),
-		SNI:           q.Get("sni"),
-		Path:          q.Get("path"),
-		TLS:           q.Get("security"),
-		Flow:          q.Get("flow"),
-		Encryption:    q.Get("encryption"),
-		Stls:          q.Get("stls"),
-		StlsPass:      q.Get("stlspass"),
-		StlsSni:       q.Get("stlsni"),
-		Alpn:          q.Get("alpn"),
-		AllowInsecure: FlexibleBool(dialer.ParseAllowInsecure(q)),
-		Fingerprint:   q.Get("fp"),
-		PublicKey:     q.Get("pbk"),
-		ShortId:       q.Get("sid"),
-		SpiderX:       q.Get("spx"),
-		V:             "2",
-		Protocol:      "vless",
+		Ps:                  u.Fragment,
+		Add:                 u.Hostname(),
+		Port:                FlexibleString(u.Port()),
+		ID:                  u.User.Username(),
+		Net:                 q.Get("type"),
+		Type:                q.Get("headerType"),
+		Host:                q.Get("host"),
+		SNI:                 q.Get("sni"),
+		Path:                q.Get("path"),
+		TLS:                 q.Get("security"),
+		Flow:                q.Get("flow"),
+		Encryption:          q.Get("encryption"),
+		PacketEncoding:      dialer.FirstNonEmptyQuery(q, "packet_encoding", "packetEncoding"),
+		MaxEarlyData:        FlexibleInt(maxED),
+		EarlyDataHeaderName: edHeader,
+		Stls:                q.Get("stls"),
+		StlsPass:            q.Get("stlspass"),
+		StlsSni:             q.Get("stlsni"),
+		Alpn:                q.Get("alpn"),
+		AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
+		Fingerprint:         q.Get("fp"),
+		PublicKey:           q.Get("pbk"),
+		ShortId:             q.Get("sid"),
+		SpiderX:             q.Get("spx"),
+		V:                   "2",
+		Protocol:            "vless",
 	}
 	data.parseMuxQuery(q)
 	if data.Net == "" {
@@ -455,18 +479,21 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			aid = q.Get("aid")
 		}
 		sni := q.Get("peer")
+		maxED, edHeader := dialer.ParseEarlyDataParams(q)
 		info = V2Ray{
-			ID:            subMatch[1],
-			Add:           subMatch[2],
-			Port:          FlexibleString(subMatch[3]),
-			Ps:            ps,
-			Host:          jsonStringField([]byte(obfsParam), "host"),
-			Path:          path,
-			Net:           obfs,
-			Aid:           FlexibleString(aid),
-			TLS:           map[string]string{"1": "tls"}[q.Get("tls")],
-			SNI:           sni,
-			AllowInsecure: FlexibleBool(dialer.ParseAllowInsecure(q)),
+			ID:                  subMatch[1],
+			Add:                 subMatch[2],
+			Port:                FlexibleString(subMatch[3]),
+			Ps:                  ps,
+			Host:                jsonStringField([]byte(obfsParam), "host"),
+			Path:                path,
+			Net:                 obfs,
+			Aid:                 FlexibleString(aid),
+			TLS:                 map[string]string{"1": "tls"}[q.Get("tls")],
+			SNI:                 sni,
+			AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
+			MaxEarlyData:        FlexibleInt(maxED),
+			EarlyDataHeaderName: edHeader,
 		}
 		info.parseMuxQuery(q)
 		if info.Net == "websocket" {
@@ -516,6 +543,13 @@ func (s *V2Ray) ExportToURL() string {
 
 		//TODO: QUIC
 		common.SetValue(&query, "encryption", s.Encryption)
+		common.SetValue(&query, "packet_encoding", s.PacketEncoding)
+		if strings.EqualFold(s.Net, "ws") {
+			if s.MaxEarlyData > 0 {
+				common.SetValue(&query, "ed", strconv.Itoa(int(s.MaxEarlyData)))
+			}
+			common.SetValue(&query, "eh", s.EarlyDataHeaderName)
+		}
 		if s.Stls != "" {
 			common.SetValue(&query, "stls", s.Stls)
 			if s.StlsPass != "" {

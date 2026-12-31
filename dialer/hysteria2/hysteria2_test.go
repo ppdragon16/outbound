@@ -1,8 +1,14 @@
 package hysteria2
 
 import (
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/outbound/dialer"
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
+	protohy2 "github.com/daeuniverse/outbound/protocol/hysteria2"
 )
 
 func TestHysteria2URLQuicV2(t *testing.T) {
@@ -117,5 +123,76 @@ func TestHysteria2URLPortHopping(t *testing.T) {
 	}
 	if _, err := ParseHysteria2URL("hysteria2://pass@1.2.3.4:abc"); err == nil {
 		t.Fatal("malformed non-numeric port must be rejected")
+	}
+}
+
+func TestHysteria2AllowInsecureAlpnAndHopInterval(t *testing.T) {
+	for _, alias := range []string{"insecure=1", "allowInsecure=1", "allow_insecure=1", "skipVerify=1"} {
+		p, err := ParseHysteria2URL("hysteria2://pass@example.com:443?" + alias)
+		if err != nil {
+			t.Fatalf("%s: %v", alias, err)
+		}
+		if !p.Insecure {
+			t.Fatalf("%s: expected Insecure=true", alias)
+		}
+	}
+	p, err := ParseHysteria2URL("hysteria2://pass@example.com:443?alpn=h3,h3-29&hop_interval=30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Alpn) != 2 || p.Alpn[0] != "h3" || p.Alpn[1] != "h3-29" {
+		t.Fatalf("Alpn = %v, want [h3 h3-29]", p.Alpn)
+	}
+	if p.HopInterval != 30*time.Second {
+		t.Fatalf("HopInterval = %v, want 30s", p.HopInterval)
+	}
+	reparsed, err := ParseHysteria2URL(p.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.HopInterval != 30*time.Second || len(reparsed.Alpn) != 2 {
+		t.Fatalf("round trip failed: %+v (%q)", reparsed, p.ExportToURL())
+	}
+	pDur, err := ParseHysteria2URL("hysteria2://pass@example.com:443?hop-interval=15s")
+	if err != nil || pDur.HopInterval != 15*time.Second {
+		t.Fatalf("hop-interval=15s: got (%v, %v)", pDur, err)
+	}
+	for _, bad := range []string{"hop_interval=0", "hop_interval=-5s", "hop_interval=abc"} {
+		if _, err := ParseHysteria2URL("hysteria2://pass@example.com:443?" + bad); err == nil {
+			t.Fatalf("%s: expected error", bad)
+		}
+	}
+
+	// Verify Dialer passes alpn into TLSConfig.NextProtos and hop_interval
+	// overrides ExtraOption.UDPHopInterval (with fallback when unset).
+	var gotHeader protocol.Header
+	protocol.Register("hysteria2", func(_ netproxy.Dialer, h protocol.Header) (netproxy.Dialer, error) {
+		gotHeader = h
+		return nil, nil
+	})
+	defer protocol.Register("hysteria2", protohy2.NewDialer)
+
+	opt := &dialer.ExtraOption{UDPHopInterval: 45 * time.Second}
+	if _, err := p.Dialer(opt, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotHeader.TlsConfig.NextProtos, []string{"h3", "h3-29"}) {
+		t.Fatalf("NextProtos = %v, want [h3 h3-29]", gotHeader.TlsConfig.NextProtos)
+	}
+	f1 := gotHeader.Feature1.(*protohy2.Feature1)
+	if f1.UDPHopInterval != 30*time.Second {
+		t.Fatalf("UDPHopInterval = %v, want 30s (override)", f1.UDPHopInterval)
+	}
+
+	pDefault, err := ParseHysteria2URL("hysteria2://pass@example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pDefault.Dialer(opt, nil); err != nil {
+		t.Fatal(err)
+	}
+	f1Default := gotHeader.Feature1.(*protohy2.Feature1)
+	if f1Default.UDPHopInterval != 45*time.Second {
+		t.Fatalf("UDPHopInterval = %v, want 45s (fallback)", f1Default.UDPHopInterval)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/socks5"
+	"github.com/daeuniverse/outbound/protocol/uot"
 )
 
 func init() {
@@ -26,6 +27,7 @@ type Socks struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Protocol string `json:"protocol"`
+	UoT      bool   `json:"uot,omitempty"`
 }
 
 func NewSocks(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -48,6 +50,9 @@ func (s *Socks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer)
 		d, err := socks5.NewSocks5Dialer(link, parentDialer) // Socks5 Proxy supports full-cone.
 		if err != nil {
 			return nil, err
+		}
+		if s.UoT {
+			return uot.WrapDialer(d), nil
 		}
 		return d, nil
 	//case "socks4", "socks4a":
@@ -83,6 +88,7 @@ func ParseSocksURL(link string) (data *Socks, err error) {
 		Username: u.User.Username(),
 		Password: pwd,
 		Protocol: u.Scheme,
+		UoT:      dialer.ParseBoolQuery(u.Query(), "uot", "udp_over_tcp", "udp-over-tcp"),
 	}, nil
 }
 
@@ -98,6 +104,9 @@ func (s *Socks) ExportToURL() string {
 		User:     user,
 		Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Fragment: s.Name,
+	}
+	if s.UoT {
+		u.RawQuery = "uot=1"
 	}
 	return u.String()
 }

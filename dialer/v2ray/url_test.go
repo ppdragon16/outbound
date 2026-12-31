@@ -46,3 +46,21 @@ func TestExportVmessURLHasNoPadding(t *testing.T) {
 		}
 	}
 }
+
+func TestParseVlessPacketEncodingVisionUDP443AndEarlyData(t *testing.T) {
+	link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=ws&security=tls&flow=xtls-rprx-vision-udp443&packet_encoding=xudp&ed=2048&eh=X-Early-Data&path=%2Fws"
+	v, err := ParseVlessURL(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Flow != "xtls-rprx-vision-udp443" || v.PacketEncoding != "xudp" || int(v.MaxEarlyData) != 2048 || v.EarlyDataHeaderName != "X-Early-Data" {
+		t.Fatalf("unexpected parsed vless: %+v", v)
+	}
+	reparsed, err := ParseVlessURL(v.ExportToURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparsed.PacketEncoding != "xudp" || int(reparsed.MaxEarlyData) != 2048 || reparsed.EarlyDataHeaderName != "X-Early-Data" {
+		t.Fatalf("round trip failed: %+v (%q)", reparsed, v.ExportToURL())
+	}
+}

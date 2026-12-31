@@ -38,6 +38,10 @@ type Hysteria2 struct {
 	// RTT overrides the global RTT assumption used for window sizing.
 	RTT          time.Duration
 	ObfsPassword string
+	// Alpn overrides the ALPN protocol list offered in the TLS handshake.
+	Alpn []string
+	// HopInterval overrides the global UDPHopInterval for port-hopping nodes.
+	HopInterval time.Duration
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
 	QuicV2 bool
 }
@@ -69,6 +73,7 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 			// A certificate pin replaces CA validation as the trust anchor:
 			// the providers' certs are commonly legacy CN-only, which fails
 			// normal verification before VerifyPeerCertificate ever runs.
+			NextProtos:         s.Alpn,
 			InsecureSkipVerify: s.Insecure || s.PinSHA256 != "" || option.AllowInsecure,
 		},
 		SNI:      s.Sni,
@@ -77,8 +82,12 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 		Flags:    flags,
 	}
 
+	hopInterval := s.HopInterval
+	if hopInterval == 0 {
+		hopInterval = option.UDPHopInterval
+	}
 	feature1 := &hysteria2.Feature1{
-		UDPHopInterval: option.UDPHopInterval,
+		UDPHopInterval: hopInterval,
 		ObfsPassword:   s.ObfsPassword,
 	}
 	maxRx, rtt, err := dialer.ResolveQuicRx(s.MaxRx, s.RTT, option)
@@ -187,12 +196,11 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		return nil, err
 	}
 	q := u.Query()
-	var insecure bool
-	if insecureValue := q.Get("insecure"); insecureValue != "" {
-		insecure, err = strconv.ParseBool(insecureValue)
-		if err != nil {
-			return nil, dialer.InvalidParameterErr
-		}
+	insecure := dialer.ParseAllowInsecure(q)
+	alpn := dialer.ParseALPN(q)
+	hopInterval, err := dialer.ParseDurationSeconds(q, "hop_interval", "hop-interval", "udphop_interval")
+	if err != nil {
+		return nil, err
 	}
 	var maxTx, maxRx uint64
 	if v := q.Get("maxTx"); v != "" {
@@ -234,6 +242,8 @@ func ParseHysteria2URL(link string) (*Hysteria2, error) {
 		MaxRx:        maxRx,
 		RTT:          rtt,
 		ObfsPassword: obfsPassword,
+		Alpn:         alpn,
+		HopInterval:  hopInterval,
 		QuicV2:       dialer.QuicV2Requested(q),
 	}
 	conf.Password, _ = u.User.Password()
@@ -273,6 +283,12 @@ func (s *Hysteria2) ExportToURL() string {
 	if s.ObfsPassword != "" {
 		q.Set("obfs", "salamander")
 		q.Set("obfs-password", s.ObfsPassword)
+	}
+	if len(s.Alpn) > 0 {
+		q.Set("alpn", strings.Join(s.Alpn, ","))
+	}
+	if s.HopInterval > 0 {
+		q.Set("hop_interval", s.HopInterval.String())
 	}
 	if s.QuicV2 {
 		q.Set("quic_version", "2")

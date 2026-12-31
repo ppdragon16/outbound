@@ -36,6 +36,12 @@ type Metadata struct {
 	Mux  bool
 }
 
+// isFramedUDP reports whether Conn itself applies VLESS's 2-byte length-prefixed
+// UDP framing (true for plain UDP and PacketAddr; false for TCP, Vision, and XUDP/Mux).
+func (m Metadata) isFramedUDP() bool {
+	return m.Network == "udp" && m.Flow != XRV && !m.Mux
+}
+
 type Conn struct {
 	net.Conn
 	metadata            Metadata
@@ -58,6 +64,7 @@ type Conn struct {
 	addonsBytes []byte
 	readLenBuf  [2]byte
 	respHdrBuf  [2]byte
+	pktAddrBuf  [19]byte
 	udpReader   *iout.AdaptiveReader
 	readClosed  atomic.Bool
 }
@@ -135,7 +142,7 @@ func newConnContextWithAddons(ctx context.Context, conn net.Conn, metadata Metad
 		c.cmdKey = make([]byte, len(cmdKey))
 	}
 	copy(c.cmdKey, cmdKey)
-	if metadata.Network == "udp" && metadata.Flow != XRV {
+	if metadata.isFramedUDP() && !metadata.IsPacketAddr() {
 		if c.metadata.CachedAddr.IsValid() {
 			c.cachedProxyAddrIpIP = netip.AddrPortFrom(c.metadata.CachedAddr, c.metadata.Port)
 		} else {
@@ -215,7 +222,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	c.stopFlushTimer()
-	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+	if c.metadata.isFramedUDP() {
+		if c.metadata.IsPacketAddr() {
+			return 0, errors.New("vless: PacketAddr requires WriteTo/WriteToAddrPort")
+		}
 		return c.writeUDPLocked(b)
 	}
 	return c.write(b)
@@ -291,7 +301,7 @@ func (c *Conn) write(b []byte) (n int, err error) {
 					n2, err := iout.WriteFull(c.Conn, b[inlined:])
 					if err != nil {
 						werr := fmt.Errorf("write payload tail: %w", err)
-						if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+						if c.metadata.isFramedUDP() {
 							// UDP frames carry a 2-byte length prefix whose
 							// caller discards inlined+n2 and returns (0, err),
 							// leaving a truncated frame on the wire.
@@ -306,7 +316,7 @@ func (c *Conn) write(b []byte) (n int, err error) {
 			return len(b), nil
 		}
 	}
-	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+	if c.metadata.isFramedUDP() {
 		n, err = iout.WriteFull(c.Conn, b)
 		if err != nil && n > 0 {
 			c.writeBroken = true
@@ -335,8 +345,11 @@ func (c *Conn) unlockUDPRead() {
 
 func (c *Conn) Read(b []byte) (n int, err error) {
 	c.readMutex.Lock()
-	if c.metadata.Network == "udp" && c.metadata.Flow != XRV {
+	if c.metadata.isFramedUDP() {
 		defer c.unlockUDPRead()
+		if c.metadata.IsPacketAddr() {
+			return 0, errors.New("vless: PacketAddr requires ReadFrom/ReadFromAddrPort")
+		}
 		return c.readUDPLocked(b)
 	}
 	defer c.readMutex.Unlock()

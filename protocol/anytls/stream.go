@@ -16,7 +16,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
-	"github.com/daeuniverse/outbound/protocol/infra/socks"
+	"github.com/daeuniverse/outbound/protocol/uot"
 )
 
 const (
@@ -642,28 +642,12 @@ func (ps *packetStream) WriteToAddrPort(p []byte, ap netip.AddrPort) (n int, err
 		if !addr.IsValid() {
 			return 0, netproxy.DatagramDropped(errors.New("anytls: invalid UDP destination address"))
 		}
-		var tgtAddrLen int
-		if addr.Is4() {
-			tgtAddrLen = 7 // ATYP(1) + IPv4(4) + Port(2)
-		} else {
-			tgtAddrLen = 19 // ATYP(1) + IPv6(16) + Port(2)
-		}
-		udpLen := 1 + tgtAddrLen + 2 + len(p)
+		reqLen := uot.ConnectRequestLen(ap)
+		udpLen := reqLen + 2 + len(p)
 		putUDPFirstHeader := func(data []byte) {
-			data[0] = 1
-			if addr.Is4() {
-				data[1] = socks.ATypIP4
-				ip4 := addr.As4()
-				copy(data[2:6], ip4[:])
-				binary.BigEndian.PutUint16(data[6:8], ap.Port())
-			} else {
-				data[1] = socks.ATypIP6
-				ip16 := addr.As16()
-				copy(data[2:18], ip16[:])
-				binary.BigEndian.PutUint16(data[18:20], ap.Port())
-			}
-			binary.BigEndian.PutUint16(data[1+tgtAddrLen:], uint16(len(p)))
-			copy(data[1+tgtAddrLen+2:], p)
+			uot.PutConnectRequest(data, ap)
+			binary.BigEndian.PutUint16(data[reqLen:], uint16(len(p)))
+			copy(data[reqLen+2:], p)
 		}
 		if udpLen <= maxFramePayloadSize {
 			// Single-buffer encode: anytls PSH header + UDP addr header + payload.

@@ -34,8 +34,8 @@ type TCPConn struct {
 	onceRead    bool
 	onceWrite   bool
 	writeBroken bool
-	nonceRead   [12]byte
-	nonceWrite  [12]byte
+	nonceRead   [ciphers.MaxNonceSize]byte
+	nonceWrite  [ciphers.MaxNonceSize]byte
 
 	readMutex  sync.Mutex
 	writeMutex sync.Mutex
@@ -142,7 +142,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	// Loop past valid 0-length authenticated chunks so Read never returns (0, nil).
 	lenBufSize := 2 + c.cipherConf.TagLen
 	lenBuf := c.lenReadBuf[:lenBufSize]
-	nonceRead := c.nonceRead[:]
+	nonceRead := c.nonceRead[:c.cipherConf.NonceLen]
 	for {
 		if _, err = io.ReadFull(c.reader, lenBuf[:lenBufSize]); err != nil {
 			return 0, err
@@ -296,7 +296,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 
 		// A. Seal Chunk Length (2 bytes)
 		binary.BigEndian.PutUint16(c.lenWriteBuf[:], uint16(plainLen))
-		nonceWrite := c.nonceWrite[:]
+		nonceWrite := c.nonceWrite[:c.cipherConf.NonceLen]
 		c.cipherWrite.Seal(buf[curr:curr], nonceWrite, c.lenWriteBuf[:], nil)
 		curr += 2 + c.cipherConf.TagLen
 		common.BytesIncLittleEndian(nonceWrite)

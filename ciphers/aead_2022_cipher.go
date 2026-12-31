@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 type CipherConf2022 struct {
@@ -22,10 +24,24 @@ type CipherConf2022 struct {
 // NewAEAD constructs the AEAD directly without indirect function-field dispatch
 // so callers passing stack-allocated subkeys avoid heap escapes.
 func (c *CipherConf2022) NewAEAD(key []byte) (cipher.AEAD, error) {
-	if c.kind == aeadKindGCM {
+	switch c.kind {
+	case aeadKindGCM:
 		return NewGcm(key)
+	case aeadKindChaCha20Poly1305:
+		return chacha20poly1305.New(key)
+	default:
+		return nil, fmt.Errorf("ciphers: unsupported 2022 AEAD kind %d", c.kind)
 	}
-	return nil, fmt.Errorf("ciphers: unsupported 2022 AEAD kind %d", c.kind)
+}
+
+// NewUDPAEAD returns the direct PSK-keyed UDP AEAD for SIP022 ciphers that do
+// not use an AES separate header (2022-blake3-chacha20-poly1305 uses XChaCha20-Poly1305).
+// It returns (nil, nil) for AES-2022 ciphers.
+func (c *CipherConf2022) NewUDPAEAD(key []byte) (cipher.AEAD, error) {
+	if c.kind == aeadKindChaCha20Poly1305 {
+		return chacha20poly1305.NewX(key)
+	}
+	return nil, nil
 }
 
 const (
@@ -35,8 +51,9 @@ const (
 
 var (
 	Aead2022CiphersConf = map[string]*CipherConf2022{
-		"2022-blake3-aes-256-gcm": {KeyLen: 32, SaltLen: 32, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
-		"2022-blake3-aes-128-gcm": {KeyLen: 16, SaltLen: 16, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
+		"2022-blake3-aes-256-gcm":       {KeyLen: 32, SaltLen: 32, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
+		"2022-blake3-aes-128-gcm":       {KeyLen: 16, SaltLen: 16, NonceLen: 12, TagLen: 16, NewCipher: NewGcm, NewBlockCipher: aes.NewCipher, kind: aeadKindGCM},
+		"2022-blake3-chacha20-poly1305": {KeyLen: 32, SaltLen: 32, NonceLen: 12, TagLen: 16, NewCipher: chacha20poly1305.New, NewBlockCipher: nil, kind: aeadKindChaCha20Poly1305},
 	}
 )
 

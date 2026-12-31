@@ -570,6 +570,9 @@ func (c *Client) tryHandshake(ctx context.Context, pktConn net.PacketConn, remot
 				dialWG.Done()
 			}()
 
+			if len(c.config.TLSConfig.NextProtos) > 0 {
+				tlsCfg.NextProtos = c.config.TLSConfig.NextProtos
+			}
 			qc, derr := quic.DialEarly(dctx, pktConn, remoteAddr, tlsCfg, cfg)
 			if derr != nil {
 				return nil, derr

@@ -12,6 +12,7 @@ import (
 	C "github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pkg/logger"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
@@ -57,8 +58,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	maxDatagramFrameSize := 1452 // quic-go MaxPacketBufferSize
 	udpRelayMode := common.NATIVE
 	if header.Flags&protocol.Flags_Tuic_UdpRelayModeQuic > 0 {
-		// FIXME: QUIC has severe performance problems.
-		// udpRelayMode = common.QUIC
+		logger.Warnf("tuic: udp_relay_mode=quic is disabled due to per-packet stream overhead; falling back to native (use udp_over_stream=1 for stream-based UDP)")
 	}
 	// cwnd doubles as the brutal congestion controller's target bandwidth
 	// (bytes per second) when congestion_control=brutal; 0 lets the
@@ -121,8 +121,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 					DisablePathMTUDiscovery:        false,
 					EnableDatagrams:                true,
 					HandshakeIdleTimeout:           8 * time.Second,
-					CapabilityCallback: capabilityCallback,
-					Versions:           protocol.QuicVersions(header.Flags),
+					CapabilityCallback:             capabilityCallback,
+					Versions:                       protocol.QuicVersions(header.Flags),
 					// InitialCongestionControl is populated per dial attempt on
 					// a cloned quic.Config inside getQuicConn so happy-eyeballs
 					// candidates and reconnects never share one stateful sender.

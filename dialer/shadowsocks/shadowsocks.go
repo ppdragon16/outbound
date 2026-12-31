@@ -8,10 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/uot"
 	"github.com/daeuniverse/outbound/transport/mux"
 	"github.com/daeuniverse/outbound/transport/simpleobfs"
 	"github.com/daeuniverse/outbound/transport/smux"
@@ -33,6 +35,7 @@ type Shadowsocks struct {
 	Plugin    Sip003 `json:"plugin"`
 	UDP       bool   `json:"udp"`
 	Multiplex bool   `json:"multiplex"`
+	UoT       bool   `json:"uot,omitempty"`
 }
 
 func NewShadowsocksFromLink(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -105,29 +108,36 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			if parentDialer, err = wsConfig.Dialer(option, parentDialer); err != nil {
 				return nil, err
 			}
-			parentDialer = &mux.Mux{
-				StatelessDialer: protocol.StatelessDialer{
-					ParentDialer: parentDialer,
-				},
-				Addr:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
-				PassthroughUdp: true,
+			if !s.Plugin.Opts.NoMux {
+				parentDialer = &mux.Mux{
+					StatelessDialer: protocol.StatelessDialer{
+						ParentDialer: parentDialer,
+					},
+					Addr:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
+					PassthroughUdp: true,
+				}
 			}
 		default:
 			return nil, fmt.Errorf("unsupported mode %v of plugin %v", s.Plugin.Opts.Obfs, s.Plugin.Name)
 		}
+	case "":
 	default:
+		return nil, fmt.Errorf("unsupported shadowsocks plugin: %s", s.Plugin.Name)
 	}
 
 	var typeName string
-	switch s.Cipher {
-	case "aes-256-gcm", "aes-128-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305":
+	switch {
+	case ciphers.AeadCiphersConf[s.Cipher] != nil:
 		typeName = "shadowsocks"
-	case "2022-blake3-aes-256-gcm", "2022-blake3-aes-128-gcm":
+	case ciphers.Aead2022CiphersConf[s.Cipher] != nil:
 		typeName = "shadowsocks_2022"
-	case "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb", "des-cfb", "bf-cfb", "cast5-cfb", "rc4-md5", "rc4-md5-6", "chacha20", "chacha20-ietf", "salsa20", "camellia-128-cfb", "camellia-192-cfb", "camellia-256-cfb", "idea-cfb", "rc2-cfb", "seed-cfb", "rc4", "none", "plain":
-		typeName = "shadowsocks_stream"
 	default:
-		return nil, fmt.Errorf("unsupported shadowsocks encryption method: %v", s.Cipher)
+		switch s.Cipher {
+		case "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb", "des-cfb", "bf-cfb", "cast5-cfb", "rc4-md5", "rc4-md5-6", "chacha20", "chacha20-ietf", "salsa20", "camellia-128-cfb", "camellia-192-cfb", "camellia-256-cfb", "idea-cfb", "rc2-cfb", "seed-cfb", "rc4", "none", "plain":
+			typeName = "shadowsocks_stream"
+		default:
+			return nil, fmt.Errorf("unsupported shadowsocks encryption method: %v", s.Cipher)
+		}
 	}
 	dialer, err := protocol.NewDialer(typeName, parentDialer, protocol.Header{
 		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
@@ -138,12 +148,14 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 		return nil, err
 	}
 	if s.Multiplex {
-		return &smux.Smux{
+		dialer = &smux.Smux{
 			Dialer: dialer,
-		}, nil
-	} else {
-		return dialer, nil
+		}
 	}
+	if s.UoT {
+		dialer = uot.WrapDialer(dialer)
+	}
+	return dialer, nil
 }
 
 func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
@@ -176,14 +188,15 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 			}
 		}
 		var sip003 Sip003
-		plugin := u.Query().Get("plugin")
-		if len(plugin) > 0 {
+		q := u.Query()
+		if plugin := q.Get("plugin"); len(plugin) > 0 {
 			sip003 = ParseSip003(plugin)
 		}
 		port, err := strconv.Atoi(u.Port())
 		if err != nil {
 			return nil, false
 		}
+		uotEnabled := dialer.ParseBoolQuery(q, "uot", "udp_over_tcp", "udp-over-tcp")
 		ss := Shadowsocks{
 			Cipher:   strings.ToLower(cipher),
 			Password: password,
@@ -191,9 +204,10 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 			Port:     port,
 			Name:     u.Fragment,
 			Plugin:   sip003,
-			UDP:      sip003.Name == "",
+			UDP:      sip003.Name == "" || uotEnabled,
+			UoT:      uotEnabled,
 		}
-		ss.Multiplex, _ = strconv.ParseBool(u.Query().Get("multiplex"))
+		ss.Multiplex, _ = strconv.ParseBool(q.Get("multiplex"))
 		return &ss, true
 	}
 	var (
@@ -239,10 +253,11 @@ type Sip003 struct {
 	Opts Sip003Opts `json:"opts"`
 }
 type Sip003Opts struct {
-	Tls  string `json:"tls"`  // for v2ray-plugin
-	Obfs string `json:"obfs"` // mode for v2ray-plugin
-	Host string `json:"host"`
-	Path string `json:"uri"`
+	Tls   string `json:"tls"`  // for v2ray-plugin
+	Obfs  string `json:"obfs"` // mode for v2ray-plugin
+	Host  string `json:"host"`
+	Path  string `json:"uri"`
+	NoMux bool   `json:"no_mux,omitempty"` // mux=0 for v2ray-plugin
 }
 
 func ParseSip003Opts(opts string) Sip003Opts {
@@ -265,6 +280,12 @@ func ParseSip003Opts(opts string) Sip003Opts {
 			sip003Opts.Path = v
 		case "obfs-host", "host":
 			sip003Opts.Host = v
+		case "mux":
+			if b, err := strconv.ParseBool(v); err == nil {
+				sip003Opts.NoMux = !b
+			} else if n, err := strconv.Atoi(v); err == nil {
+				sip003Opts.NoMux = n <= 0
+			}
 		}
 	}
 	return sip003Opts
@@ -300,6 +321,9 @@ func (s *Sip003) String() string {
 		// String() dropped it and the exported link lost TLS.
 		list = append(list, "tls")
 	}
+	if s.Opts.NoMux {
+		list = append(list, "mux=0")
+	}
 	return strings.Join(list, ";")
 }
 
@@ -319,6 +343,9 @@ func (s *Shadowsocks) ExportToURL() string {
 	}
 	if s.Multiplex {
 		q.Set("multiplex", "1")
+	}
+	if s.UoT {
+		q.Set("uot", "1")
 	}
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()

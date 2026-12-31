@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
+	"github.com/daeuniverse/outbound/protocol/uot"
 )
 
 type session struct {
@@ -175,17 +176,15 @@ func (s *session) writeInitialStreamFrames(sid uint32, tgtAddr []byte) error {
 	return nil
 }
 
-const udpOverTCPDomain = "sp.v2.udp-over-tcp.arpa"
-
 func (s *session) newPacketStreamAddrPort(ap netip.AddrPort) (*packetStream, error) {
 	// Fixed SOCKS5 domain target: [ATypDomain(0x03), len(23), domain(23), port(2)].
-	var hdr [2 + len(udpOverTCPDomain) + 2]byte
+	var hdr [2 + len(uot.MagicAddress) + 2]byte
 	hdr[0] = 0x03
-	hdr[1] = byte(len(udpOverTCPDomain))
-	copy(hdr[2:], udpOverTCPDomain)
+	hdr[1] = byte(len(uot.MagicAddress))
+	copy(hdr[2:], uot.MagicAddress)
 	port := ap.Port()
-	hdr[2+len(udpOverTCPDomain)] = byte(port >> 8)
-	hdr[2+len(udpOverTCPDomain)+1] = byte(port)
+	hdr[2+len(uot.MagicAddress)] = byte(port >> 8)
+	hdr[2+len(uot.MagicAddress)+1] = byte(port)
 	stream, err := s.newStreamAddr(hdr[:])
 	if err != nil {
 		return nil, err
