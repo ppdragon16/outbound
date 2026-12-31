@@ -47,6 +47,8 @@ func NetworkToByte(network string) byte {
 	}
 }
 
+func (c *Conn) Upstream() any { return c.Conn }
+
 type trojanCloseWriteConn struct {
 	Conn
 	netproxy.CloseWriter

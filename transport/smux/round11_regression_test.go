@@ -144,7 +144,7 @@ func TestSmuxGetSessionFallbackRespectsCancelledContext(t *testing.T) {
 	// While dialSession is in flight, a sibling dial registers a healthy session,
 	// and caller's ctx is cancelled.
 	d.mu.Lock()
-	d.sessions = append(d.sessions, &pooledSession{Session: sess})
+	d.sessions = append(d.sessions, &pooledSession{muxSession: wrapSmuxSession(sess)})
 	d.mu.Unlock()
 	cancel()
 	close(releaseDial)

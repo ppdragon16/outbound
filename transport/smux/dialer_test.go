@@ -242,7 +242,7 @@ func TestOpenStreamFailureReleasesReservation(t *testing.T) {
 	defer cli.Close()
 
 	s := &Smux{Concurrency: 10}
-	ps := &pooledSession{Session: cli}
+	ps := &pooledSession{muxSession: wrapSmuxSession(cli)}
 
 	// The failing caller is the only reservation holder: the leak scenario.
 	ps.reserved = 1

@@ -70,6 +70,11 @@ type V2Ray struct {
 	MuxMinSpare         FlexibleInt    `json:"muxMinSpare,omitempty"`
 	MuxMaxDialing       FlexibleInt    `json:"muxMaxDialing,omitempty"`
 	Smux                FlexibleBool   `json:"smux,omitempty"`
+	SmuxProtocol        string         `json:"smux_protocol,omitempty"`
+	SmuxPadding         FlexibleBool   `json:"smux_padding,omitempty"`
+	SmuxBrutal          FlexibleBool   `json:"smux_brutal,omitempty"`
+	SmuxBrutalUp        string         `json:"brutal_up,omitempty"`
+	SmuxBrutalDown      string         `json:"brutal_down,omitempty"`
 	ECH                 ech.Options    `json:"ech,omitzero"`
 	Mode                string         `json:"mode,omitempty"`
 	Extra               string         `json:"extra,omitempty"`
@@ -434,13 +439,18 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			idleTimeout = 300
 		}
 		if s.Smux {
-			return &smux.Smux{
-				Dialer:      d,
+			return smux.New(d, dialer.SmuxOptions{
+				Enabled:     true,
+				Protocol:    s.SmuxProtocol,
+				Padding:     bool(s.SmuxPadding),
 				Concurrency: concurrency,
-				IdleTimeout: time.Duration(idleTimeout) * time.Second,
+				IdleTimeout: idleTimeout,
 				MinSpare:    int(s.MuxMinSpare),
 				MaxDialing:  int(s.MuxMaxDialing),
-			}, nil
+				Brutal:      bool(s.SmuxBrutal),
+				BrutalUp:    s.SmuxBrutalUp,
+				BrutalDown:  s.SmuxBrutalDown,
+			})
 		}
 		return &mux.Mux{
 			StatelessDialer: protocol.StatelessDialer{ParentDialer: d},
@@ -453,13 +463,31 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	return d, nil
 }
 
-func (s *V2Ray) parseMuxQuery(q url.Values) {
+func (s *V2Ray) parseMuxQuery(q url.Values) error {
 	s.Mux = parseFlexibleBool(q.Get("mux")) || parseFlexibleBool(q.Get("multiplex"))
-	s.Smux = parseFlexibleBool(q.Get("smux"))
-	s.MuxConcurrency = parseFlexibleInt(q.Get("mux_concurrency"))
-	s.MuxIdleTimeout = parseFlexibleInt(q.Get("mux_idle_timeout"))
-	s.MuxMinSpare = parseFlexibleInt(q.Get("mux_min_spare"))
-	s.MuxMaxDialing = parseFlexibleInt(q.Get("mux_max_dialing"))
+	opts, err := dialer.ParseSmux(q, false)
+	if err != nil {
+		return err
+	}
+	s.Smux = FlexibleBool(opts.Enabled)
+	s.SmuxProtocol = opts.Protocol
+	s.SmuxPadding = FlexibleBool(opts.Padding)
+	s.SmuxBrutal = FlexibleBool(opts.Brutal)
+	s.SmuxBrutalUp = opts.BrutalUp
+	s.SmuxBrutalDown = opts.BrutalDown
+	if opts.Concurrency > 0 {
+		s.MuxConcurrency = FlexibleInt(opts.Concurrency)
+	}
+	if opts.IdleTimeout > 0 {
+		s.MuxIdleTimeout = FlexibleInt(opts.IdleTimeout)
+	}
+	if opts.MinSpare > 0 {
+		s.MuxMinSpare = FlexibleInt(opts.MinSpare)
+	}
+	if opts.MaxDialing > 0 {
+		s.MuxMaxDialing = FlexibleInt(opts.MaxDialing)
+	}
+	return nil
 }
 
 func ParseVlessURL(vless string) (data *V2Ray, err error) {
@@ -505,7 +533,9 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		Mode:                q.Get("mode"),
 		Extra:               q.Get("extra"),
 	}
-	data.parseMuxQuery(q)
+	if err := data.parseMuxQuery(q); err != nil {
+		return nil, err
+	}
 	if data.Net == "" {
 		data.Net = "tcp"
 	}
@@ -625,7 +655,9 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			info.SpiderX = q.Get("spx")
 			info.Alpn = q.Get("alpn")
 		}
-		info.parseMuxQuery(q)
+		if err := info.parseMuxQuery(q); err != nil {
+			return nil, err
+		}
 		if info.Net == "websocket" {
 			info.Net = "ws"
 		}
@@ -746,19 +778,18 @@ func (s *V2Ray) ExportToURL() string {
 		}
 
 		if s.Smux {
-			common.SetValue(&query, "smux", "1")
-			if s.MuxConcurrency > 0 {
-				common.SetValue(&query, "mux_concurrency", strconv.Itoa(int(s.MuxConcurrency)))
-			}
-			if s.MuxIdleTimeout > 0 {
-				common.SetValue(&query, "mux_idle_timeout", strconv.Itoa(int(s.MuxIdleTimeout)))
-			}
-			if s.MuxMinSpare > 0 {
-				common.SetValue(&query, "mux_min_spare", strconv.Itoa(int(s.MuxMinSpare)))
-			}
-			if s.MuxMaxDialing > 0 {
-				common.SetValue(&query, "mux_max_dialing", strconv.Itoa(int(s.MuxMaxDialing)))
-			}
+			dialer.ExportSmux(&query, dialer.SmuxOptions{
+				Enabled:     true,
+				Protocol:    s.SmuxProtocol,
+				Padding:     bool(s.SmuxPadding),
+				Concurrency: int(s.MuxConcurrency),
+				IdleTimeout: int(s.MuxIdleTimeout),
+				MinSpare:    int(s.MuxMinSpare),
+				MaxDialing:  int(s.MuxMaxDialing),
+				Brutal:      bool(s.SmuxBrutal),
+				BrutalUp:    s.SmuxBrutalUp,
+				BrutalDown:  s.SmuxBrutalDown,
+			})
 		}
 		U := url.URL{
 			Scheme:   "vless",

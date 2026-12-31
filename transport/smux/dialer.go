@@ -10,21 +10,6 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
-	smuxcore "github.com/daeuniverse/outbound/transport/smux/smux"
-)
-
-const (
-	ProtocolSmux = iota
-)
-
-const (
-	Version0 = iota
-)
-
-const (
-	flagUDP     = 0b01
-	flagAddr    = 0b10
-	statusError = 1
 )
 
 const (
@@ -34,20 +19,29 @@ const (
 	spareDialTimeout = 10 * time.Second
 )
 
-// pooledSession pairs an smux session with the dialer's pool bookkeeping.
+// pooledSession pairs a mux session with the dialer's pool bookkeeping.
 // reserved counts streams handed out by getSession but not yet opened via
 // OpenStream — it closes the race where a burst of concurrent DialContext calls
 // all see NumStreams() below Concurrency before any of them opens a stream,
 // piling far more than Concurrency streams onto one session. spare marks an idle
 // session the dialer keeps warm for the next connection.
 type pooledSession struct {
-	*smuxcore.Session
+	muxSession
 	reserved int
 	spare    bool
 }
 
 type Smux struct {
 	Dialer netproxy.Dialer
+
+	// Protocol selects "smux" (default), "yamux", or "h2mux".
+	Protocol string
+
+	// Padding enables sing-mux Version1 padding over the first 16 records.
+	Padding bool
+
+	// Brutal configures optional Linux TCP Brutal bandwidth exchange.
+	Brutal BrutalConfig
 
 	// Concurrency is the max number of streams per session. 0 means unlimited.
 	Concurrency int
@@ -162,6 +156,11 @@ func (s *Smux) Alive() bool {
 }
 
 func (s *Smux) maxDialing() int {
+	// Keep Brutal sessions serialized on one underlying TCP connection so
+	// concurrent cold-pool dials never open multiple competing Brutal flows.
+	if s.Brutal.Enabled {
+		return 1
+	}
 	if s.MaxDialing > 0 {
 		return s.MaxDialing
 	}
@@ -204,7 +203,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 				continue
 			}
 			alive = append(alive, ps)
-			if chosen == nil && (s.Concurrency <= 0 || ps.NumStreams()+ps.reserved < s.Concurrency) {
+			if chosen == nil && (s.Brutal.Enabled || s.Concurrency <= 0 || ps.NumStreams()+ps.reserved < s.Concurrency) {
 				chosen = ps
 			}
 		}
@@ -260,7 +259,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 					if existing.IsClosed() || existing.IsStreamIDFull() {
 						continue
 					}
-					if s.Concurrency <= 0 || existing.NumStreams()+existing.reserved < s.Concurrency {
+					if s.Brutal.Enabled || s.Concurrency <= 0 || existing.NumStreams()+existing.reserved < s.Concurrency {
 						fallback = existing
 						break
 					}
@@ -317,21 +316,26 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 	}
 }
 
-// dialSession dials a fresh underlying connection, performs the smux handshake,
-// and returns the wrapped session WITHOUT registering it in the pool. The caller
-// registers it atomically with its reservation (getSession) or as a spare
-// (replenish), so a session is never visible to a concurrent fast path before
-// its reserved count is set.
+// dialSession dials a fresh underlying connection, performs the sing-mux
+// handshake, and returns the wrapped session WITHOUT registering it in the
+// pool. The caller registers it atomically with its reservation (getSession)
+// or as a spare (replenish), so a session is never visible to a concurrent
+// fast path before its reserved count is set.
 func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
+	proto, err := ParseProtocol(s.Protocol)
+	if err != nil {
+		return nil, err
+	}
 	dialCtx, cancel := netproxy.NewDialTimeoutContextFrom(ctx)
 	defer cancel()
-	conn, err := s.Dialer.DialContext(dialCtx, "tcp", "sp.mux.sing-box.arpa:444")
+	conn, err := s.Dialer.DialContext(dialCtx, "tcp", muxDestination)
 	if err != nil {
 		return nil, err
 	}
 
+	req := encodeMuxRequest(proto, s.Padding)
 	_, err = common.Invoke(dialCtx, func() (any, error) {
-		return conn.Write([]byte{Version0, ProtocolSmux})
+		return conn.Write(req)
 	}, func() {
 		conn.Close()
 	})
@@ -339,23 +343,52 @@ func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
 		return nil, err
 	}
 
-	// KeepAliveTimeout must be 0 here: an smux v1 peer never replies to NOP
-	// and sing-box sends nothing on an idle session, so the default 30s
-	// "no frame received → close" check reaps healthy idle sessions. With
-	// MinSpare pre-warm that turned into a ~15 dials/min re-dial loop in
-	// production. The 10s NOP stays on as a write-error liveness probe and
-	// NAT refresh; a real peer close still arrives as FIN/RST via recvLoop.
-	cfg := *smuxcore.DefaultConfig
-	cfg.KeepAliveTimeout = 0
-	session, err := smuxcore.Client(conn, &cfg)
+	rawConn := conn
+	if s.Padding {
+		conn = newPaddingConn(conn)
+	}
+	session, err := newClientSession(conn, proto)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
+	if s.Brutal.Enabled {
+		if err := s.brutalExchange(dialCtx, rawConn, session); err != nil {
+			_ = session.Close()
+			_ = conn.Close()
+			return nil, fmt.Errorf("smux brutal exchange: %w", err)
+		}
+	}
 
-	ps := &pooledSession{Session: session}
-	ps.OnIdle = s.onIdle(ps)
+	ps := &pooledSession{muxSession: session}
+	ps.SetOnIdle(s.onIdle(ps))
 	return ps, nil
+}
+
+func (s *Smux) brutalExchange(ctx context.Context, rawConn net.Conn, session muxSession) error {
+	stream, err := session.OpenStream()
+	if err != nil {
+		return err
+	}
+	c := &Conn{Conn: stream, addr: BrutalExchangeDomain + ":0"}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
+	}
+	defer func() { _ = c.Close() }()
+	if err := writeBrutalRequest(c, s.Brutal.ReceiveBPS); err != nil {
+		return err
+	}
+	serverReceiveBPS, err := readBrutalResponse(c)
+	if err != nil {
+		return err
+	}
+	sendBPS := s.Brutal.SendBPS
+	if serverReceiveBPS < sendBPS {
+		sendBPS = serverReceiveBPS
+	}
+	// Tolerate missing client-side tcp-brutal kernel module (matches sing-mux).
+	_ = SetBrutalOptions(rawConn, sendBPS)
+	return nil
 }
 
 // onIdle returns the OnIdle callback for a session. The smux core invokes
@@ -565,7 +598,7 @@ func (s *Smux) cancelIdleTimer(ps *pooledSession) {
 	s.idleTimerMu.Unlock()
 }
 
-func (s *Smux) openStream(ctx context.Context) (*smuxcore.Stream, error) {
+func (s *Smux) openStream(ctx context.Context) (net.Conn, error) {
 	ps, err := s.getSession(ctx)
 	if err != nil {
 		return nil, err

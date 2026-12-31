@@ -24,6 +24,8 @@ import (
 	"lukechampine.com/blake3"
 )
 
+func (c *TCPConn) Upstream() any { return c.Conn }
+
 const (
 	TCPChunkMaxLen = (1 << 16) - 1
 

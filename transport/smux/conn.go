@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +13,41 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 )
+
+const maxResponseErrorLen = 4096
+
+func readUvarint(r io.Reader) (uint64, error) {
+	var b [1]byte
+	var x uint64
+	var s uint
+	for i := range binary.MaxVarintLen64 {
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return 0, err
+		}
+		if b[0] < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b[0] > 1 {
+				return 0, errors.New("smux: varint overflows uint64")
+			}
+			return x | uint64(b[0])<<s, nil
+		}
+		x |= uint64(b[0]&0x7f) << s
+		s += 7
+	}
+	return 0, errors.New("smux: varint overflows uint64")
+}
+
+func sanitizeErrorMessage(message []byte) []byte {
+	// Sanitize: remote server may include protocol-internal bytes
+	// (e.g. flags, invalid UTF-8) in the error message. Strip them
+	// to avoid garbled log output and downstream parsing issues.
+	message = bytes.ToValidUTF8(message, nil)
+	return bytes.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			return -1
+		}
+		return r
+	}, message)
+}
 
 type Conn struct {
 	net.Conn
@@ -26,26 +62,34 @@ type Conn struct {
 	writeMu     sync.Mutex
 }
 
+func readUvarintError(r io.Reader) ([]byte, error) {
+	msgLen, err := readUvarint(r)
+	if err != nil {
+		return nil, err
+	}
+	if msgLen > maxResponseErrorLen {
+		return nil, fmt.Errorf("error message too large (%d bytes)", msgLen)
+	}
+	if msgLen == 0 {
+		return nil, nil
+	}
+	message := make([]byte, msgLen)
+	if _, err := io.ReadFull(r, message); err != nil {
+		return nil, err
+	}
+	return sanitizeErrorMessage(message), nil
+}
+
 func ReadResponse(conn net.Conn) error {
 	var status [1]byte
 	if _, err := io.ReadFull(conn, status[:]); err != nil {
 		return err
 	}
 	if status[0] == statusError {
-		message, err := io.ReadAll(io.LimitReader(conn, 4096))
+		message, err := readUvarintError(conn)
 		if err != nil {
-			return err
+			return fmt.Errorf("smux failed to read: %w", err)
 		}
-		// Sanitize: remote server may include protocol-internal bytes
-		// (e.g. flags, invalid UTF-8) in the error message. Strip them
-		// to avoid garbled log output and downstream parsing issues.
-		message = bytes.ToValidUTF8(message, nil)
-		message = bytes.Map(func(r rune) rune {
-			if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
-				return -1
-			}
-			return r
-		}, message)
 		return errors.New("smux failed to read: " + string(message))
 	}
 	return nil
@@ -158,3 +202,5 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 func (c *Conn) CloseWrite() error {
 	return netproxy.ForwardCloseWrite(c.Conn)
 }
+
+func (c *Conn) Upstream() any { return c.Conn }

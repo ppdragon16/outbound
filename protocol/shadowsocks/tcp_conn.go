@@ -49,6 +49,8 @@ type TCPConn struct {
 	lenWriteBuf [2]byte
 }
 
+func (c *TCPConn) Upstream() any { return c.Conn }
+
 type tcpCloseWriteConn struct {
 	TCPConn
 	netproxy.CloseWriter

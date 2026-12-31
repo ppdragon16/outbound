@@ -93,6 +93,8 @@ type Conn struct {
 	closeErr    error
 }
 
+func (c *Conn) Upstream() any { return c.Conn }
+
 func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c *Conn, err error) {
 	return newConnWithAuthBlock(conn, metadata, dialTgt, cmdKey, nil)
 }

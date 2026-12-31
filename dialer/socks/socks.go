@@ -11,6 +11,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/socks5"
 	"github.com/daeuniverse/outbound/protocol/uot"
+	"github.com/daeuniverse/outbound/transport/smux"
 )
 
 func init() {
@@ -21,13 +22,14 @@ func init() {
 }
 
 type Socks struct {
-	Name     string `json:"name"`
-	Server   string `json:"server"`
-	Port     int    `json:"port"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Protocol string `json:"protocol"`
-	UoT      bool   `json:"uot,omitempty"`
+	Name     string             `json:"name"`
+	Server   string             `json:"server"`
+	Port     int                `json:"port"`
+	Username string             `json:"username"`
+	Password string             `json:"password"`
+	Protocol string             `json:"protocol"`
+	UoT      bool               `json:"uot,omitempty"`
+	Smux     dialer.SmuxOptions `json:"smux,omitzero"`
 }
 
 func NewSocks(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -50,6 +52,11 @@ func (s *Socks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer)
 		d, err := socks5.NewSocks5Dialer(link, parentDialer) // Socks5 Proxy supports full-cone.
 		if err != nil {
 			return nil, err
+		}
+		if s.Smux.Enabled {
+			if d, err = smux.New(d, s.Smux); err != nil {
+				return nil, err
+			}
 		}
 		if s.UoT {
 			return uot.WrapDialer(d), nil
@@ -81,6 +88,11 @@ func ParseSocksURL(link string) (data *Socks, err error) {
 	if u.Scheme == "socks" {
 		u.Scheme = "socks5"
 	}
+	q := u.Query()
+	smuxOpts, err := dialer.ParseSmux(q, true)
+	if err != nil {
+		return nil, err
+	}
 	return &Socks{
 		Name:     u.Fragment,
 		Server:   u.Hostname(),
@@ -88,7 +100,8 @@ func ParseSocksURL(link string) (data *Socks, err error) {
 		Username: u.User.Username(),
 		Password: pwd,
 		Protocol: u.Scheme,
-		UoT:      dialer.ParseBoolQuery(u.Query(), "uot", "udp_over_tcp", "udp-over-tcp"),
+		UoT:      dialer.ParseBoolQuery(q, "uot", "udp_over_tcp", "udp-over-tcp"),
+		Smux:     smuxOpts,
 	}, nil
 }
 
@@ -105,8 +118,13 @@ func (s *Socks) ExportToURL() string {
 		Host:     net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Fragment: s.Name,
 	}
+	q := url.Values{}
 	if s.UoT {
-		u.RawQuery = "uot=1"
+		q.Set("uot", "1")
+	}
+	dialer.ExportSmux(&q, s.Smux)
+	if len(q) > 0 {
+		u.RawQuery = q.Encode()
 	}
 	return u.String()
 }

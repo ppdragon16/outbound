@@ -29,16 +29,17 @@ func init() {
 }
 
 type Shadowsocks struct {
-	Name      string      `json:"name"`
-	Server    string      `json:"server"`
-	Port      int         `json:"port"`
-	Password  string      `json:"password"`
-	Cipher    string      `json:"cipher"`
-	Plugin    Sip003      `json:"plugin"`
-	UDP       bool        `json:"udp"`
-	Multiplex bool        `json:"multiplex"`
-	UoT       bool        `json:"uot,omitempty"`
-	ECH       ech.Options `json:"ech,omitzero"`
+	Name      string             `json:"name"`
+	Server    string             `json:"server"`
+	Port      int                `json:"port"`
+	Password  string             `json:"password"`
+	Cipher    string             `json:"cipher"`
+	Plugin    Sip003             `json:"plugin"`
+	UDP       bool               `json:"udp"`
+	Multiplex bool               `json:"multiplex"`
+	Smux      dialer.SmuxOptions `json:"smux,omitzero"`
+	UoT       bool               `json:"uot,omitempty"`
+	ECH       ech.Options        `json:"ech,omitzero"`
 }
 
 func NewShadowsocksFromLink(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -194,9 +195,13 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 	if err != nil {
 		return nil, err
 	}
-	if s.Multiplex {
-		dialer = &smux.Smux{
-			Dialer: dialer,
+	if s.Smux.Enabled || s.Multiplex {
+		opts := s.Smux
+		if !opts.Enabled {
+			opts.Enabled = true
+		}
+		if dialer, err = smux.New(dialer, opts); err != nil {
+			return nil, err
 		}
 	}
 	if s.UoT {
@@ -206,7 +211,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 }
 
 func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
-	var echErr error
+	var parseErr error
 	// parse attempts to parse ss:// links
 	parse := func(content string) (v *Shadowsocks, ok bool) {
 		// semicolon is not allowed in query, otherwise u.Query() will return empty map.
@@ -246,22 +251,28 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		}
 		echOpts, perr := dialer.ParseECH(q)
 		if perr != nil {
-			echErr = perr
+			parseErr = perr
+			return nil, false
+		}
+		smuxOpts, serr := dialer.ParseSmux(q, true)
+		if serr != nil {
+			parseErr = serr
 			return nil, false
 		}
 		uotEnabled := dialer.ParseBoolQuery(q, "uot", "udp_over_tcp", "udp-over-tcp")
 		ss := Shadowsocks{
-			Cipher:   strings.ToLower(cipher),
-			Password: password,
-			Server:   u.Hostname(),
-			Port:     port,
-			Name:     u.Fragment,
-			Plugin:   sip003,
-			UDP:      sip003.Name == "" || uotEnabled,
-			UoT:      uotEnabled,
-			ECH:      echOpts,
+			Cipher:    strings.ToLower(cipher),
+			Password:  password,
+			Server:    u.Hostname(),
+			Port:      port,
+			Name:      u.Fragment,
+			Plugin:    sip003,
+			UDP:       sip003.Name == "" || uotEnabled,
+			Multiplex: smuxOpts.Enabled,
+			Smux:      smuxOpts,
+			UoT:       uotEnabled,
+			ECH:       echOpts,
 		}
-		ss.Multiplex, _ = strconv.ParseBool(q.Get("multiplex"))
 		return &ss, true
 	}
 	var (
@@ -271,8 +282,8 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 	content := ssurl
 	// try to parse the ss:// link, if it fails, base64 decode first
 	if v, ok = parse(content); !ok {
-		if echErr != nil {
-			return nil, echErr
+		if parseErr != nil {
+			return nil, parseErr
 		}
 		// 进行base64解码，并unmarshal到VmessInfo上
 		_, t, hasScheme := strings.Cut(content, "://")
@@ -300,8 +311,8 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		v, ok = parse(t)
 	}
 	if !ok {
-		if echErr != nil {
-			return nil, echErr
+		if parseErr != nil {
+			return nil, parseErr
 		}
 		return nil, fmt.Errorf("%w: unrecognized ss address", dialer.InvalidParameterErr)
 	}
@@ -454,7 +465,9 @@ func (s *Shadowsocks) ExportToURL() string {
 	if s.Plugin.Name != "" {
 		q.Set("plugin", s.Plugin.String())
 	}
-	if s.Multiplex {
+	if s.Smux.Enabled {
+		dialer.ExportSmux(&q, s.Smux)
+	} else if s.Multiplex {
 		q.Set("multiplex", "1")
 	}
 	if s.UoT {

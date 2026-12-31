@@ -95,6 +95,8 @@ func (f *FragmentConn) CloseWrite() error {
 	return netproxy.ForwardCloseWrite(f.Conn)
 }
 
+func (f *FragmentConn) Upstream() any { return f.Conn }
+
 func (f *FragmentConn) WriteTo(w io.Writer) (int64, error) {
 	return netproxy.CopyPooledOrSplice(w, f.Conn)
 }

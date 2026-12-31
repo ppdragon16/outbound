@@ -38,6 +38,8 @@ type Metadata struct {
 
 // isFramedUDP reports whether Conn itself applies VLESS's 2-byte length-prefixed
 // UDP framing (true for plain UDP and PacketAddr; false for TCP, Vision, and XUDP/Mux).
+func (c *Conn) Upstream() any { return c.Conn }
+
 func (m Metadata) isFramedUDP() bool {
 	return m.Network == "udp" && m.Flow != XRV && !m.Mux
 }

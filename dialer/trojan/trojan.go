@@ -17,6 +17,7 @@ import (
 	"github.com/daeuniverse/outbound/transport/grpc"
 	"github.com/daeuniverse/outbound/transport/httpupgrade"
 	"github.com/daeuniverse/outbound/transport/shadowtls"
+	"github.com/daeuniverse/outbound/transport/smux"
 	"github.com/daeuniverse/outbound/transport/ws"
 )
 
@@ -26,29 +27,30 @@ func init() {
 }
 
 type Trojan struct {
-	Name          string      `json:"name"`
-	Server        string      `json:"server"`
-	Port          int         `json:"port"`
-	Password      string      `json:"password"`
-	Sni           string      `json:"sni"`
-	Type          string      `json:"type"`
-	Encryption    string      `json:"encryption"`
-	Host          string      `json:"host"`
-	Path          string      `json:"path"`
-	ServiceName   string      `json:"serviceName"`
-	AllowInsecure bool        `json:"allowInsecure"`
-	Protocol      string      `json:"protocol"`
-	Security      string      `json:"security,omitempty"`
-	Alpn          string      `json:"alpn,omitempty"`
-	Fingerprint   string      `json:"fp,omitempty"`
-	PublicKey     string      `json:"pbk,omitempty"`
-	ShortId       string      `json:"sid,omitempty"`
-	SpiderX       string      `json:"spx,omitempty"`
-	Stls          string      `json:"stls,omitempty"`
-	StlsPass      string      `json:"stlspass,omitempty"`
-	StlsSni       string      `json:"stlsni,omitempty"`
-	StlsStrict    bool        `json:"stlsstrict,omitempty"`
-	ECH           ech.Options `json:"ech,omitzero"`
+	Name          string             `json:"name"`
+	Server        string             `json:"server"`
+	Port          int                `json:"port"`
+	Password      string             `json:"password"`
+	Sni           string             `json:"sni"`
+	Type          string             `json:"type"`
+	Encryption    string             `json:"encryption"`
+	Host          string             `json:"host"`
+	Path          string             `json:"path"`
+	ServiceName   string             `json:"serviceName"`
+	AllowInsecure bool               `json:"allowInsecure"`
+	Protocol      string             `json:"protocol"`
+	Security      string             `json:"security,omitempty"`
+	Alpn          string             `json:"alpn,omitempty"`
+	Fingerprint   string             `json:"fp,omitempty"`
+	PublicKey     string             `json:"pbk,omitempty"`
+	ShortId       string             `json:"sid,omitempty"`
+	SpiderX       string             `json:"spx,omitempty"`
+	Stls          string             `json:"stls,omitempty"`
+	StlsPass      string             `json:"stlspass,omitempty"`
+	StlsSni       string             `json:"stlsni,omitempty"`
+	StlsStrict    bool               `json:"stlsstrict,omitempty"`
+	Smux          dialer.SmuxOptions `json:"smux,omitzero"`
+	ECH           ech.Options        `json:"ech,omitzero"`
 }
 
 func NewTrojan(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -222,10 +224,17 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			return nil, err
 		}
 	}
-	return protocol.NewDialer("trojanc", parentDialer, protocol.Header{
+	d, err := protocol.NewDialer("trojanc", parentDialer, protocol.Header{
 		ProxyAddress: net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		Password:     s.Password,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if s.Smux.Enabled {
+		return smux.New(d, s.Smux)
+	}
+	return d, nil
 }
 
 func ParseTrojanURL(u string) (data *Trojan, err error) {
@@ -252,6 +261,10 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 	if err != nil {
 		return nil, err
 	}
+	smuxOpts, err := dialer.ParseSmux(q, true)
+	if err != nil {
+		return nil, err
+	}
 	data = &Trojan{
 		Name:          t.Fragment,
 		Server:        t.Hostname(),
@@ -270,6 +283,7 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		StlsPass:      q.Get("stlspass"),
 		StlsSni:       q.Get("stlsni"),
 		StlsStrict:    dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict"),
+		Smux:          smuxOpts,
 		ECH:           echOpts,
 	}
 	if q.Get("type") != "" {
@@ -319,6 +333,7 @@ func (t *Trojan) ExportToURL() string {
 			q.Set("stlsstrict", "1")
 		}
 	}
+	dialer.ExportSmux(&q, t.Smux)
 	dialer.ExportECH(&q, t.ECH)
 
 	if t.Protocol == "trojan-go" {
