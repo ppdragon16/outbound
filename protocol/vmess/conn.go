@@ -53,6 +53,7 @@ type Conn struct {
 	writeInitErr    error
 	metadata        Metadata
 	cmdKey          []byte
+	cmdKeyBuf       [16]byte
 	authIDBlock     cipher.Block
 	dialTgt         string
 	dialTgtResolved atomic.Bool
@@ -98,14 +99,19 @@ func NewConn(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte) (c
 
 func newConnWithAuthBlock(conn net.Conn, metadata Metadata, dialTgt string, cmdKey []byte, authIDBlock cipher.Block) (c *Conn, err error) {
 	// DO NOT use pool here because Close() cannot interrupt the reading or writing, which will modify the value of the pool buffer.
-	key := make([]byte, len(cmdKey))
-	copy(key, cmdKey)
 	c = &Conn{
 		Conn:        conn,
 		metadata:    metadata,
-		cmdKey:      key,
 		authIDBlock: authIDBlock,
 		dialTgt:     dialTgt,
+	}
+	if len(cmdKey) <= len(c.cmdKeyBuf) {
+		n := copy(c.cmdKeyBuf[:], cmdKey)
+		c.cmdKey = c.cmdKeyBuf[:n]
+	} else {
+		key := make([]byte, len(cmdKey))
+		copy(key, cmdKey)
+		c.cmdKey = key
 	}
 	if metadata.IsClient {
 		if err = c.WriteReqHeader(); err != nil {
@@ -688,11 +694,14 @@ func (c *Conn) ensureReadInitLocked() error {
 			return c.readInitErr
 		}
 		var ciph cipher.AEAD
-		if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderLenKey))[:16]); err != nil {
+		var derived [32]byte
+		kdfInto(&derived, c.responseBodyKey[:], kdfSaltAEADRespHeaderLenKey)
+		if ciph, err = NewAesGcm(derived[:16]); err != nil {
 			c.readInitErr = err
 			return err
 		}
-		if _, err = ciph.Open(bufSize[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderLenIV))[:12], bufSize, nil); err != nil {
+		kdfInto(&derived, c.responseBodyIV[:], kdfSaltAEADRespHeaderLenIV)
+		if _, err = ciph.Open(bufSize[:0], derived[:12], bufSize, nil); err != nil {
 			c.readInitErr = fmt.Errorf("failed to decrypt response header length: %w", err)
 			return c.readInitErr
 		}
@@ -707,11 +716,13 @@ func (c *Conn) ensureReadInitLocked() error {
 			c.readInitErr = fmt.Errorf("failed to read response header: %w", err)
 			return c.readInitErr
 		}
-		if ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderPayloadKey))[:16]); err != nil {
+		kdfInto(&derived, c.responseBodyKey[:], kdfSaltAEADRespHeaderPayloadKey)
+		if ciph, err = NewAesGcm(derived[:16]); err != nil {
 			c.readInitErr = err
 			return err
 		}
-		if _, err = ciph.Open(buf[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderPayloadIV))[:12], buf, nil); err != nil {
+		kdfInto(&derived, c.responseBodyIV[:], kdfSaltAEADRespHeaderPayloadIV)
+		if _, err = ciph.Open(buf[:0], derived[:12], buf, nil); err != nil {
 			c.readInitErr = fmt.Errorf("failed to decrypt response header: %w", err)
 			return c.readInitErr
 		}
@@ -744,11 +755,14 @@ func (c *Conn) ensureReadInitLocked() error {
 		connectionNonce := buf[18:26]
 		c.cmdKey = c.metadata.authedCmdKey[:]
 		var ciph cipher.AEAD
-		if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
+		var derived [32]byte
+		kdfInto(&derived, c.cmdKey, kdfSaltVMessHeaderPayloadLengthAEADKey, c.metadata.authedEAuthID[:], connectionNonce)
+		if ciph, err = NewAesGcm(derived[:16]); err != nil {
 			c.readInitErr = err
 			return err
 		}
-		if _, err = ciph.Open(buf[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadLengthAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], buf[:18], c.metadata.authedEAuthID[:]); err != nil {
+		kdfInto(&derived, c.cmdKey, kdfSaltVMessHeaderPayloadLengthAEADIV, c.metadata.authedEAuthID[:], connectionNonce)
+		if _, err = ciph.Open(buf[:0], derived[:12], buf[:18], c.metadata.authedEAuthID[:]); err != nil {
 			c.readInitErr = fmt.Errorf("failed to decrypt request header length: %w", err)
 			return c.readInitErr
 		}
@@ -760,11 +774,13 @@ func (c *Conn) ensureReadInitLocked() error {
 			c.readInitErr = fmt.Errorf("failed to read instruction data: %w", err)
 			return c.readInitErr
 		}
-		if ciph, err = NewAesGcm(KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADKey), c.metadata.authedEAuthID[:], connectionNonce)[:16]); err != nil {
+		kdfInto(&derived, c.cmdKey, kdfSaltVMessHeaderPayloadAEADKey, c.metadata.authedEAuthID[:], connectionNonce)
+		if ciph, err = NewAesGcm(derived[:16]); err != nil {
 			c.readInitErr = err
 			return err
 		}
-		if _, err = ciph.Open(instructionData[:0], KDF(c.cmdKey, []byte(KDFSaltConstVMessHeaderPayloadAEADIV), c.metadata.authedEAuthID[:], connectionNonce)[:12], instructionData, c.metadata.authedEAuthID[:]); err != nil {
+		kdfInto(&derived, c.cmdKey, kdfSaltVMessHeaderPayloadAEADIV, c.metadata.authedEAuthID[:], connectionNonce)
+		if _, err = ciph.Open(instructionData[:0], derived[:12], instructionData, c.metadata.authedEAuthID[:]); err != nil {
 			c.readInitErr = fmt.Errorf("failed to decrypt request header: %w", err)
 			return c.readInitErr
 		}
@@ -855,21 +871,26 @@ func (c *Conn) readChunkFromPool() (b []byte, err error) {
 
 func (c *Conn) EncryptRespHeaderFromPool(header []byte) (b []byte, err error) {
 	buf := pool.GetBuffer(34 + len(header)) // length(2) + tag(16) + len(header) + tag(16)
+	var derived [32]byte
 
-	ciph, err := NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderLenKey))[:16])
+	kdfInto(&derived, c.responseBodyKey[:], kdfSaltAEADRespHeaderLenKey)
+	ciph, err := NewAesGcm(derived[:16])
 	if err != nil {
 		pool.PutBuffer(buf)
 		return
 	}
 	binary.BigEndian.PutUint16(buf, uint16(len(header)))
-	ciph.Seal(buf[:0], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderLenIV))[:12], buf[:2], nil)
+	kdfInto(&derived, c.responseBodyIV[:], kdfSaltAEADRespHeaderLenIV)
+	ciph.Seal(buf[:0], derived[:12], buf[:2], nil)
 
-	ciph, err = NewAesGcm(KDF(c.responseBodyKey[:], []byte(KDFSaltConstAEADRespHeaderPayloadKey))[:16])
+	kdfInto(&derived, c.responseBodyKey[:], kdfSaltAEADRespHeaderPayloadKey)
+	ciph, err = NewAesGcm(derived[:16])
 	if err != nil {
 		pool.PutBuffer(buf)
 		return
 	}
-	ciph.Seal(buf[18:18], KDF(c.responseBodyIV[:], []byte(KDFSaltConstAEADRespHeaderPayloadIV))[:12], header, nil)
+	kdfInto(&derived, c.responseBodyIV[:], kdfSaltAEADRespHeaderPayloadIV)
+	ciph.Seal(buf[18:18], derived[:12], header, nil)
 
 	return buf, nil
 }
