@@ -41,4 +41,4 @@ require (
 
 replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.4
 
-replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.4-ppdn
+replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.5-ppdn
