@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rc4"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/binary"
 	"strconv"
@@ -267,6 +267,41 @@ func authChainAPktGetRandLen(ctx *crypto.Shift128plusContext, lastHash []byte) i
 	return int(ctx.Next() % 127)
 }
 
+// rc4XORStack derives a 16-byte EVP key from base64UserKey+base64(md5Data) on
+// the stack and applies RC4 in place using a stack [256]uint8 S-box, avoiding
+// the per-packet heap allocations from EVPBytesToKey, EncodeToString, and rc4.NewCipher.
+func (a *authChainA) rc4XORStack(dst []byte, md5Data []byte) {
+	encLen := base64.StdEncoding.EncodedLen(len(md5Data))
+	var pwdStack [128]byte
+	var pwd []byte
+	if len(a.base64UserKey)+encLen <= len(pwdStack) {
+		n := copy(pwdStack[:], a.base64UserKey)
+		base64.StdEncoding.Encode(pwdStack[n:], md5Data)
+		pwd = pwdStack[:n+encLen]
+	} else {
+		pwd = make([]byte, len(a.base64UserKey)+encLen)
+		n := copy(pwd, a.base64UserKey)
+		base64.StdEncoding.Encode(pwd[n:], md5Data)
+	}
+	key := md5.Sum(pwd)
+	var s [256]uint8
+	for i := range s {
+		s[i] = uint8(i)
+	}
+	var j uint8
+	for i := 0; i < 256; i++ {
+		j += s[i] + key[i&15]
+		s[i], s[j] = s[j], s[i]
+	}
+	var x, y uint8
+	for i, b := range dst {
+		x++
+		y += s[x]
+		s[x], s[y] = s[y], s[x]
+		dst[i] = b ^ s[s[x]+s[y]]
+	}
+}
+
 func (a *authChainA) EncodePkt(dst []byte) ([]byte, error) {
 	origLen := len(dst)
 	if cap(dst)-origLen < 3 {
@@ -285,12 +320,7 @@ func (a *authChainA) EncodePkt(dst []byte) ([]byte, error) {
 	var rng crypto.Shift128plusContext
 	randDataLength := authChainAPktGetRandLen(&rng, md5Data)
 
-	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
-	rc4Cipher, err := rc4.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	rc4Cipher.XORKeyStream(dst[:origLen], dst[:origLen])
+	a.rc4XORStack(dst[:origLen], md5Data)
 
 	totalLen := origLen + randDataLength + 3 + 4 + 1
 	if cap(dst) >= totalLen {
@@ -324,16 +354,11 @@ func (a *authChainA) DecodePkt(in []byte) (out []byte, err error) {
 	var rng crypto.Shift128plusContext
 	randDataLength := authChainAPktGetRandLen(&rng, md5Data)
 
-	key := common.EVPBytesToKey(a.base64UserKey+base64.StdEncoding.EncodeToString(md5Data), 16)
-	rc4Cipher, err := rc4.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
 	if len(in) < 8+randDataLength {
 		return nil, ErrAuthChainDataLengthError
 	}
 	data := in[:len(in)-8-randDataLength]
-	rc4Cipher.XORKeyStream(data, data)
+	a.rc4XORStack(data, md5Data)
 	return data, nil
 }
 

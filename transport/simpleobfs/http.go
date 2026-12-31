@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -41,6 +41,8 @@ type HTTPObfs struct {
 // response may accumulate before the peer is declared misbehaving.
 const maxResponseHeaderSize = 8192
 
+var httpHeaderEnd = []byte("\r\n\r\n")
+
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the obfs layer as a transport FIN.
 func (ho *HTTPObfs) CloseWrite() error {
@@ -52,19 +54,27 @@ func (ho *HTTPObfs) CloseWrite() error {
 // of the body prefix, any trailing read error observed on the final Read, and
 // any fatal header error. Caller must hold ho.rMu.
 func (ho *HTTPObfs) readFirstResponseLocked() (orig []byte, bodyStart int, readErr error, headerErr error) {
+	buf := pool.GetBuffer(1 << 15)
+	defer pool.PutBuffer(buf)
 	for {
 		// The "\r\n\r\n"-terminated header may straddle TCP segments, and a
 		// single read can carry the complete header plus kilobytes of body.
-		// Search the joined buffer BEFORE applying the size bound so a
-		// terminator hit with trailing body is not rejected as oversized.
-		buf := pool.GetBuffer(1 << 15)
+		// Search the fast single-read slice first to avoid copying into
+		// headerBuf on the common case.
 		n, err := ho.Conn.Read(buf)
 		if n > 0 {
+			if len(ho.headerBuf) == 0 {
+				if idx := bytes.Index(buf[:n], httpHeaderEnd); idx != -1 {
+					ho.firstResponse = false
+					if idx+4 < n {
+						rem := append([]byte(nil), buf[idx+4:n]...)
+						return rem, 0, err, nil
+					}
+					return nil, 0, err, nil
+				}
+			}
 			ho.headerBuf = append(ho.headerBuf, buf[:n]...)
-		}
-		pool.PutBuffer(buf)
-		if n > 0 {
-			if idx := bytes.Index(ho.headerBuf, []byte("\r\n\r\n")); idx != -1 {
+			if idx := bytes.Index(ho.headerBuf, httpHeaderEnd); idx != -1 {
 				orig = ho.headerBuf
 				ho.headerBuf = nil
 				ho.firstResponse = false
@@ -215,25 +225,42 @@ func (ho *HTTPObfs) Write(b []byte) (int, error) {
 		if strings.Contains(urlHost, ":") {
 			urlHost = "[" + urlHost + "]"
 		}
-		req, err := http.NewRequest("GET", fmt.Sprintf("http://%s%s", urlHost, ho.path), bytes.NewBuffer(b[:]))
-		if err != nil {
-			return 0, err
-		}
-		req.Header.Set("User-Agent", fmt.Sprintf("curl/7.%d.%d", fastrand.Int()%87, fastrand.Int()%2))
-		req.Header.Set("Upgrade", "websocket")
-		req.Header.Set("Connection", "Upgrade")
+		hostHeader := urlHost
 		if hostPort != "" && hostPort != "80" {
-			req.Host = net.JoinHostPort(host, hostPort)
+			hostHeader = net.JoinHostPort(host, hostPort)
 		}
-		randBytes := make([]byte, 16)
-		fastrand.Read(randBytes)
-		req.Header.Set("Sec-WebSocket-Key", base64.URLEncoding.EncodeToString(randBytes))
-		req.ContentLength = int64(len(b))
-		var reqBuf bytes.Buffer
-		if err = req.Write(&reqBuf); err != nil {
-			return 0, err
+		var randBytes [16]byte
+		fastrand.Read(randBytes[:])
+		var wsKey [24]byte
+		base64.URLEncoding.Encode(wsKey[:], randBytes[:])
+		var stackHdr [512]byte
+		need := len(ho.path) + len(hostHeader) + len(b) + 160
+		var reqBuf []byte
+		var pooled bool
+		if need <= len(stackHdr) {
+			reqBuf = stackHdr[:0]
+		} else {
+			reqBuf = pool.GetBuffer(need)[:0]
+			pooled = true
 		}
-		written, err := iout.WriteFull(ho.Conn, reqBuf.Bytes())
+		reqBuf = append(reqBuf, "GET "...)
+		reqBuf = append(reqBuf, ho.path...)
+		reqBuf = append(reqBuf, " HTTP/1.1\r\nHost: "...)
+		reqBuf = append(reqBuf, hostHeader...)
+		reqBuf = append(reqBuf, "\r\nUser-Agent: curl/7."...)
+		reqBuf = strconv.AppendUint(reqBuf, uint64(fastrand.Intn(87)), 10)
+		reqBuf = append(reqBuf, '.')
+		reqBuf = strconv.AppendUint(reqBuf, uint64(fastrand.Intn(2)), 10)
+		reqBuf = append(reqBuf, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "...)
+		reqBuf = append(reqBuf, wsKey[:]...)
+		reqBuf = append(reqBuf, "\r\nContent-Length: "...)
+		reqBuf = strconv.AppendUint(reqBuf, uint64(len(b)), 10)
+		reqBuf = append(reqBuf, "\r\n\r\n"...)
+		reqBuf = append(reqBuf, b...)
+		written, err := iout.WriteFull(ho.Conn, reqBuf)
+		if pooled {
+			pool.PutBuffer(reqBuf)
+		}
 		if err != nil {
 			if written > 0 {
 				ho.writeBroken = true

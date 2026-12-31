@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 )
+
+var emptyTCPAddr = &net.TCPAddr{}
 
 // maxFailedPolls bounds consecutive failed polls: after this many the
 // session is finished instead of retrying forever against a dead
@@ -24,39 +27,40 @@ type assemblerClient struct {
 	config *config
 }
 
-func newAssemblerClient(tripper Tripper, config *config) *assemblerClient {
-	return &assemblerClient{
+func newAssemblerClient(tripper Tripper, config *config) assemblerClient {
+	return assemblerClient{
 		tripper: tripper,
 		config:  config,
 	}
 }
 
-func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
+func (c assemblerClient) NewSession(ctx context.Context) (Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sessionID := make([]byte, 16)
-	_, err := io.ReadFull(rand.Reader, sessionID)
-	if err != nil {
-		return nil, err
-	}
-
+	var (
+		sessionContext context.Context
+		finish         func()
+	)
 	// Decouple session lifetime from the caller's dial timeout context so the
 	// returned net.Conn stays alive after DialContext's timeout/cancel completes.
-	sessionContext, finish := context.WithCancel(context.WithoutCancel(ctx))
+	sessionContext, finish = context.WithCancel(context.WithoutCancel(ctx))
 
 	session := &assemblerClientSession{
-		sessionID:     sessionID,
 		ctx:           sessionContext,
 		tripper:       c.tripper,
 		finish:        finish,
 		writerChan:    make(chan []byte),
 		readerChan:    make(chan []byte, 16),
 		assembler:     c,
-		localAddr:     &net.TCPAddr{},
-		remoteAddr:    &net.TCPAddr{},
+		localAddr:     emptyTCPAddr,
+		remoteAddr:    emptyTCPAddr,
 		readDeadline:  protocol.MakeDeadline(),
 		writeDeadline: protocol.MakeDeadline(),
+	}
+	if _, err := io.ReadFull(rand.Reader, session.sessionID[:]); err != nil {
+		finish()
+		return nil, err
 	}
 
 	go session.keepRunning()
@@ -65,16 +69,19 @@ func (c *assemblerClient) NewSession(ctx context.Context) (Session, error) {
 }
 
 type assemblerClientSession struct {
-	sessionID        []byte
+	sessionID        [16]byte
 	currentWriteWait int
 
-	assembler  *assemblerClient
-	tripper    Tripper
-	readBuffer bytes.Buffer
-	writerChan chan []byte
-	readerChan chan []byte
-	ctx        context.Context
-	finish     func()
+	assembler   assemblerClient
+	tripper     Tripper
+	readPending []byte
+	readOff     int
+	writerChan  chan []byte
+	readerChan  chan []byte
+	waitTimer   *time.Timer
+	sendBuffer  bytes.Buffer
+	ctx         context.Context
+	finish      func()
 
 	localAddr     net.Addr
 	remoteAddr    net.Addr
@@ -88,14 +95,14 @@ func (s *assemblerClientSession) LocalAddr() net.Addr {
 	if s.localAddr != nil {
 		return s.localAddr
 	}
-	return &net.TCPAddr{}
+	return emptyTCPAddr
 }
 
 func (s *assemblerClientSession) RemoteAddr() net.Addr {
 	if s.remoteAddr != nil {
 		return s.remoteAddr
 	}
-	return &net.TCPAddr{}
+	return emptyTCPAddr
 }
 
 func (s *assemblerClientSession) SetDeadline(t time.Time) error {
@@ -114,7 +121,27 @@ func (s *assemblerClientSession) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+func (s *assemblerClientSession) armWaitTimer(d time.Duration) <-chan time.Time {
+	if s.waitTimer == nil {
+		s.waitTimer = time.NewTimer(d)
+	} else {
+		if !s.waitTimer.Stop() {
+			select {
+			case <-s.waitTimer.C:
+			default:
+			}
+		}
+		s.waitTimer.Reset(d)
+	}
+	return s.waitTimer.C
+}
+
 func (s *assemblerClientSession) keepRunning() {
+	defer func() {
+		if s.waitTimer != nil {
+			s.waitTimer.Stop()
+		}
+	}()
 	s.currentWriteWait = int(s.assembler.config.InitialPollingIntervalMs)
 	for s.ctx.Err() == nil {
 		s.runOnce()
@@ -122,13 +149,12 @@ func (s *assemblerClientSession) keepRunning() {
 }
 
 func (s *assemblerClientSession) runOnce() {
-	// Allocate a fresh sendBuffer per HTTP round trip because net/http may
-	// still read the request body concurrently after context cancellation or
-	// timeout returns from RoundTrip.
-	sendBuffer := bytes.NewBuffer(nil)
+	// Accumulate caller chunks into the session's value sendBuffer; before
+	// handing payload bytes to net/http RoundTrip we copy into a fresh slice
+	// (only when non-empty) so a cancelled RoundTrip cannot race with reuse.
+	s.sendBuffer.Reset()
 	if s.currentWriteWait != 0 {
-		waitTimer := time.NewTimer(time.Millisecond * time.Duration(s.currentWriteWait))
-		defer waitTimer.Stop()
+		waitCh := s.armWaitTimer(time.Millisecond * time.Duration(s.currentWriteWait))
 		waitForFirstWrite := true
 	copyFromWriterLoop:
 		for {
@@ -136,30 +162,26 @@ func (s *assemblerClientSession) runOnce() {
 			case <-s.ctx.Done():
 				return
 			case data := <-s.writerChan:
-				sendBuffer.Write(data)
-				if sendBuffer.Len() >= int(s.assembler.config.MaxWriteSize) {
+				s.sendBuffer.Write(data)
+				pool.PutBuffer(data)
+				if s.sendBuffer.Len() >= int(s.assembler.config.MaxWriteSize) {
 					break copyFromWriterLoop
 				}
 				if waitForFirstWrite {
 					waitForFirstWrite = false
-					if !waitTimer.Stop() {
-						select {
-						case <-waitTimer.C:
-						default:
-						}
-					}
-					waitTimer.Reset(time.Millisecond * time.Duration(s.assembler.config.WaitSubsequentWriteMs))
+					waitCh = s.armWaitTimer(time.Millisecond * time.Duration(s.assembler.config.WaitSubsequentWriteMs))
 				}
-			case <-waitTimer.C:
+			case <-waitCh:
 				break copyFromWriterLoop
 			}
 		}
 	} else {
 	drainWriterLoop:
-		for sendBuffer.Len() < int(s.assembler.config.MaxWriteSize) {
+		for s.sendBuffer.Len() < int(s.assembler.config.MaxWriteSize) {
 			select {
 			case data := <-s.writerChan:
-				sendBuffer.Write(data)
+				s.sendBuffer.Write(data)
+				pool.PutBuffer(data)
 			default:
 				break drainWriterLoop
 			}
@@ -168,17 +190,19 @@ func (s *assemblerClientSession) runOnce() {
 
 	firstRound := true
 	pollConnection := true
-	for sendBuffer.Len() != 0 || firstRound {
+	for s.sendBuffer.Len() != 0 || firstRound {
 		firstRound = false
-		sendAmount := min(sendBuffer.Len(), int(s.assembler.config.MaxWriteSize))
-		data := sendBuffer.Next(sendAmount)
-		if len(data) != 0 {
+		sendAmount := min(s.sendBuffer.Len(), int(s.assembler.config.MaxWriteSize))
+		var data []byte
+		if sendAmount > 0 {
+			data = make([]byte, sendAmount)
+			copy(data, s.sendBuffer.Next(sendAmount))
 			pollConnection = false
 		}
 		failedPolls := 0
 		for {
 			ctx, cancel := netproxy.NewDialTimeoutContextFrom(s.ctx)
-			resp, err := s.tripper.RoundTrip(ctx, Request{Data: data, ConnectionTag: s.sessionID})
+			resp, err := s.tripper.RoundTrip(ctx, Request{Data: data, ConnectionTag: s.sessionID[:]})
 			cancel()
 			if err != nil {
 				if s.ctx.Err() != nil {
@@ -189,12 +213,11 @@ func (s *assemblerClientSession) runOnce() {
 					s.finish()
 					return
 				}
-				retryTimer := time.NewTimer(time.Millisecond * time.Duration(s.assembler.config.FailedRetryIntervalMs))
+				retryCh := s.armWaitTimer(time.Millisecond * time.Duration(s.assembler.config.FailedRetryIntervalMs))
 				select {
 				case <-s.ctx.Done():
-					retryTimer.Stop()
 					return
-				case <-retryTimer.C:
+				case <-retryCh:
 				}
 				continue
 			}
@@ -226,7 +249,7 @@ func (s *assemblerClientSession) Read(p []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	if s.readBuffer.Len() == 0 {
+	if s.readOff >= len(s.readPending) {
 		select {
 		case <-s.ctx.Done():
 			// Session finished (idle cap or Close): report EOF so callers
@@ -235,15 +258,18 @@ func (s *assemblerClientSession) Read(p []byte) (n int, err error) {
 		case <-dlCh:
 			return 0, os.ErrDeadlineExceeded
 		case data := <-s.readerChan:
-			s.readBuffer.Write(data)
+			s.readPending = data
+			s.readOff = 0
 		}
 	}
-	n, err = s.readBuffer.Read(p)
-	if err == io.EOF {
-		s.readBuffer.Reset()
-		return 0, nil
+	n = copy(p, s.readPending[s.readOff:])
+	s.readOff += n
+	if s.readOff >= len(s.readPending) {
+		// Release the response slice immediately so a 4 MiB body is never retained.
+		s.readPending = nil
+		s.readOff = 0
 	}
-	return
+	return n, nil
 }
 
 func (s *assemblerClientSession) Write(p []byte) (n int, err error) {
@@ -253,12 +279,14 @@ func (s *assemblerClientSession) Write(p []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	buf := make([]byte, len(p))
+	buf := pool.GetBuffer(len(p))
 	copy(buf, p)
 	select {
 	case <-s.ctx.Done():
+		pool.PutBuffer(buf)
 		return 0, s.ctx.Err()
 	case <-dlCh:
+		pool.PutBuffer(buf)
 		return 0, os.ErrDeadlineExceeded
 	case s.writerChan <- buf:
 		return len(p), nil

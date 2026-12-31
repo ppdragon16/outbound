@@ -13,6 +13,7 @@ import (
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
@@ -33,15 +34,15 @@ type TLSObfs struct {
 	rMu           sync.Mutex
 	wMu           sync.Mutex
 	hdrBuf        [107]byte // 105-byte first-response prefix + 2-byte length (embedded to avoid heap escape)
+	writeHdr      [5]byte
+	writeVec      [2][]byte
+	writeBufs     net.Buffers
 }
 
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the obfs layer as a transport FIN.
 func (to *TLSObfs) CloseWrite() error {
-	if cw, ok := to.Conn.(netproxy.CloseWriter); ok {
-		return cw.CloseWrite()
-	}
-	return nil
+	return netproxy.ForwardCloseWrite(to.Conn)
 }
 
 func (to *TLSObfs) Read(b []byte) (int, error) {
@@ -136,6 +137,7 @@ func (to *TLSObfs) write(b []byte) (int, error) {
 	if to.firstRequest {
 		helloMsg := makeClientHelloMsg(b, to.server)
 		written, err := iout.WriteFull(to.Conn, helloMsg)
+		pool.PutBuffer(helloMsg)
 		if err != nil {
 			if written > 0 {
 				to.writeBroken = true
@@ -146,11 +148,12 @@ func (to *TLSObfs) write(b []byte) (int, error) {
 		to.firstRequest = false
 		return len(b), nil
 	}
-	var hdr [5]byte
-	hdr[0], hdr[1], hdr[2] = 0x17, 0x03, 0x03
-	binary.BigEndian.PutUint16(hdr[3:5], uint16(len(b)))
-	bufs := net.Buffers{hdr[:], b}
-	written, err := bufs.WriteTo(to.Conn)
+	to.writeHdr[0], to.writeHdr[1], to.writeHdr[2] = 0x17, 0x03, 0x03
+	binary.BigEndian.PutUint16(to.writeHdr[3:5], uint16(len(b)))
+	to.writeVec[0] = to.writeHdr[:]
+	to.writeVec[1] = b
+	to.writeBufs = to.writeVec[:]
+	written, err := to.writeBufs.WriteTo(to.Conn)
 	if err != nil {
 		if written > 0 {
 			to.writeBroken = true
@@ -172,13 +175,13 @@ func NewTLSObfs(conn net.Conn, server string) net.Conn {
 }
 
 func makeClientHelloMsg(data []byte, server string) []byte {
-	random := make([]byte, 28)
-	sessionID := make([]byte, 32)
-	fastrand.Read(random)
-	fastrand.Read(sessionID)
+	var random [28]byte
+	var sessionID [32]byte
+	fastrand.Read(random[:])
+	fastrand.Read(sessionID[:])
 
 	length := uint16(212 + len(data) + len(server))
-	buf := make([]byte, 0, 5+int(length))
+	buf := pool.GetBuffer(5 + int(length))[:0]
 
 	// handshake, TLS 1.0 version, length
 	buf = append(buf, 22)
@@ -193,9 +196,9 @@ func makeClientHelloMsg(data []byte, server string) []byte {
 
 	// random with timestamp, sid len, sid
 	buf = binary.BigEndian.AppendUint32(buf, uint32(time.Now().Unix()))
-	buf = append(buf, random...)
+	buf = append(buf, random[:]...)
 	buf = append(buf, 32)
-	buf = append(buf, sessionID...)
+	buf = append(buf, sessionID[:]...)
 
 	// cipher suites
 	buf = append(buf, 0x00, 0x38)

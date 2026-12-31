@@ -132,6 +132,7 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 		},
 		tripper: &httpTripperClient{
 			url:          rawURL,
+			parsedURL:    meekUrl,
 			roundTripper: tr,
 		},
 	}, nil

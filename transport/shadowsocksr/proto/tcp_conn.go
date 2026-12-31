@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bytes"
 	"fmt"
 	"net"
 	"sync"
@@ -17,7 +16,8 @@ import (
 type Conn struct {
 	net.Conn
 	Protocol            IProtocol
-	underPostdecryptBuf bytes.Buffer
+	isOrigin            bool
+	underPostdecryptBuf pool.PooledBuffer
 	leftBuf             []byte
 	leftOff             int
 
@@ -33,13 +33,16 @@ func NewConn(c net.Conn, proto IProtocol) (*Conn, error) {
 	default:
 		return nil, fmt.Errorf("unsupported inner Conn")
 	}
+	_, isOrigin := proto.(*origin)
 	return &Conn{
 		Conn:     c,
 		Protocol: proto,
+		isOrigin: isOrigin,
 	}, nil
 }
 
 func (c *Conn) releaseLeftBufLocked() {
+	c.underPostdecryptBuf.Reset()
 	if c.leftBuf != nil {
 		pool.PutBuffer(c.leftBuf)
 		c.leftBuf = nil
@@ -87,6 +90,9 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 			c.leftOff = 0
 		}
 		return n, nil
+	}
+	if c.isOrigin {
+		return c.Conn.Read(b)
 	}
 	readChunk := min(max(len(b), 4096), 16384)
 	buf := pool.GetBuffer(readChunk)
@@ -141,6 +147,13 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.writeBroken {
 		return 0, net.ErrClosed
 	}
+	if c.isOrigin {
+		if _, err = iout.WriteFull(c.Conn, b); err != nil {
+			c.writeBroken = true
+			return 0, err
+		}
+		return len(b), nil
+	}
 	// Conn Write: obfs<-ss<-proto
 	data, err := c.Protocol.Encode(b)
 	if err != nil {
@@ -157,8 +170,5 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the protocol layer as a transport FIN.
 func (c *Conn) CloseWrite() error {
-	if cw, ok := c.Conn.(netproxy.CloseWriter); ok {
-		return cw.CloseWrite()
-	}
-	return nil
+	return netproxy.ForwardCloseWrite(c.Conn)
 }

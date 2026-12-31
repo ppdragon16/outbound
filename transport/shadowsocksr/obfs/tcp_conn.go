@@ -1,30 +1,52 @@
 package obfs
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 type Conn struct {
 	net.Conn
-	Obfs      IObfs
-	readLater io.Reader
+	Obfs    IObfs
+	leftBuf []byte
+	leftOff int
 
 	init        bool
 	initMu      sync.Mutex
 	writeBroken bool
+	closed      atomic.Bool
 	addrLen     int
 	cipher      *ciphers.StreamCipher
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
+}
+
+func (c *Conn) releaseLeftBufLocked() {
+	if c.leftBuf != nil {
+		pool.PutBuffer(c.leftBuf)
+		c.leftBuf = nil
+		c.leftOff = 0
+	}
+}
+
+func (c *Conn) Close() error {
+	c.closed.Store(true)
+	_ = c.Conn.SetReadDeadline(time.Now())
+	err := c.Conn.Close()
+	if c.readMu.TryLock() {
+		c.releaseLeftBufLocked()
+		c.readMu.Unlock()
+	}
+	return err
 }
 
 func NewConn(c net.Conn, obfs IObfs) (*Conn, error) {
@@ -86,17 +108,31 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, nil
 	}
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		if c.closed.Load() {
+			c.releaseLeftBufLocked()
+		}
+		c.readMu.Unlock()
+		if c.closed.Load() {
+			c.readMu.Lock()
+			c.releaseLeftBufLocked()
+			c.readMu.Unlock()
+		}
+	}()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	if err := c.ensureInit(); err != nil {
 		return 0, err
 	}
 	// Conn Read: obfs->ss->proto
-	if c.readLater != nil {
-		n, _ = c.readLater.Read(b)
-		if n != 0 {
-			return n, nil
+	if c.leftBuf != nil {
+		n = copy(b, c.leftBuf[c.leftOff:])
+		c.leftOff += n
+		if c.leftOff >= len(c.leftBuf) {
+			c.releaseLeftBufLocked()
 		}
-		c.readLater = nil
+		return n, nil
 	}
 readAgain:
 	n, err = c.Conn.Read(b)
@@ -111,7 +147,9 @@ readAgain:
 	if needSendBack {
 		if werr := c.writeSendBack(); werr != nil {
 			if len(decodedData) > 0 {
-				c.readLater = bytes.NewReader(append([]byte(nil), decodedData...))
+				c.leftBuf = pool.GetBuffer(len(decodedData))
+				copy(c.leftBuf, decodedData)
+				c.leftOff = 0
 			}
 			return 0, werr
 		}
@@ -135,7 +173,10 @@ readAgain:
 	// len(decodedData) may > input len(b[:n])
 	n = copy(b, decodedData)
 	if n < len(decodedData) {
-		c.readLater = bytes.NewReader(append([]byte(nil), decodedData[n:]...))
+		rem := len(decodedData) - n
+		c.leftBuf = pool.GetBuffer(rem)
+		copy(c.leftBuf, decodedData[n:])
+		c.leftOff = 0
 	}
 	return n, nil
 }
@@ -189,8 +230,5 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 // CloseWrite forwards the half-close to the inner conn so a relay FIN
 // propagates through the obfs layer as a transport FIN.
 func (c *Conn) CloseWrite() error {
-	if cw, ok := c.Conn.(netproxy.CloseWriter); ok {
-		return cw.CloseWrite()
-	}
-	return nil
+	return netproxy.ForwardCloseWrite(c.Conn)
 }

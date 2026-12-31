@@ -51,6 +51,8 @@ type httpSimplePost struct {
 // it can send without a terminator.
 const maxResponseHeaderSize = 8 * 1024
 
+var httpSimpleHeaderEnd = []byte("\r\n\r\n")
+
 func init() {
 	register("http_simple", &constructor{
 		New:      newHttpSimple,
@@ -186,10 +188,22 @@ func (t *httpSimplePost) Decode(data []byte) (decodedData []byte, needSendBack b
 		return data, false, nil
 	}
 
+	// Fast single-read path: avoid copying into headerBuf when "\r\n\r\n" is in data.
+	if len(t.headerBuf) == 0 {
+		if pos := bytes.Index(data, httpSimpleHeaderEnd); pos >= 0 {
+			t.rawTransReceived = true
+			return data[pos+4:], false, nil
+		}
+		if len(data) > maxResponseHeaderSize {
+			return nil, false, fmt.Errorf("http_simple: response header exceeds %d bytes", maxResponseHeaderSize)
+		}
+		t.headerBuf = append(t.headerBuf, data...)
+		return nil, false, nil
+	}
 	// A response header split across TCP reads must be reassembled:
 	// searching only the current segment loses the bytes already consumed.
 	t.headerBuf = append(t.headerBuf, data...)
-	pos := bytes.Index(t.headerBuf, []byte("\r\n\r\n"))
+	pos := bytes.Index(t.headerBuf, httpSimpleHeaderEnd)
 	if pos < 0 {
 		if len(t.headerBuf) > maxResponseHeaderSize {
 			t.headerBuf = nil

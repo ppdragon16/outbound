@@ -8,6 +8,7 @@ import (
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 	"github.com/daeuniverse/outbound/protocol/shadowsocks_stream"
 )
@@ -16,13 +17,21 @@ type PacketConn struct {
 	shadowsocks_stream.PacketConn
 	Protocol IProtocol
 	tgt      string
+	tgtAddr  socks.Addr
 }
 
 func NewPacketConn(c shadowsocks_stream.PacketConn, proto IProtocol, tgt string) (*PacketConn, error) {
+	var tgtAddr socks.Addr
+	if tgt != "" {
+		if parsed, err := socks.ParseAddr(tgt); err == nil {
+			tgtAddr = parsed
+		}
+	}
 	return &PacketConn{
 		PacketConn: c,
 		Protocol:   proto,
 		tgt:        tgt,
+		tgtAddr:    tgtAddr,
 	}, nil
 }
 
@@ -40,6 +49,9 @@ func (c *PacketConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *PacketConn) Write(b []byte) (n int, err error) {
+	if len(c.tgtAddr) > 0 {
+		return c.writeToAddr(b, c.tgtAddr)
+	}
 	return c.WriteTo(b, c.tgt)
 }
 
@@ -123,7 +135,8 @@ func (c *PacketConn) writeToAddr(b []byte, addr []byte) (n int, err error) {
 }
 
 func (c *PacketConn) WriteTo(b []byte, to string) (n int, err error) {
-	addr, err := socks.ParseAddr(to)
+	var addrBuf [socks.MaxAddrLen]byte
+	addr, err := socks.AppendParseAddr(to, addrBuf[:0])
 	if err != nil {
 		return 0, err
 	}
@@ -148,6 +161,9 @@ func (c *netPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *netPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if addr == nil {
 		return 0, fmt.Errorf("shadowsocksr: nil destination address")
+	}
+	if ap, err := protocol.ToAddrPort(addr); err == nil {
+		return c.WriteToAddrPort(p, ap)
 	}
 	return c.PacketConn.WriteTo(p, addr.String())
 }

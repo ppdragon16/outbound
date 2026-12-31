@@ -66,6 +66,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		}
 		obfs := d.constructor.New()
 		if obfs == nil {
+			_ = conn.Close()
 			return nil, errors.New("unsupported protocol type: " + d.param.Obfs)
 		}
 		obfsServerInfo := &ServerInfo{
