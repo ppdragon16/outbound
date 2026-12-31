@@ -186,10 +186,10 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 		resp, err := http.ReadResponse(br, httpUpgradeReadReq)
 		if stopCancel != nil {
 			if !stopCancel() && err == nil {
+				_ = conn.Close()
+				_ = resp.Body.Close()
 				br.Reset(nil)
 				httpUpgradeReaderPool.Put(br)
-				_ = resp.Body.Close()
-				_ = conn.Close()
 				return nil, fmt.Errorf("httpupgrade: %w", ctx.Err())
 			}
 		}
@@ -211,10 +211,10 @@ func (t *Dialer) DialContext(ctx context.Context, network, addr string) (c net.C
 			httpUpgradeReaderPool.Put(br)
 			return conn, nil
 		}
+		_ = conn.Close()
+		_ = resp.Body.Close()
 		br.Reset(nil)
 		httpUpgradeReaderPool.Put(br)
-		_ = resp.Body.Close()
-		_ = conn.Close()
 		return nil, errors.New("httpupgrade: unrecognized reply")
 
 	case "udp":

@@ -115,7 +115,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		if aerr != nil {
 			return 0, aerr
 		}
-		var hdrBuf [2 + 1 + 255 + 2]byte
+		var hdrBuf [2 + 1 + 1 + 255 + 2]byte
 		binary.BigEndian.PutUint16(hdrBuf[:2], flags)
 		addrLen, werr := socks5.WriteAddrInfoInplace(addrInfo, hdrBuf[2:])
 		if werr != nil {
