@@ -19,58 +19,15 @@ import (
 // hashReadConn feeds every TLS record received during a ShadowTLS v2 handshake
 // into an HMAC-SHA1 without buffering past the handshake boundary.
 type hashReadConn struct {
-	net.Conn
-	hmac     hash.Hash
-	pending  []byte
-	detached bool
+	handshakeConnBase
+	hmac hash.Hash
 }
 
 func newHashReadConn(conn net.Conn, password string) *hashReadConn {
 	return &hashReadConn{
-		Conn: conn,
-		hmac: hmac.New(sha1.New, []byte(password)),
+		handshakeConnBase: handshakeConnBase{Conn: conn},
+		hmac:              hmac.New(sha1.New, []byte(password)),
 	}
-}
-
-// detach disconnects hashReadConn from the underlying conn so uconn.Close()
-// can recycle utls pooled buffers without sending close_notify or closing conn.
-func (c *hashReadConn) detach() {
-	c.detached = true
-}
-
-func (c *hashReadConn) Write(b []byte) (int, error) {
-	if c.detached {
-		return len(b), nil
-	}
-	return c.Conn.Write(b)
-}
-
-func (c *hashReadConn) Close() error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.Close()
-}
-
-func (c *hashReadConn) SetDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetDeadline(t)
-}
-
-func (c *hashReadConn) SetReadDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetReadDeadline(t)
-}
-
-func (c *hashReadConn) SetWriteDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetWriteDeadline(t)
 }
 
 func (c *hashReadConn) Read(p []byte) (int, error) {
@@ -78,18 +35,16 @@ func (c *hashReadConn) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if len(c.pending) > 0 {
-		n := copy(p, c.pending)
-		c.pending = c.pending[n:]
-		return n, nil
+		return c.readPending(p), nil
 	}
-	frame, err := readFrame(c.Conn)
+	frame, err := readFramePooled(c.Conn)
 	if err != nil {
 		return 0, err
 	}
 	_, _ = c.hmac.Write(frame)
-	n := copy(p, frame)
-	c.pending = frame[n:]
-	return n, nil
+	c.frameBuf = frame
+	c.pending = frame
+	return c.readPending(p), nil
 }
 
 func (c *hashReadConn) sum8() [v2HMACSize]byte {

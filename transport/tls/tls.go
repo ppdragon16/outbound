@@ -139,24 +139,20 @@ func (s *Tls) DialContext(ctx context.Context, network, addr string) (c net.Conn
 				HandshakeContext(context.Context) error
 			}
 
-			switch s.tlsImplentation {
-			case "tls":
-				cfg := s.tlsConfig
-				if len(echList) > 0 || serverName != s.tlsConfig.ServerName {
-					cfg = cfg.Clone()
-					cfg.ServerName = serverName
-					if len(echList) > 0 {
-						ech.ApplyUTLS(cfg, echList)
-					}
-				}
-				hc = utls.Client(rc, cfg)
-
-			case "utls":
-				cfg := s.tlsConfig.Clone()
+			cfg := s.tlsConfig
+			if len(echList) > 0 || serverName != s.tlsConfig.ServerName {
+				cfg = cfg.Clone()
 				cfg.ServerName = serverName
 				if len(echList) > 0 {
 					ech.ApplyUTLS(cfg, echList)
 				}
+			}
+
+			switch s.tlsImplentation {
+			case "tls":
+				hc = utls.Client(rc, cfg)
+
+			case "utls":
 				uConn, err := NewUClient(rc, cfg, *s.utlsID)
 				if err != nil {
 					rc.Close()

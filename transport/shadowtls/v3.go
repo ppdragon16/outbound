@@ -20,7 +20,7 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 )
 
-func generateSessionID(password string, clientHello, sessionID []byte) error {
+func generateSessionID(password, clientHello, sessionID []byte) error {
 	const sessionIDStart = 1 + 3 + 2 + tlsRandomSize + 1
 	if len(clientHello) < sessionIDStart+tlsSessionIDSize || len(sessionID) < tlsSessionIDSize {
 		return errors.New("shadow-tls: unexpected ClientHello length")
@@ -31,7 +31,7 @@ func generateSessionID(password string, clientHello, sessionID []byte) error {
 	for i := tlsSessionIDSize - hmacSize; i < tlsSessionIDSize; i++ {
 		sessionID[i] = 0
 	}
-	h := hmac.New(sha1.New, []byte(password))
+	h := hmac.New(sha1.New, password)
 	_, _ = h.Write(clientHello[:sessionIDStart])
 	_, _ = h.Write(sessionID[:tlsSessionIDSize])
 	_, _ = h.Write(clientHello[sessionIDStart+tlsSessionIDSize:])
@@ -41,60 +41,20 @@ func generateSessionID(password string, clientHello, sessionID []byte) error {
 }
 
 type streamWrapper struct {
-	net.Conn
-	password     string
-	pending      []byte
+	handshakeConnBase
+	password     []byte
 	serverRandom []byte
 	readHMAC     hash.Hash
 	readHMACKey  []byte
 	isTLS13      bool
 	authorized   bool
-	detached     bool
 }
 
-func newStreamWrapper(conn net.Conn, password string) *streamWrapper {
-	return &streamWrapper{Conn: conn, password: password}
-}
-
-// detach disconnects streamWrapper from the underlying conn so uconn.Close()
-// can recycle utls pooled buffers without sending close_notify or closing conn.
-func (c *streamWrapper) detach() {
-	c.detached = true
-}
-
-func (c *streamWrapper) Write(b []byte) (int, error) {
-	if c.detached {
-		return len(b), nil
+func newStreamWrapper(conn net.Conn, password []byte) *streamWrapper {
+	return &streamWrapper{
+		handshakeConnBase: handshakeConnBase{Conn: conn},
+		password:          password,
 	}
-	return c.Conn.Write(b)
-}
-
-func (c *streamWrapper) Close() error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.Close()
-}
-
-func (c *streamWrapper) SetDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetDeadline(t)
-}
-
-func (c *streamWrapper) SetReadDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetReadDeadline(t)
-}
-
-func (c *streamWrapper) SetWriteDeadline(t time.Time) error {
-	if c.detached {
-		return nil
-	}
-	return c.Conn.SetWriteDeadline(t)
 }
 
 func (c *streamWrapper) Authorized() (isTLS13 bool, authorized bool, serverRandom []byte, readHMAC hash.Hash) {
@@ -108,17 +68,18 @@ func (c *streamWrapper) Read(p []byte) (int, error) {
 	if len(c.pending) > 0 {
 		return c.readPending(p), nil
 	}
-	frame, err := readFrame(c.Conn)
+	frame, err := readFramePooled(c.Conn)
 	if err != nil {
 		return 0, err
 	}
+	c.frameBuf = frame
 	switch frame[0] {
 	case handshake:
 		// Mirror the server's one-shot seed: only initialize the HMAC chain on the first
 		// ServerHello so a TLS 1.3 HelloRetryRequest (RFC 8446 section 4.1.4) aligns both peers.
 		if len(frame) >= serverRandomIndex+tlsRandomSize && frame[tlsHeaderSize] == serverHello && c.readHMAC == nil {
 			c.serverRandom = append([]byte(nil), frame[serverRandomIndex:serverRandomIndex+tlsRandomSize]...)
-			c.readHMAC = hmac.New(sha1.New, []byte(c.password))
+			c.readHMAC = hmac.New(sha1.New, c.password)
 			_, _ = c.readHMAC.Write(c.serverRandom)
 			c.readHMACKey = kdf(c.password, c.serverRandom)
 			c.isTLS13 = isServerHelloSupportTLS13(frame)
@@ -130,6 +91,7 @@ func (c *streamWrapper) Read(p []byte) (int, error) {
 			_, _ = c.readHMAC.Write(frame[tlsHMACHeaderSize:])
 			var sum [sha1.Size]byte
 			if !hmac.Equal(c.readHMAC.Sum(sum[:0])[:hmacSize], frame[tlsHeaderSize:tlsHMACHeaderSize]) {
+				c.releaseFrame()
 				return 0, errors.New("shadow-tls v3: HMAC mismatch, possible data corruption")
 			}
 			xorSlice(frame[tlsHMACHeaderSize:], c.readHMACKey)
@@ -141,12 +103,6 @@ func (c *streamWrapper) Read(p []byte) (int, error) {
 	}
 	c.pending = frame
 	return c.readPending(p), nil
-}
-
-func (c *streamWrapper) readPending(p []byte) int {
-	n := copy(p, c.pending)
-	c.pending = c.pending[n:]
-	return n
 }
 
 type verifiedConn struct {
@@ -506,11 +462,22 @@ func verifyApplicationDataInto(frame []byte, h hash.Hash, update bool, sumBuf *[
 	return hmac.Equal(frame[tlsHeaderSize:tlsHMACHeaderSize], hmacHash)
 }
 
-func kdf(password string, serverRandom []byte) []byte {
-	hasher := sha256.New()
-	_, _ = hasher.Write([]byte(password))
-	_, _ = hasher.Write(serverRandom)
-	return hasher.Sum(nil)
+func kdf(password, serverRandom []byte) []byte {
+	var sum [sha256.Size]byte
+	if len(password)+len(serverRandom) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], password)
+		n += copy(buf[n:], serverRandom)
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		hasher := sha256.New()
+		_, _ = hasher.Write(password)
+		_, _ = hasher.Write(serverRandom)
+		hasher.Sum(sum[:0])
+	}
+	out := make([]byte, sha256.Size)
+	copy(out, sum[:])
+	return out
 }
 
 func xorSlice(data, key []byte) {
@@ -552,8 +519,17 @@ func sendAlert(writer io.Writer) error {
 	return nil
 }
 
+var (
+	hmacSideClient = [1]byte{'C'}
+	hmacSideServer = [1]byte{'S'}
+)
+
 func hmacReset(h hash.Hash, serverRandom []byte, side byte) {
 	h.Reset()
 	_, _ = h.Write(serverRandom)
-	_, _ = h.Write([]byte{side})
+	if side == 'C' {
+		_, _ = h.Write(hmacSideClient[:])
+	} else {
+		_, _ = h.Write(hmacSideServer[:])
+	}
 }

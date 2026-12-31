@@ -156,38 +156,38 @@ func TestGrpcUTLSFragmentAndECHRetry(t *testing.T) {
 
 func TestGrpcCCKeyIsolatesTLSOptions(t *testing.T) {
 	parent := &stubParentDialer{id: "p"}
-	kBase, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, nil)
-	kEmptyImpl, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, &dialer.ExtraOption{
+	kBase, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{}, false)
+	kEmptyImpl, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{
 		TlsImplementation: "", UtlsImitate: "ignored", TlsFragmentLength: "ignored",
-	})
-	kStdTLS, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, &dialer.ExtraOption{
+	}, true)
+	kStdTLS, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{
 		TlsImplementation: "tls",
-	})
+	}, true)
 	if kBase != kEmptyImpl || kBase != kStdTLS {
 		t.Fatalf("expected nil/empty/tls with unused fields to share cache key:\nbase=%+v\nempty=%+v\ntls=%+v", kBase, kEmptyImpl, kStdTLS)
 	}
-	kInsecure, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, &dialer.ExtraOption{
+	kInsecure, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{
 		AllowInsecure: true,
-	})
+	}, true)
 	if kBase == kInsecure {
 		t.Fatal("expected distinct cache key when tlsOpt.AllowInsecure=true")
 	}
-	kECH1, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{Enabled: true}, false, &dialer.ExtraOption{
+	kECH1, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{Enabled: true}, false, dialer.ExtraOption{
 		ECHDNS: "https://1.1.1.1/dns-query",
-	})
-	kECH2, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{Enabled: true}, false, &dialer.ExtraOption{
+	}, true)
+	kECH2, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{Enabled: true}, false, dialer.ExtraOption{
 		ECHDNS: "https://8.8.8.8/dns-query",
-	})
+	}, true)
 	if kECH1 == kECH2 {
 		t.Fatal("expected distinct cache keys for distinct tlsOpt.ECHDNS")
 	}
-	kHandled, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, true, nil)
-	kUTLS, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, &dialer.ExtraOption{
+	kHandled, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, true, dialer.ExtraOption{}, false)
+	kUTLS, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{
 		TlsImplementation: "utls", UtlsImitate: "chrome_133",
-	})
-	kFrag, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, &dialer.ExtraOption{
+	}, true)
+	kFrag, _ := grpcCCKeyFull(parent, "1.2.3.4:443", "sni.test", false, "ua", ech.Options{}, false, dialer.ExtraOption{
 		TlsImplementation: "utls", UtlsImitate: "chrome_133", TlsFragment: true, TlsFragmentLength: "10-20", TlsFragmentInterval: "1-2",
-	})
+	}, true)
 	if kBase == kHandled || kBase == kUTLS || kUTLS == kFrag {
 		t.Fatalf("expected distinct cache keys for TLS options:\nbase=%+v\nhandled=%+v\nutls=%+v\nfrag=%+v", kBase, kHandled, kUTLS, kFrag)
 	}

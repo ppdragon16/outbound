@@ -156,23 +156,33 @@ func EnsureALPNExtension(exts []utls.TLSExtension, protos []string) []utls.TLSEx
 // ensuring an ECH extension slot exists when ECH is configured. On error, uConn
 // is closed before returning so pooled ClientHello buffers cannot leak. Caller
 // owns cfg (clone before passing if shared).
-func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
-	needALPN := cfg != nil && len(cfg.NextProtos) > 0
-	needECH := cfg != nil && len(cfg.EncryptedClientHelloConfigList) > 0
-	if (!needALPN && !needECH) || id == utls.HelloGolang {
-		return utls.UClient(conn, cfg, id), nil
-	}
-	if needECH && (id.Client == utls.HelloRandomized.Client ||
+// PinRandomizedTLS13 returns a copy of id with TLSVersMax_Set_VersionTLS13
+// pinned to 1.0 when id is a randomized uTLS fingerprint so ClientHello builds
+// always negotiate TLS 1.3.
+func PinRandomizedTLS13(id utls.ClientHelloID) utls.ClientHelloID {
+	if id.Client == utls.HelloRandomized.Client ||
 		id.Client == utls.HelloRandomizedALPN.Client ||
-		id.Client == utls.HelloRandomizedNoALPN.Client) {
-		// ECH requires TLS 1.3; pin the randomized spec generator so it never
-		// rolls a TLS 1.2-only ClientHello.
+		id.Client == utls.HelloRandomizedNoALPN.Client {
 		w := utls.DefaultWeights
 		if id.Weights != nil {
 			w = *id.Weights
 		}
 		w.TLSVersMax_Set_VersionTLS13 = 1.0
 		id.Weights = &w
+	}
+	return id
+}
+
+func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.UConn, error) {
+	needALPN := cfg != nil && len(cfg.NextProtos) > 0
+	needECH := cfg != nil && len(cfg.EncryptedClientHelloConfigList) > 0
+	if (!needALPN && !needECH) || id == utls.HelloGolang {
+		return utls.UClient(conn, cfg, id), nil
+	}
+	if needECH {
+		// ECH requires TLS 1.3; pin the randomized spec generator so it never
+		// rolls a TLS 1.2-only ClientHello.
+		id = PinRandomizedTLS13(id)
 	}
 	if spec, specErr := utls.UTLSIdToSpec(id); specErr == nil {
 		if needALPN {

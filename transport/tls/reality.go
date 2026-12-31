@@ -10,7 +10,6 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
@@ -20,7 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -141,15 +140,6 @@ func stripHybridKeyShareExtensions(exts []utls.TLSExtension) bool {
 		}
 	}
 	return changed
-}
-
-func dropHybridKeyShare(uConn *utls.UConn) {
-	if !stripHybridKeyShareExtensions(uConn.Extensions) {
-		return
-	}
-	if err := uConn.BuildHandshakeState(); err != nil {
-		logger.WarnKV("REALITY: failed to rebuild ClientHello without X25519MLKEM768", "error", err.Error())
-	}
 }
 
 func realityECDHEKey(state *utls.PubClientHandshakeState) *ecdh.PrivateKey {
@@ -405,11 +395,17 @@ func NewRealityWithOption(s string, d netproxy.Dialer, option *dialer.ExtraOptio
 	if err != nil {
 		return nil, fmt.Errorf("failed to get fingerprint: %w", err)
 	}
+	pinned := PinRandomizedTLS13(*x.fingerprint)
+	x.fingerprint = &pinned
 	x.fragment, err = ParseFragmentConfig(true, option)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse fragment config: %w", err)
 	}
-	if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
+	if x.fingerprint.Client == utls.HelloRandomized.Client ||
+		x.fingerprint.Client == utls.HelloRandomizedALPN.Client ||
+		x.fingerprint.Client == utls.HelloRandomizedNoALPN.Client {
+		x.hasHybridKeyShare = true
+	} else if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
 		x.hasHybridKeyShare = stripHybridKeyShareExtensions(spec.Extensions)
 	}
 
@@ -583,7 +579,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			// payload. Retry once with the other ClientHello shape, because the
 			// shape is what differs between server generations, then give up and
 			// act as cover traffic.
-			if !retryHybrid && (hybridHello || time.Now().Unix() >= x.pqRetryAfter.Load()) {
+			if !retryHybrid && x.hasHybridKeyShare && (hybridHello || time.Now().Unix() >= x.pqRetryAfter.Load()) {
 				retryHybrid = true
 				hybridHello = !hybridHello
 				// Close through the uTLS conn, not just the underlay: the
@@ -790,6 +786,5 @@ func randBetween(left int64, right int64) int64 {
 	if left >= right {
 		return left
 	}
-	bigInt, _ := rand.Int(rand.Reader, big.NewInt(right-left))
-	return left + bigInt.Int64()
+	return left + int64(rand.Uint64N(uint64(right)-uint64(left)))
 }

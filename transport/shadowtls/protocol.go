@@ -10,6 +10,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
+	"time"
+
+	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
@@ -31,6 +35,93 @@ const (
 	v2HMACSize           = 8
 	maxTLSPlaintext      = 16384
 )
+
+func readFramePooled(reader io.Reader) ([]byte, error) {
+	var header [tlsHeaderSize]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return nil, err
+	}
+	length := int(binary.BigEndian.Uint16(header[3:]))
+	frame := pool.GetBuffer(tlsHeaderSize + length)
+	copy(frame, header[:])
+	if _, err := io.ReadFull(reader, frame[tlsHeaderSize:]); err != nil {
+		pool.PutBuffer(frame)
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return frame, nil
+}
+
+// handshakeConnBase shares detach, pending-slice draining, and pooled TLS
+// record framing between ShadowTLS v2's hashReadConn and v3's streamWrapper.
+type handshakeConnBase struct {
+	net.Conn
+	frameBuf []byte
+	pending  []byte
+	detached bool
+}
+
+func (c *handshakeConnBase) releaseFrame() {
+	if c.frameBuf != nil {
+		pool.PutBuffer(c.frameBuf)
+		c.frameBuf = nil
+	}
+	c.pending = nil
+}
+
+// detach disconnects from the underlying conn so uconn.Close() can recycle
+// utls pooled buffers without sending close_notify or closing conn.
+func (c *handshakeConnBase) detach() {
+	c.detached = true
+	c.releaseFrame()
+}
+
+func (c *handshakeConnBase) Write(b []byte) (int, error) {
+	if c.detached {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *handshakeConnBase) Close() error {
+	c.releaseFrame()
+	if c.detached {
+		return nil
+	}
+	return c.Conn.Close()
+}
+
+func (c *handshakeConnBase) SetDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *handshakeConnBase) SetReadDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *handshakeConnBase) SetWriteDeadline(t time.Time) error {
+	if c.detached {
+		return nil
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *handshakeConnBase) readPending(p []byte) int {
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	if len(c.pending) == 0 {
+		c.releaseFrame()
+	}
+	return n
+}
 
 func readFrame(reader io.Reader) ([]byte, error) {
 	var header [tlsHeaderSize]byte

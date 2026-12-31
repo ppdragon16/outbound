@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
@@ -174,35 +175,38 @@ func tunWithinSetupBudget(streamCtx context.Context, streamCloser context.Cancel
 }
 
 func tunWithinSetupBudgetCtx(dialCtx, streamCtx context.Context, streamCloser context.CancelFunc, newStream func(context.Context) (proto.GunService_TunClient, error)) (proto.GunService_TunClient, error) {
-	type result struct {
-		tun proto.GunService_TunClient
-		err error
-	}
-	// Buffered: the goroutine always finishes, even when the timer wins.
-	ch := make(chan result, 1)
-	go func() {
-		tun, err := newStream(streamCtx)
-		ch <- result{tun, err}
-	}()
-
-	timer := time.NewTimer(grpcStreamSetupTimeout)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		if r.err != nil {
+	var timedOut atomic.Bool
+	var canceled atomic.Bool
+	timer := time.AfterFunc(grpcStreamSetupTimeout, func() {
+		timedOut.Store(true)
+		streamCloser()
+	})
+	var stopCtx func() bool
+	if dialCtx.Done() != nil {
+		stopCtx = context.AfterFunc(dialCtx, func() {
+			canceled.Store(true)
 			streamCloser()
-			return nil, r.err
-		}
-		return r.tun, nil
-	case <-dialCtx.Done():
+		})
+	}
+	tun, err := newStream(streamCtx)
+	timerStopped := timer.Stop()
+	ctxStopped := true
+	if stopCtx != nil {
+		ctxStopped = stopCtx()
+	}
+	if !ctxStopped || canceled.Load() {
 		streamCloser()
 		return nil, dialCtx.Err()
-	case <-timer.C:
-		// Aborts the in-flight setup; the goroutine reports into the buffered
-		// channel and exits.
+	}
+	if !timerStopped || timedOut.Load() {
 		streamCloser()
 		return nil, fmt.Errorf("grpc tun stream setup timed out after %v", grpcStreamSetupTimeout)
 	}
+	if err != nil {
+		streamCloser()
+		return nil, err
+	}
+	return tun, nil
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
@@ -212,14 +216,15 @@ func (d *Dialer) DialContext(ctx context.Context, network string, address string
 		gen := d.disconnectGen
 		parent := d.ParentDialer
 		tlsHandled := d.TLSHandled
-		var tlsOpt *dialer.ExtraOption
+		var tlsOptVal dialer.ExtraOption
+		hasTLSOpt := false
 		if d.TLSOption != nil {
-			tlsOptCopy := *d.TLSOption
-			tlsOpt = &tlsOptCopy
+			tlsOptVal = *d.TLSOption
+			hasTLSOpt = true
 		}
 		d.mu.Unlock()
 
-		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, parent, d.ServerName, address, d.AllowInsecure, d.UserAgent, d.ECH, tlsHandled, tlsOpt)
+		meta, closeOnStreamEnd, cachedKey, hasCachedKey, err := getGrpcClientConnForOwner(ctx, d, gen, parent, d.ServerName, address, d.AllowInsecure, d.UserAgent, d.ECH, tlsHandled, tlsOptVal, hasTLSOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -285,10 +290,12 @@ func comparableDialerKey(d netproxy.Dialer) (any, bool) {
 }
 
 func grpcCCKey(dialer netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string, echOpts ech.Options) (grpcCCCacheKey, bool) {
-	return grpcCCKeyFull(dialer, address, serverName, allowInsecure, userAgent, echOpts, false, nil)
+	return grpcCCKeyFull(dialer, address, serverName, allowInsecure, userAgent, echOpts, false, dialerExtraZero, false)
 }
 
-func grpcCCKeyFull(parent netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt *dialer.ExtraOption) (grpcCCCacheKey, bool) {
+var dialerExtraZero dialer.ExtraOption
+
+func grpcCCKeyFull(parent netproxy.Dialer, address, serverName string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt dialer.ExtraOption, hasTLSOpt bool) (grpcCCCacheKey, bool) {
 	dk, ok := comparableDialerKey(parent)
 	if !ok {
 		return grpcCCCacheKey{}, false
@@ -304,7 +311,7 @@ func grpcCCKeyFull(parent netproxy.Dialer, address, serverName string, allowInse
 	}
 	if !tlsHandled {
 		key.tlsImpl = "tls"
-		if tlsOpt != nil {
+		if hasTLSOpt {
 			if tlsOpt.AllowInsecure {
 				key.allowInsecure = true
 			}
@@ -339,8 +346,8 @@ func addMetaOwnerLocked(meta *clientConnMeta, owner *Dialer, ownerGen uint64) {
 	}
 }
 
-func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, parent netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt *dialer.ExtraOption) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
-	key, cacheable := grpcCCKeyFull(parent, address, serverName, allowInsecure, userAgent, echOpts, tlsHandled, tlsOpt)
+func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint64, parent netproxy.Dialer, serverName string, address string, allowInsecure bool, userAgent string, echOpts ech.Options, tlsHandled bool, tlsOpt dialer.ExtraOption, hasTLSOpt bool) (*clientConnMeta, func(), grpcCCCacheKey, bool, error) {
+	key, cacheable := grpcCCKeyFull(parent, address, serverName, allowInsecure, userAgent, echOpts, tlsHandled, tlsOpt, hasTLSOpt)
 	if cacheable {
 		// Check globalCCMap BEFORE constructing TLS dialers.
 		globalCCAccess.Lock()
@@ -364,7 +371,11 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 			AllowInsecure: allowInsecure,
 			ECH:           echOpts,
 		}
-		td, err := tlsCfg.Dialer(tlsOpt, parent)
+		var tlsOptPtr *dialer.ExtraOption
+		if hasTLSOpt {
+			tlsOptPtr = &tlsOpt
+		}
+		td, err := tlsCfg.Dialer(tlsOptPtr, parent)
 		if err != nil {
 			return nil, nil, grpcCCCacheKey{}, false, err
 		}

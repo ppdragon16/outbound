@@ -8,6 +8,7 @@ import (
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
+	utls "github.com/refraction-networking/utls"
 )
 
 // Dialer composes a ShadowTLS v2/v3 stream on top of the parent dialer.
@@ -15,8 +16,9 @@ import (
 // can run inside it, hence "middle-layer" combinator.
 type Dialer struct {
 	protocol.StatelessDialer
-	addr string
-	cfg  Config
+	addr          string
+	cfg           Config
+	clientHelloID utls.ClientHelloID
 }
 
 // NewDialer returns a ShadowTLS dialer wrapping parent.
@@ -24,7 +26,8 @@ func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error)
 	if parent == nil {
 		return nil, errors.New("shadow-tls: nil parent dialer")
 	}
-	if _, err := validateConfig(cfg); err != nil {
+	clientHelloID, err := validateConfig(cfg)
+	if err != nil {
 		return nil, err
 	}
 	if len(cfg.ALPN) > 0 {
@@ -34,8 +37,9 @@ func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error)
 		StatelessDialer: protocol.StatelessDialer{
 			ParentDialer: parent,
 		},
-		addr: addr,
-		cfg:  cfg,
+		addr:          addr,
+		cfg:           cfg,
+		clientHelloID: *clientHelloID,
 	}, nil
 }
 
@@ -50,7 +54,7 @@ func (s *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, fmt.Errorf("dial proxy: %w", err)
 		}
-		stream, err := NewConn(ctx, conn, s.cfg)
+		stream, err := newConnWithID(ctx, conn, s.cfg, s.clientHelloID)
 		if err != nil {
 			conn.Close()
 			return nil, err

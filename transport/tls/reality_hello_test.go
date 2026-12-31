@@ -11,6 +11,13 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
+func dropHybridKeyShare(uConn *utls.UConn) {
+	if !stripHybridKeyShareExtensions(uConn.Extensions) {
+		return
+	}
+	_ = uConn.BuildHandshakeState()
+}
+
 type realityStubConn struct{}
 
 var errRealityStubConnect = errors.New("reality hello test: no server")

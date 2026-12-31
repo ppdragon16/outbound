@@ -60,6 +60,10 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newConnWithID(ctx, conn, cfg, *clientHelloID)
+}
+
+func newConnWithID(ctx context.Context, conn net.Conn, cfg Config, clientHelloID utls.ClientHelloID) (net.Conn, error) {
 	if conn == nil {
 		return nil, errors.New("shadow-tls: nil conn")
 	}
@@ -72,7 +76,7 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 		// random session id v3 requires (and complicate v2 hashing), so leave it nil.
 	}
 	if len(cfg.ALPN) > 0 {
-		tlsConfig.NextProtos = append([]string(nil), cfg.ALPN...)
+		tlsConfig.NextProtos = cfg.ALPN
 	}
 
 	// Fragment only during the TLS handshake using TCP-level chunk splitting so
@@ -80,9 +84,9 @@ func NewConn(ctx context.Context, conn net.Conn, cfg Config) (net.Conn, error) {
 	// Post-handshake framing wraps conn directly.
 	hsConn := wrapHandshakeFragment(ctx, conn, cfg.Fragment)
 	if cfg.Version == 2 {
-		return newConnV2(ctx, conn, hsConn, tlsConfig, *clientHelloID, cfg)
+		return newConnV2(ctx, conn, hsConn, tlsConfig, clientHelloID, cfg)
 	}
-	return newConnV3(ctx, conn, hsConn, tlsConfig, *clientHelloID, cfg)
+	return newConnV3(ctx, conn, hsConn, tlsConfig, clientHelloID, cfg)
 }
 
 func newConnV2(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Config, clientHelloID utls.ClientHelloID, cfg Config) (net.Conn, error) {
@@ -110,18 +114,19 @@ func newConnV2(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 }
 
 func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Config, clientHelloID utls.ClientHelloID, cfg Config) (net.Conn, error) {
-	if clientHelloID.Client == utls.HelloRandomized.Client ||
-		clientHelloID.Client == utls.HelloRandomizedALPN.Client ||
-		clientHelloID.Client == utls.HelloRandomizedNoALPN.Client {
-		w := utls.DefaultWeights
-		if clientHelloID.Weights != nil {
-			w = *clientHelloID.Weights
+	clientHelloID = tlsx.PinRandomizedTLS13(clientHelloID)
+	pwBytes := []byte(cfg.Password)
+	stream := newStreamWrapper(hsConn, pwBytes)
+	var uconn *utls.UConn
+	if len(cfg.ALPN) > 0 {
+		var err error
+		uconn, err = tlsx.NewUClient(stream, tlsConfig, clientHelloID)
+		if err != nil {
+			return nil, fmt.Errorf("shadow-tls: %w", err)
 		}
-		w.TLSVersMax_Set_VersionTLS13 = 1.0
-		clientHelloID.Weights = &w
+	} else {
+		uconn = utls.UClient(stream, tlsConfig, clientHelloID)
 	}
-	stream := newStreamWrapper(hsConn, cfg.Password)
-	uconn := utls.UClient(stream, tlsConfig, clientHelloID)
 	handshakeOK := false
 	defer func() {
 		if !handshakeOK {
@@ -136,28 +141,19 @@ func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 		return nil, fmt.Errorf("shadow-tls: build ClientHello: %w", err)
 	}
 	hello := uconn.HandshakeState.Hello
-	needPreMarshal := false
-	if len(cfg.ALPN) > 0 {
-		uconn.Extensions = tlsx.EnsureALPNExtension(uconn.Extensions, cfg.ALPN)
-		needPreMarshal = true
-	}
 	if len(hello.SessionId) != tlsSessionIDSize {
 		hello.SessionId = make([]byte, tlsSessionIDSize)
-		needPreMarshal = true
-	}
-	if needPreMarshal {
-		// Keep hello.Raw consistent with the updated ALPN and resized session id
-		// so generateSessionID HMACs the exact ClientHello layout that is sent.
+		// Keep hello.Raw consistent with the resized session id so
+		// generateSessionID HMACs the exact ClientHello layout that is sent.
 		if err := uconn.MarshalClientHelloNoECH(); err != nil {
 			return nil, fmt.Errorf("shadow-tls: marshal ClientHello: %w", err)
 		}
 	}
-	if err := generateSessionID(cfg.Password, hello.Raw, hello.SessionId); err != nil {
+	if err := generateSessionID(pwBytes, hello.Raw, hello.SessionId); err != nil {
 		return nil, fmt.Errorf("shadow-tls: %w", err)
 	}
-	if err := uconn.MarshalClientHelloNoECH(); err != nil {
-		return nil, fmt.Errorf("shadow-tls: marshal ClientHello: %w", err)
-	}
+	// HandshakeContext unconditionally rebuilds hello.Raw from hello.SessionId
+	// and uconn.Extensions before sending, so no extra pre-marshal is needed.
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("shadow-tls: %w", err)
 	}
@@ -173,9 +169,9 @@ func newConnV3(ctx context.Context, conn, hsConn net.Conn, tlsConfig *utls.Confi
 	if !authorized {
 		return nil, errors.New("shadow-tls: traffic hijacked, handshake not authorized")
 	}
-	hmacAdd := hmac.New(sha1.New, []byte(cfg.Password))
+	hmacAdd := hmac.New(sha1.New, pwBytes)
 	hmacReset(hmacAdd, serverRandom, 'C')
-	hmacVerify := hmac.New(sha1.New, []byte(cfg.Password))
+	hmacVerify := hmac.New(sha1.New, pwBytes)
 	hmacReset(hmacVerify, serverRandom, 'S')
 	// Detach streamWrapper before closing uconn so utls recycles its pooled
 	// ClientHello/rawInput buffers without writing close_notify or closing conn.
@@ -217,6 +213,12 @@ func (f *handshakeFragmentConn) Write(b []byte) (int, error) {
 		return f.Conn.Write(b)
 	}
 	total := 0
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for len(b) > 0 {
 		step := int(randBetweenInt64(f.fc.MinLength, f.fc.MaxLength))
 		if step < 1 {
@@ -237,8 +239,13 @@ func (f *handshakeFragmentConn) Write(b []byte) (int, error) {
 		if len(b) > 0 && f.fc.MaxInterval > 0 {
 			d := randBetweenInt64(f.fc.MinInterval, f.fc.MaxInterval)
 			if d > 0 {
+				dur := time.Duration(d) * time.Millisecond
 				if f.ctx != nil && f.ctx.Done() != nil {
-					timer := time.NewTimer(time.Duration(d) * time.Millisecond)
+					if timer == nil {
+						timer = time.NewTimer(dur)
+					} else {
+						timer.Reset(dur)
+					}
 					select {
 					case <-timer.C:
 					case <-f.ctx.Done():
@@ -246,7 +253,7 @@ func (f *handshakeFragmentConn) Write(b []byte) (int, error) {
 						return total, f.ctx.Err()
 					}
 				} else {
-					time.Sleep(time.Duration(d) * time.Millisecond)
+					time.Sleep(dur)
 				}
 			}
 		}

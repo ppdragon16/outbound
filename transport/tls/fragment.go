@@ -129,39 +129,49 @@ func (f *FragmentConn) Write(b []byte) (n int, err error) {
 		return f.Conn.Write(b)
 	}
 	data := b[5:recordLen]
-	maxFrag := max(int(f.maxLength), int(f.minLength), 1)
-	buf := pool.GetBuffer(5 + min(len(data), maxFrag))
-	defer pool.PutBuffer(buf)
-	var hello []byte
-	for from := 0; ; {
-		step := int(randBetween(f.minLength, f.maxLength))
-		if step < 1 {
-			step = 1
+	if f.maxInterval == 0 {
+		var hello pool.PooledBuffer
+		defer hello.Reset()
+		minFrag := max(int(f.minLength), 1)
+		estFrags := (len(data) + minFrag - 1) / minFrag
+		hello.Grow(len(data) + 5*estFrags)
+		for from := 0; from < len(data); {
+			step := int(randBetween(f.minLength, f.maxLength))
+			if step < 1 {
+				step = 1
+			}
+			to := min(len(data), from+step)
+			l := to - from
+			hello.Write([]byte{b[0], b[1], b[2], byte(l >> 8), byte(l)})
+			hello.Write(data[from:to])
+			from = to
 		}
-		to := min(len(data), from+step)
-		copy(buf[:3], b)
-		copy(buf[5:], data[from:to])
-		l := to - from
-		from = to
-		buf[3] = byte(l >> 8)
-		buf[4] = byte(l)
-		if f.maxInterval == 0 {
-			hello = append(hello, buf[:5+l]...)
-		} else {
+		if _, err := f.Conn.Write(hello.Bytes()); err != nil {
+			return 0, err
+		}
+	} else {
+		maxFrag := max(int(f.maxLength), int(f.minLength), 1)
+		buf := pool.GetBuffer(5 + min(len(data), maxFrag))
+		defer pool.PutBuffer(buf)
+		for from := 0; ; {
+			step := int(randBetween(f.minLength, f.maxLength))
+			if step < 1 {
+				step = 1
+			}
+			to := min(len(data), from+step)
+			copy(buf[:3], b)
+			copy(buf[5:], data[from:to])
+			l := to - from
+			from = to
+			buf[3] = byte(l >> 8)
+			buf[4] = byte(l)
 			if _, err := f.Conn.Write(buf[:5+l]); err != nil {
 				return 0, err
 			}
-		}
-		if from == len(data) {
-			break
-		}
-		if f.maxInterval != 0 {
+			if from == len(data) {
+				break
+			}
 			time.Sleep(time.Duration(randBetween(f.minInterval, f.maxInterval)) * time.Millisecond)
-		}
-	}
-	if len(hello) > 0 {
-		if _, err := f.Conn.Write(hello); err != nil {
-			return 0, err
 		}
 	}
 	if len(b) > recordLen {

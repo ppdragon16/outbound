@@ -86,7 +86,7 @@ func copyByFrameUntilHMACMatches(conn, handshakeConn net.Conn, hmacVerify hash.H
 }
 
 func copyByFrameWithModification(conn, handshakeConn net.Conn, password string, serverRandom []byte, hmacWrite hash.Hash) error {
-	writeKey := kdf(password, serverRandom)
+	writeKey := kdf([]byte(password), serverRandom)
 	for {
 		frame, err := readFrame(conn)
 		if err != nil {
