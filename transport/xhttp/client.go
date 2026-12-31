@@ -1,0 +1,775 @@
+package xhttp
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/daeuniverse/quic-go"
+	"github.com/daeuniverse/quic-go/http3"
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
+)
+
+const (
+	// ConnIdleTimeout defines the maximum idle lifetime for underlying HTTP/QUIC
+	// connections.
+	ConnIdleTimeout = 300 * time.Second
+	// DefaultH3KeepAlivePeriod matches quic-go's default keepalive interval.
+	DefaultH3KeepAlivePeriod = 10 * time.Second
+	// DefaultH2KeepAlivePeriod matches Chrome's HTTP/2 ping keepalive interval.
+	DefaultH2KeepAlivePeriod = 45 * time.Second
+	maxDiscardRespBytes      = 64 << 10
+)
+
+type DialRawFunc func(ctx context.Context) (net.Conn, error)
+type DialTLSFunc func(ctx context.Context) (net.Conn, error)
+type DialQUICFunc func(ctx context.Context, cfg *quic.Config) (quic.EarlyConnection, error)
+
+type TransportMaker func() http.RoundTripper
+
+// TransportOptions configures a single HTTP/1.1, HTTP/2, or HTTP/3 RoundTripper.
+type TransportOptions struct {
+	UseTLS          bool
+	ALPN            []string
+	KeepAlivePeriod time.Duration
+	DialRaw         DialRawFunc
+	DialTLS         DialTLSFunc
+	DialQUIC        DialQUICFunc
+}
+
+type h3TransportCloser struct {
+	*http3.Transport
+}
+
+func (h *h3TransportCloser) Close() error {
+	return h.Transport.Close()
+}
+
+// NewTransport constructs an HTTP/1.1, HTTP/2, or HTTP/3 RoundTripper matching
+// opts. For HTTP/2, golang.org/x/net/http2.Transport is used directly so
+// *utls.UConn, *tls.RealityUConn, *utls.Conn, and plaintext h2c connections work
+// without stdlib *crypto/tls.Conn type assertions.
+func NewTransport(opts TransportOptions) http.RoundTripper {
+	if isSingleALPN(opts.ALPN, "h3") {
+		ka := opts.KeepAlivePeriod
+		if ka == 0 {
+			ka = DefaultH3KeepAlivePeriod
+		} else if ka < 0 {
+			ka = 0
+		}
+		return &h3TransportCloser{
+			Transport: &http3.Transport{
+				QUICConfig: &quic.Config{
+					MaxIncomingStreams: -1,
+					KeepAlivePeriod:    ka,
+					MaxIdleTimeout:     ConnIdleTimeout,
+				},
+				Dial: func(ctx context.Context, _ string, _ *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
+					return opts.DialQUIC(ctx, cfg)
+				},
+			},
+		}
+	}
+
+	var dial func(ctx context.Context) (net.Conn, error) = opts.DialTLS
+	if !opts.UseTLS || dial == nil {
+		dial = opts.DialRaw
+	}
+
+	if isSingleALPN(opts.ALPN, "http/1.1") {
+		dialCtx := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(ctx)
+		}
+		return &http.Transport{
+			DialContext:       dialCtx,
+			DialTLSContext:    dialCtx,
+			IdleConnTimeout:   ConnIdleTimeout,
+			ForceAttemptHTTP2: false,
+		}
+	}
+
+	ka := opts.KeepAlivePeriod
+	if ka == 0 {
+		ka = DefaultH2KeepAlivePeriod
+	} else if ka < 0 {
+		ka = 0
+	}
+	return &http2.Transport{
+		AllowHTTP:       !opts.UseTLS,
+		IdleConnTimeout: ConnIdleTimeout,
+		ReadIdleTimeout: ka,
+		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+			return dial(ctx)
+		},
+	}
+}
+
+func isSingleALPN(alpn []string, want string) bool {
+	return len(alpn) == 1 && strings.EqualFold(strings.TrimSpace(alpn[0]), want)
+}
+
+// PacketUpWriter batches uplink bytes for XHTTP packet-up mode into sequenced
+// POST requests bounded by scMaxEachPostBytes and paced by scMinPostsIntervalMs.
+type PacketUpWriter struct {
+	ctx                context.Context
+	cancel             context.CancelFunc
+	cfg                *Config
+	scMaxEachPostBytes int
+	scMinPostsInterval Range
+	sessionID          string
+	transport          http.RoundTripper
+	closeTransportOwn  bool
+
+	mu       sync.Mutex
+	cond     sync.Cond
+	sendMu   sync.Mutex
+	buf      []byte
+	sendBuf  []byte
+	timer    *time.Timer
+	lastPost time.Time
+	seq      uint64
+	flushing bool
+	closed   bool
+	flushErr error
+}
+
+func newPacketUpWriter(ctx context.Context, cancel context.CancelFunc, cfg *Config, maxPost int, interval Range, sessionID string, rt http.RoundTripper, ownTransport bool) *PacketUpWriter {
+	w := &PacketUpWriter{
+		ctx:                ctx,
+		cancel:             cancel,
+		cfg:                cfg,
+		scMaxEachPostBytes: maxPost,
+		scMinPostsInterval: interval,
+		sessionID:          sessionID,
+		transport:          rt,
+		closeTransportOwn:  ownTransport,
+	}
+	w.cond.L = &w.mu
+	return w
+}
+
+func (w *PacketUpWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if w.flushErr != nil {
+		return 0, w.flushErr
+	}
+
+	remaining := p
+	for len(remaining) > 0 {
+		space := w.scMaxEachPostBytes - len(w.buf)
+		if space > 0 {
+			n := min(len(remaining), space)
+			w.buf = append(w.buf, remaining[:n]...)
+			remaining = remaining[n:]
+		}
+		if len(w.buf) >= w.scMaxEachPostBytes {
+			// Wait for any in-flight flush, then flush immediately once the
+			// minimum inter-post interval has elapsed.
+			for w.flushing && !w.closed && w.flushErr == nil {
+				w.cond.Wait()
+			}
+			if w.closed {
+				return len(p) - len(remaining), io.ErrClosedPipe
+			}
+			if w.flushErr != nil {
+				return len(p) - len(remaining), w.flushErr
+			}
+			if delay := w.nextPostDelayLocked(true); delay <= 0 {
+				w.flushLocked()
+				if w.closed {
+					return len(p) - len(remaining), io.ErrClosedPipe
+				}
+				if w.flushErr != nil {
+					return len(p) - len(remaining), w.flushErr
+				}
+			} else {
+				w.scheduleTimerLocked(delay)
+				w.cond.Wait()
+				if w.closed {
+					return len(p) - len(remaining), io.ErrClosedPipe
+				}
+				if w.flushErr != nil {
+					return len(p) - len(remaining), w.flushErr
+				}
+			}
+		} else if w.timer == nil {
+			w.scheduleTimerLocked(w.nextPostDelayLocked(false))
+		}
+	}
+	return len(p), nil
+}
+
+func (w *PacketUpWriter) nextPostDelayLocked(full bool) time.Duration {
+	interval := time.Duration(w.scMinPostsInterval.Rand()) * time.Millisecond
+	if w.lastPost.IsZero() {
+		if full {
+			return 0
+		}
+		return interval
+	}
+	elapsed := time.Since(w.lastPost)
+	if elapsed >= interval {
+		return 0
+	}
+	return interval - elapsed
+}
+
+func (w *PacketUpWriter) scheduleTimerLocked(d time.Duration) {
+	if w.timer != nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.timer = time.AfterFunc(d, w.flush)
+}
+
+func (w *PacketUpWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	if w.flushErr != nil || w.closed || len(w.buf) == 0 || w.flushing {
+		w.cond.Broadcast()
+		return
+	}
+	w.flushLocked()
+}
+
+// flushLocked swaps buf with sendBuf, releases w.mu during RoundTrip, then
+// re-acquires w.mu and broadcasts to waiting Writers.
+func (w *PacketUpWriter) flushLocked() {
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	if len(w.buf) == 0 || w.flushErr != nil {
+		w.cond.Broadcast()
+		return
+	}
+	payload := w.buf
+	w.buf = w.sendBuf[:0]
+	w.sendBuf = nil
+	seq := w.seq
+	w.seq++
+	w.flushing = true
+	w.lastPost = time.Now()
+	w.mu.Unlock()
+
+	err := w.sendPacket(seq, payload)
+
+	w.mu.Lock()
+	w.sendBuf = payload[:0]
+	w.flushing = false
+	if err != nil && w.flushErr == nil {
+		w.flushErr = err
+	}
+	if len(w.buf) > 0 && w.flushErr == nil && !w.closed && w.timer == nil {
+		w.scheduleTimerLocked(w.nextPostDelayLocked(len(w.buf) >= w.scMaxEachPostBytes))
+	}
+	w.cond.Broadcast()
+}
+
+func (w *PacketUpWriter) sendPacket(seq uint64, data []byte) error {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+
+	req, err := http.NewRequestWithContext(w.ctx, w.cfg.method, w.cfg.requestBaseURL(), nil)
+	if err != nil {
+		return err
+	}
+	if err := w.cfg.FillPacketRequest(req, w.sessionID, strconv.FormatUint(seq, 10), data); err != nil {
+		return err
+	}
+	req.Host = w.cfg.Host
+
+	resp, err := w.transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscardRespBytes))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
+	}
+	return nil
+}
+
+func (w *PacketUpWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	pending := w.buf
+	w.buf = nil
+	alreadyErr := w.flushErr
+	w.cond.Broadcast()
+
+	if len(pending) > 0 && alreadyErr == nil {
+		deadline := time.Now().Add(time.Second)
+		stopWait := time.AfterFunc(time.Second, func() {
+			w.mu.Lock()
+			w.cond.Broadcast()
+			w.mu.Unlock()
+		})
+		for w.flushing && time.Now().Before(deadline) {
+			w.cond.Wait()
+		}
+		stopWait.Stop()
+		inFlight := w.flushing
+		seq := w.seq
+		w.seq++
+		finalErr := w.flushErr
+		w.mu.Unlock()
+
+		// Only send pending when any prior flush finished cleanly so sequence
+		// numbers stay strictly ordered on the wire.
+		if !inFlight && finalErr == nil {
+			rem := time.Until(deadline)
+			if rem > 0 {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = w.sendPacket(seq, pending)
+				}()
+				timer := time.NewTimer(rem)
+				select {
+				case <-done:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
+	} else {
+		w.mu.Unlock()
+	}
+
+	w.cancel()
+	if w.closeTransportOwn {
+		closeTransport(w.transport)
+	}
+	return nil
+}
+
+// Client manages XHTTP dialing, session ID generation, and optional XMUX reuse
+// pools for uplink and split downlink transports.
+type Client struct {
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	mode                  string
+	cfg                   *Config
+	scMaxEachPostBytes    Range
+	scMinPostsInterval    Range
+	generateSessionID     func() string
+	makeTransport         TransportMaker
+	makeDownloadTransport TransportMaker
+	uploadManager         *ReuseManager
+	downloadManager       *ReuseManager
+}
+
+// NewClient validates cfg and builds an XHTTP Client.
+func NewClient(cfg *Config, makeTransport, makeDownloadTransport TransportMaker, hasReality bool) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("xhttp: nil config")
+	}
+	if err := cfg.prepare(); err != nil {
+		return nil, err
+	}
+	if cfg.DownloadConfig != nil {
+		if err := cfg.DownloadConfig.prepare(); err != nil {
+			return nil, fmt.Errorf("xhttp download config: %w", err)
+		}
+	}
+	mode := cfg.EffectiveMode(hasReality)
+	switch mode {
+	case ModeStreamOne, ModeStreamUp, ModePacketUp:
+	default:
+		return nil, fmt.Errorf("xhttp: unsupported mode %q", mode)
+	}
+	if mode == ModeStreamOne && cfg.DownloadConfig != nil {
+		return nil, errors.New(`xhttp: mode "stream-one" cannot be used with downloadSettings`)
+	}
+	if cfg.DownloadConfig != nil && makeDownloadTransport == nil {
+		return nil, errors.New("xhttp: downloadSettings requires a download transport maker")
+	}
+	genSessionID, err := cfg.GetGenerateSessionID()
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		ctx:                   ctx,
+		cancel:                cancel,
+		mode:                  mode,
+		cfg:                   cfg,
+		scMaxEachPostBytes:    cfg.scMaxEachPostBytes,
+		scMinPostsInterval:    cfg.scMinPostsInterval,
+		generateSessionID:     genSessionID,
+		makeTransport:         makeTransport,
+		makeDownloadTransport: makeDownloadTransport,
+	}
+	if cfg.ReuseConfig != nil {
+		c.uploadManager, err = NewReuseManager(cfg.ReuseConfig, makeTransport)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		c.makeTransport = c.uploadManager.GetTransport
+	}
+	if cfg.DownloadConfig != nil && cfg.DownloadConfig.ReuseConfig != nil {
+		c.downloadManager, err = NewReuseManager(cfg.DownloadConfig.ReuseConfig, makeDownloadTransport)
+		if err != nil {
+			cancel()
+			_ = c.uploadManager.Close()
+			return nil, err
+		}
+		c.makeDownloadTransport = c.downloadManager.GetTransport
+	}
+	return c, nil
+}
+
+func (c *Client) Mode() string { return c.mode }
+
+func (c *Client) Close() error {
+	c.cancel()
+	var errs []error
+	if c.uploadManager != nil {
+		if err := c.uploadManager.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.downloadManager != nil {
+		if err := c.downloadManager.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Client) getTransports() (uploadRT, downloadRT http.RoundTripper) {
+	uploadRT = c.makeTransport()
+	if c.makeDownloadTransport != nil {
+		downloadRT = c.makeDownloadTransport()
+	} else {
+		downloadRT = onlyRoundTripper{uploadRT}
+	}
+	return uploadRT, downloadRT
+}
+
+func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
+	switch c.mode {
+	case ModeStreamOne:
+		return c.DialStreamOne(ctx)
+	case ModeStreamUp:
+		return c.DialStreamUp(ctx)
+	case ModePacketUp:
+		return c.DialPacketUp(ctx)
+	default:
+		return nil, fmt.Errorf("xhttp: unsupported mode %q", c.mode)
+	}
+}
+
+type gotConnSignal struct {
+	ch   chan bool
+	once sync.Once
+	conn *Conn
+}
+
+func newGotConnSignal(conn *Conn) *gotConnSignal {
+	return &gotConnSignal{
+		ch:   make(chan bool, 1),
+		conn: conn,
+	}
+}
+
+func (g *gotConnSignal) signal(ok bool, nc net.Conn) {
+	if nc != nil && g.conn != nil {
+		g.conn.setAddrs(nc.LocalAddr(), nc.RemoteAddr())
+	}
+	g.once.Do(func() {
+		g.ch <- ok
+	})
+}
+
+func (g *gotConnSignal) trace(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			g.signal(true, info.Conn)
+		},
+	})
+}
+
+func closeAfterWG(wg *sync.WaitGroup, rt http.RoundTripper) {
+	if rt == nil {
+		return
+	}
+	if _, shared := rt.(onlyRoundTripper); shared {
+		return
+	}
+	switch rt.(type) {
+	case *ReuseTransport, *h3TransportCloser:
+		closeTransport(rt)
+		return
+	}
+	go func() {
+		wg.Wait()
+		closeTransport(rt)
+	}()
+}
+
+func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+	uploadRT, _ := c.getTransports()
+	pr, pw := io.Pipe()
+	conn := &Conn{writer: pw}
+	sig := newGotConnSignal(conn)
+
+	reqCtx, reqCancel := context.WithCancel(c.ctx)
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, reqCancel)
+	}
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(sig.trace(reqCtx), c.cfg.method, c.cfg.requestBaseURL(), pr)
+	if err != nil {
+		reqCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		closeTransport(uploadRT)
+		return nil, err
+	}
+	req.Host = c.cfg.Host
+	if err := c.cfg.FillStreamRequest(req, ""); err != nil {
+		reqCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		closeTransport(uploadRT)
+		return nil, err
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	wrc := NewWaitReadCloser()
+	go func() {
+		defer wg.Done()
+		resp, rerr := uploadRT.RoundTrip(req)
+		if rerr != nil {
+			wrc.CloseWithError(rerr)
+			sig.signal(false, nil)
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
+			sig.signal(false, nil)
+			return
+		}
+		sig.signal(true, nil)
+		wrc.Set(resp.Body)
+	}()
+
+	if !<-sig.ch {
+		reqCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		closeAfterWG(&wg, uploadRT)
+		_, err = wrc.Read(nil)
+		return nil, err
+	}
+
+	conn.reader = wrc
+	conn.onClose = func() {
+		reqCancel()
+		_ = pr.Close()
+		closeAfterWG(&wg, uploadRT)
+	}
+	return conn, nil
+}
+
+func (c *Client) startDownload(ctx context.Context, downloadCfg *Config, downloadRT http.RoundTripper, sessionID string, conn *Conn, wg *sync.WaitGroup) (*WaitReadCloser, context.Context, context.CancelFunc, error) {
+	sig := newGotConnSignal(conn)
+	reqCtx, reqCancel := context.WithCancel(c.ctx)
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, reqCancel)
+	}
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+
+	downloadReq, err := http.NewRequestWithContext(sig.trace(reqCtx), http.MethodGet, downloadCfg.requestBaseURL(), nil)
+	if err != nil {
+		reqCancel()
+		return nil, nil, nil, err
+	}
+	if err := downloadCfg.FillDownloadRequest(downloadReq, sessionID); err != nil {
+		reqCancel()
+		return nil, nil, nil, err
+	}
+	downloadReq.Host = downloadCfg.Host
+
+	wg.Add(1)
+	wrc := NewWaitReadCloser()
+	go func() {
+		defer wg.Done()
+		resp, rerr := downloadRT.RoundTrip(downloadReq)
+		if rerr != nil {
+			wrc.CloseWithError(rerr)
+			sig.signal(false, nil)
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			wrc.CloseWithError(fmt.Errorf("xhttp %s download bad status: %s", c.mode, resp.Status))
+			sig.signal(false, nil)
+			return
+		}
+		sig.signal(true, nil)
+		wrc.Set(resp.Body)
+	}()
+
+	if !<-sig.ch {
+		reqCancel()
+		_, err = wrc.Read(nil)
+		return nil, nil, nil, err
+	}
+	return wrc, reqCtx, reqCancel, nil
+}
+
+func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+	uploadRT, downloadRT := c.getTransports()
+	downloadCfg := c.cfg
+	if c.cfg.DownloadConfig != nil {
+		downloadCfg = c.cfg.DownloadConfig
+	}
+	sessionID := c.generateSessionID()
+	pr, pw := io.Pipe()
+	conn := &Conn{writer: pw}
+
+	var wg sync.WaitGroup
+	wrc, reqCtx, reqCancel, err := c.startDownload(ctx, downloadCfg, downloadRT, sessionID, conn, &wg)
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		closeAfterWG(&wg, downloadRT)
+		closeTransport(uploadRT)
+		return nil, err
+	}
+
+	uploadReq, err := http.NewRequestWithContext(reqCtx, c.cfg.method, c.cfg.requestBaseURL(), pr)
+	if err != nil {
+		reqCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		_ = wrc.Close()
+		closeAfterWG(&wg, downloadRT)
+		closeTransport(uploadRT)
+		return nil, err
+	}
+	if err := c.cfg.FillStreamRequest(uploadReq, sessionID); err != nil {
+		reqCancel()
+		_ = pr.Close()
+		_ = pw.Close()
+		_ = wrc.Close()
+		closeAfterWG(&wg, downloadRT)
+		closeTransport(uploadRT)
+		return nil, err
+	}
+	uploadReq.Host = c.cfg.Host
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resp, rerr := uploadRT.RoundTrip(uploadReq)
+		if rerr != nil {
+			_ = pw.CloseWithError(rerr)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscardRespBytes))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+		}
+	}()
+
+	conn.reader = wrc
+	conn.onClose = func() {
+		reqCancel()
+		_ = pr.Close()
+		closeAfterWG(&wg, uploadRT)
+		closeAfterWG(&wg, downloadRT)
+	}
+	return conn, nil
+}
+
+func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+	uploadRT, downloadRT := c.getTransports()
+	downloadCfg := c.cfg
+	if c.cfg.DownloadConfig != nil {
+		downloadCfg = c.cfg.DownloadConfig
+	}
+	sessionID := c.generateSessionID()
+	conn := &Conn{}
+
+	var wg sync.WaitGroup
+	wrc, reqCtx, reqCancel, err := c.startDownload(ctx, downloadCfg, downloadRT, sessionID, conn, &wg)
+	if err != nil {
+		closeAfterWG(&wg, downloadRT)
+		closeTransport(uploadRT)
+		return nil, err
+	}
+
+	writerCtx, writerCancel := context.WithCancel(reqCtx)
+	separateUploadRT := c.makeDownloadTransport != nil
+	writer := newPacketUpWriter(
+		writerCtx,
+		writerCancel,
+		c.cfg,
+		c.scMaxEachPostBytes.Rand(),
+		c.scMinPostsInterval,
+		sessionID,
+		uploadRT,
+		separateUploadRT,
+	)
+	conn.writer = writer
+	conn.reader = wrc
+	conn.onClose = func() {
+		writerCancel()
+		reqCancel()
+		if !separateUploadRT {
+			closeAfterWG(&wg, uploadRT)
+		}
+		closeAfterWG(&wg, downloadRT)
+	}
+	return conn, nil
+}

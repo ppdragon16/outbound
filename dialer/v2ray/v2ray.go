@@ -25,6 +25,7 @@ import (
 	"github.com/daeuniverse/outbound/transport/smux"
 	"github.com/daeuniverse/outbound/transport/tls"
 	"github.com/daeuniverse/outbound/transport/ws"
+	"github.com/daeuniverse/outbound/transport/xhttp"
 )
 
 var vmessLegacyRe = regexp.MustCompile(`.*:(.+)@(.+):(\d+)`)
@@ -69,6 +70,8 @@ type V2Ray struct {
 	MuxMaxDialing       FlexibleInt    `json:"muxMaxDialing,omitempty"`
 	Smux                FlexibleBool   `json:"smux,omitempty"`
 	ECH                 ech.Options    `json:"ech,omitzero"`
+	Mode                string         `json:"mode,omitempty"`
+	Extra               string         `json:"extra,omitempty"`
 }
 
 func NewV2Ray(link string) (dialer.Dialer, *dialer.Property, error) {
@@ -312,6 +315,11 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if httpUpgradeDialer, ok := d.(*httpupgrade.Dialer); ok {
 			d = httpUpgradeDialer.UseFingerprintName(option.UtlsImitate)
 		}
+	case "xhttp", "splithttp":
+		d, err = s.buildXHTTPDialer(d, option, echOpts)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("%w: network: %v", dialer.UnexpectedFieldErr, s.Net)
 	}
@@ -431,10 +439,17 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		V:                   "2",
 		Protocol:            "vless",
 		ECH:                 echOpts,
+		Mode:                q.Get("mode"),
+		Extra:               q.Get("extra"),
 	}
 	data.parseMuxQuery(q)
 	if data.Net == "" {
 		data.Net = "tcp"
+	}
+	if isXHTTPNet(data.Net) && data.Extra != "" {
+		if _, err := xhttp.ParseExtraJSON(data.Extra); err != nil {
+			return nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, err)
+		}
 	}
 	// Share links are hand-written often enough that the transport name case
 	// cannot be trusted: "GRPC"/"MEEK" used to fall through and lose the
@@ -525,6 +540,8 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			MaxEarlyData:        FlexibleInt(maxED),
 			EarlyDataHeaderName: edHeader,
 			ECH:                 echOpts,
+			Mode:                q.Get("mode"),
+			Extra:               q.Get("extra"),
 		}
 		info.parseMuxQuery(q)
 		if info.Net == "websocket" {
@@ -539,6 +556,11 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			if _, echErr := ech.NewState(info.ECH); echErr != nil {
 				return nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, echErr)
 			}
+		}
+	}
+	if isXHTTPNet(info.Net) && info.Extra != "" {
+		if _, xErr := xhttp.ParseExtraJSON(info.Extra); xErr != nil {
+			return nil, fmt.Errorf("%w: %v", dialer.InvalidParameterErr, xErr)
 		}
 	}
 	// correct the wrong vmess as much as possible
@@ -564,6 +586,11 @@ func (s *V2Ray) ExportToURL() string {
 		case "websocket", "ws", "http", "h2", "httpupgrade":
 			common.SetValue(&query, "path", s.Path)
 			common.SetValue(&query, "host", s.Host)
+		case "xhttp", "splithttp":
+			common.SetValue(&query, "path", s.Path)
+			common.SetValue(&query, "host", s.Host)
+			common.SetValue(&query, "mode", s.Mode)
+			common.SetValue(&query, "extra", s.Extra)
 		case "mkcp", "kcp":
 			common.SetValue(&query, "headerType", s.Type)
 			common.SetValue(&query, "seed", s.Path)
@@ -672,4 +699,265 @@ func jsonStringField(data []byte, key string) string {
 	}
 	v, _ := m[key].(string)
 	return v
+}
+
+func isXHTTPNet(netName string) bool {
+	return strings.EqualFold(netName, "xhttp") || strings.EqualFold(netName, "splithttp")
+}
+
+func splitCSVTrim(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := parts[:0]
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOption, echOpts ech.Options) (netproxy.Dialer, error) {
+	if s.Flow != "" {
+		return nil, fmt.Errorf("xhttp is incompatible with flow: %s", s.Flow)
+	}
+	extra, err := xhttp.ParseExtraJSON(s.Extra)
+	if err != nil {
+		return nil, err
+	}
+
+	sni := s.SNI
+	if sni == "" {
+		sni = s.Host
+	}
+	primary := xhttp.EndpointConfig{
+		Address:       net.JoinHostPort(s.Add, string(s.Port)),
+		Host:          s.Host,
+		Path:          s.Path,
+		Security:      s.TLS,
+		SNI:           sni,
+		ALPN:          splitCSVTrim(s.Alpn),
+		AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+		Fingerprint:   s.Fingerprint,
+		PublicKey:     s.PublicKey,
+		ShortId:       s.ShortId,
+		SpiderX:       s.SpiderX,
+		ECH:           echOpts,
+	}
+
+	xCfg := &xhttp.Config{
+		Host: s.Host,
+		Path: s.Path,
+		Mode: s.Mode,
+	}
+	if extra != nil {
+		applyXHTTPExtra(xCfg, extra)
+		if extra.XMUX != nil {
+			primary.KeepAlivePeriod = time.Duration(extra.XMUX.HKeepAlivePeriod) * time.Second
+		}
+	}
+
+	dcfg := xhttp.DialerConfig{
+		Primary: primary,
+		Config:  xCfg,
+	}
+
+	if extra != nil && extra.DownloadSettings != nil {
+		ds := extra.DownloadSettings
+		if ds.Network != "" && !isXHTTPNet(ds.Network) {
+			return nil, fmt.Errorf("xhttp: unsupported downloadSettings network %q", ds.Network)
+		}
+		dlHost := s.Add
+		if ds.Address != "" {
+			dlHost = ds.Address
+		}
+		dlPort := string(s.Port)
+		if ds.Port > 0 {
+			dlPort = strconv.Itoa(ds.Port)
+		}
+		endpointChanged := (ds.Address != "" && ds.Address != s.Add) ||
+			(ds.Port > 0 && strconv.Itoa(ds.Port) != string(s.Port)) ||
+			(ds.Security != "" && !strings.EqualFold(ds.Security, s.TLS))
+
+		var dlEP xhttp.EndpointConfig
+		if endpointChanged {
+			// Do not leak primary's SNI, ECH, REALITY, AllowInsecure, or
+			// KeepAlivePeriod onto a distinct download endpoint.
+			dlEP = xhttp.EndpointConfig{
+				Address:  net.JoinHostPort(dlHost, dlPort),
+				Security: s.TLS,
+			}
+			if ds.Security != "" {
+				dlEP.Security = strings.ToLower(ds.Security)
+			}
+		} else {
+			dlEP = primary
+			dlEP.Address = net.JoinHostPort(dlHost, dlPort)
+			dlEP.KeepAlivePeriod = 0
+			if ds.Security != "" {
+				dlEP.Security = strings.ToLower(ds.Security)
+			}
+		}
+		if ts := ds.TLSSettings; ts != nil {
+			if ts.ServerName != "" {
+				dlEP.SNI = ts.ServerName
+			}
+			if len(ts.ALPN) > 0 {
+				dlEP.ALPN = ts.ALPN
+			}
+			if ts.Fingerprint != "" {
+				dlEP.Fingerprint = ts.Fingerprint
+			}
+			if ts.AllowInsecure {
+				dlEP.AllowInsecure = true
+			}
+			if ts.ECHConfigList != "" {
+				dlEP.ECH = dialer.ResolveECH(ech.Options{Enabled: true, Config: ts.ECHConfigList}, option)
+			}
+		}
+		if rs := ds.RealitySettings; rs != nil {
+			if rs.ServerName != "" {
+				dlEP.SNI = rs.ServerName
+			}
+			if rs.Fingerprint != "" {
+				dlEP.Fingerprint = rs.Fingerprint
+			}
+			if rs.PublicKey != "" {
+				dlEP.PublicKey = rs.PublicKey
+			}
+			if rs.ShortId != "" {
+				dlEP.ShortId = rs.ShortId
+			}
+			if rs.SpiderX != "" {
+				dlEP.SpiderX = rs.SpiderX
+			}
+		}
+
+		dlCfg := *xCfg
+		dlCfg.DownloadConfig = nil
+		dlCfg.ReuseConfig = nil
+		dlCfg.DefaultHeaders = nil
+		dlCfg.Scheme = ""
+		if endpointChanged {
+			dlCfg.Host = ""
+		}
+		if xs := ds.XHTTPSettings; xs != nil {
+			if xs.Host != "" {
+				dlCfg.Host = xs.Host
+				dlEP.Host = xs.Host
+			}
+			if xs.Path != "" {
+				dlCfg.Path = xs.Path
+				dlEP.Path = xs.Path
+			}
+			if len(xs.Headers) > 0 {
+				dlCfg.Headers = xs.Headers
+			}
+			if xs.NoGRPCHeader != nil {
+				dlCfg.NoGRPCHeader = *xs.NoGRPCHeader
+			}
+			if xs.XPaddingBytes != "" {
+				dlCfg.XPaddingBytes = string(xs.XPaddingBytes)
+			}
+			if xs.Extra != nil {
+				applyXHTTPExtra(&dlCfg, xs.Extra)
+				if xs.Extra.XMUX != nil {
+					dlEP.KeepAlivePeriod = time.Duration(xs.Extra.XMUX.HKeepAlivePeriod) * time.Second
+				}
+			}
+			if dlCfg.ReuseConfig == nil && xs.XMUX != nil {
+				dlCfg.ReuseConfig = xs.XMUX.ToReuseConfig()
+				dlEP.KeepAlivePeriod = time.Duration(xs.XMUX.HKeepAlivePeriod) * time.Second
+			}
+		}
+		if dlCfg.Host == "" {
+			if dlEP.SNI != "" {
+				dlCfg.Host = dlEP.SNI
+			} else {
+				dlCfg.Host = dlHost
+			}
+			if !strings.HasPrefix(dlCfg.Host, "[") && strings.Contains(dlCfg.Host, ":") {
+				dlCfg.Host = "[" + dlCfg.Host + "]"
+			}
+		}
+		xCfg.DownloadConfig = &dlCfg
+		dcfg.Download = &dlEP
+	}
+
+	return xhttp.NewDialer(parent, dcfg, option)
+}
+
+func applyXHTTPExtra(cfg *xhttp.Config, extra *xhttp.ExtraConfig) {
+	if len(extra.Headers) > 0 {
+		cfg.Headers = extra.Headers
+	}
+	if extra.NoGRPCHeader {
+		cfg.NoGRPCHeader = true
+	}
+	if extra.XPaddingBytes != "" {
+		cfg.XPaddingBytes = string(extra.XPaddingBytes)
+	}
+	if extra.XPaddingObfsMode {
+		cfg.XPaddingObfsMode = true
+	}
+	if extra.XPaddingKey != "" {
+		cfg.XPaddingKey = extra.XPaddingKey
+	}
+	if extra.XPaddingHeader != "" {
+		cfg.XPaddingHeader = extra.XPaddingHeader
+	}
+	if extra.XPaddingPlacement != "" {
+		cfg.XPaddingPlacement = extra.XPaddingPlacement
+	}
+	if extra.XPaddingMethod != "" {
+		cfg.XPaddingMethod = extra.XPaddingMethod
+	}
+	if extra.UplinkHTTPMethod != "" {
+		cfg.UplinkHTTPMethod = extra.UplinkHTTPMethod
+	}
+	if extra.SessionIDPlacement != "" {
+		cfg.SessionPlacement = extra.SessionIDPlacement
+	} else if extra.SessionPlacement != "" {
+		cfg.SessionPlacement = extra.SessionPlacement
+	}
+	if extra.SessionIDKey != "" {
+		cfg.SessionKey = extra.SessionIDKey
+	} else if extra.SessionKey != "" {
+		cfg.SessionKey = extra.SessionKey
+	}
+	if extra.SessionIDTable != "" {
+		cfg.SessionTable = extra.SessionIDTable
+	}
+	if extra.SessionIDLength != "" {
+		cfg.SessionLength = string(extra.SessionIDLength)
+	}
+	if extra.SeqPlacement != "" {
+		cfg.SeqPlacement = extra.SeqPlacement
+	}
+	if extra.SeqKey != "" {
+		cfg.SeqKey = extra.SeqKey
+	}
+	if extra.UplinkDataPlacement != "" {
+		cfg.UplinkDataPlacement = extra.UplinkDataPlacement
+	}
+	if extra.UplinkDataKey != "" {
+		cfg.UplinkDataKey = extra.UplinkDataKey
+	}
+	if extra.UplinkChunkSize != "" {
+		cfg.UplinkChunkSize = string(extra.UplinkChunkSize)
+	}
+	if extra.ScMaxEachPostBytes != "" {
+		cfg.ScMaxEachPostBytes = string(extra.ScMaxEachPostBytes)
+	}
+	if extra.ScMinPostsIntervalMs != "" {
+		cfg.ScMinPostsIntervalMs = string(extra.ScMinPostsIntervalMs)
+	}
+	if extra.XMUX != nil {
+		cfg.ReuseConfig = extra.XMUX.ToReuseConfig()
+	}
 }
