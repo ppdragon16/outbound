@@ -184,45 +184,18 @@ func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.U
 		// rolls a TLS 1.2-only ClientHello.
 		id = PinRandomizedTLS13(id)
 	}
-	if spec, specErr := utls.UTLSIdToSpec(id); specErr == nil {
-		if needALPN {
-			spec.Extensions = EnsureALPNExtension(spec.Extensions, cfg.NextProtos)
-		}
-		if needECH {
-			spec.Extensions = ensureECHExtension(spec.Extensions)
-		}
-		uConn := utls.UClient(conn, cfg, utls.HelloCustom)
-		if err := uConn.ApplyPreset(&spec); err != nil {
-			_ = uConn.Close()
-			return nil, err
-		}
-		return uConn, nil
-	}
-	// Fallback for ClientHelloIDs that UTLSIdToSpec does not expand (e.g.
-	// HelloGolang): build the state first with ECH cleared so
-	// BuildHandshakeState does not fail on a missing ECH slot, then inject
-	// BoringGREASEECH and marshal with real ECH.
-	var savedECH []byte
-	if needECH {
-		savedECH = cfg.EncryptedClientHelloConfigList
-		cfg.EncryptedClientHelloConfigList = nil
-	}
-	uConn := utls.UClient(conn, cfg, id)
-	if err := uConn.BuildHandshakeState(); err != nil {
-		if needECH {
-			cfg.EncryptedClientHelloConfigList = savedECH
-		}
-		_ = uConn.Close()
-		return nil, err
+	spec, specErr := utls.UTLSIdToSpec(id)
+	if specErr != nil {
+		return nil, specErr
 	}
 	if needALPN {
-		uConn.Extensions = EnsureALPNExtension(uConn.Extensions, cfg.NextProtos)
+		spec.Extensions = EnsureALPNExtension(spec.Extensions, cfg.NextProtos)
 	}
 	if needECH {
-		cfg.EncryptedClientHelloConfigList = savedECH
-		uConn.Extensions = ensureECHExtension(uConn.Extensions)
+		spec.Extensions = ensureECHExtension(spec.Extensions)
 	}
-	if err := uConn.MarshalClientHello(); err != nil {
+	uConn := utls.UClient(conn, cfg, utls.HelloCustom)
+	if err := uConn.ApplyPreset(&spec); err != nil {
 		_ = uConn.Close()
 		return nil, err
 	}

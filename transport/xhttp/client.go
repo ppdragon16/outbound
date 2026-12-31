@@ -282,6 +282,9 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 			if w.flushErr != nil {
 				return len(p) - len(remaining), w.flushErr
 			}
+			if len(w.buf) < w.scMaxEachPostBytes {
+				continue
+			}
 			if delay := w.nextPostDelayLocked(true); delay <= 0 {
 				w.flushLocked()
 				if w.closed || w.aborted {
@@ -341,7 +344,7 @@ func (w *PacketUpWriter) scheduleTimerLocked(d time.Duration) {
 func (w *PacketUpWriter) onFlushTimer() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.timerArmed || w.closed {
+	if !w.timerArmed || w.closed || w.aborted {
 		return
 	}
 	if rem := time.Until(w.timerTarget); rem > 0 {
@@ -388,7 +391,7 @@ func (w *PacketUpWriter) flushLocked() {
 	if err != nil && w.flushErr == nil {
 		w.flushErr = err
 	}
-	if len(w.buf) > 0 && w.flushErr == nil && !w.closed && !w.timerArmed {
+	if len(w.buf) > 0 && w.flushErr == nil && !w.closed && !w.aborted && !w.timerArmed {
 		w.scheduleTimerLocked(w.nextPostDelayLocked(len(w.buf) >= w.scMaxEachPostBytes))
 	}
 	w.cond.Broadcast()
@@ -462,7 +465,7 @@ func (w *PacketUpWriter) Close() error {
 	alreadyErr := w.flushErr
 	w.cond.Broadcast()
 
-	if (len(pending) > 0 || w.flushing) && alreadyErr == nil && w.ctx.Err() == nil {
+	if (len(pending) > 0 || w.flushing) && alreadyErr == nil && !w.aborted && w.ctx.Err() == nil {
 		deadline := time.Now().Add(time.Second)
 		if w.flushing {
 			stopWait := time.AfterFunc(time.Second, func() {
@@ -470,7 +473,7 @@ func (w *PacketUpWriter) Close() error {
 				w.cond.Broadcast()
 				w.mu.Unlock()
 			})
-			for w.flushing && time.Now().Before(deadline) {
+			for w.flushing && !w.aborted && time.Now().Before(deadline) {
 				w.cond.Wait()
 			}
 			stopWait.Stop()
@@ -674,11 +677,12 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 
 	reqCtx, reqCancel := context.WithCancel(c.ctx)
 	var stop func() bool
+	var stopped bool
 	if ctx.Done() != nil {
 		stop = context.AfterFunc(ctx, reqCancel)
 	}
 	defer func() {
-		if stop != nil {
+		if stop != nil && !stopped {
 			stop()
 		}
 	}()
@@ -734,6 +738,17 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		_, err = wrc.Read(nil)
 		return nil, err
 	}
+	if stop != nil {
+		ok := stop()
+		stopped = true
+		if !ok {
+			reqCancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			closeAfterWG(&wg, uploadRT)
+			return nil, ctx.Err()
+		}
+	}
 
 	conn.reader = wrc
 	conn.onClose = func() {
@@ -748,11 +763,12 @@ func (c *Client) startDownload(ctx context.Context, downloadCfg *Config, downloa
 	sig := newGotConnSignal(conn)
 	reqCtx, reqCancel := context.WithCancel(c.ctx)
 	var stop func() bool
+	var stopped bool
 	if ctx.Done() != nil {
 		stop = context.AfterFunc(ctx, reqCancel)
 	}
 	defer func() {
-		if stop != nil {
+		if stop != nil && !stopped {
 			stop()
 		}
 	}()
@@ -794,6 +810,15 @@ func (c *Client) startDownload(ctx context.Context, downloadCfg *Config, downloa
 		reqCancel()
 		_, err = wrc.Read(nil)
 		return nil, nil, nil, err
+	}
+	if stop != nil {
+		ok := stop()
+		stopped = true
+		if !ok {
+			reqCancel()
+			_ = wrc.Close()
+			return nil, nil, nil, ctx.Err()
+		}
 	}
 	return wrc, reqCtx, reqCancel, nil
 }
@@ -846,13 +871,13 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		defer wg.Done()
 		resp, rerr := uploadRT.RoundTrip(uploadReq)
 		if rerr != nil {
-			_ = pw.CloseWithError(rerr)
+			_ = pr.CloseWithError(rerr)
 			return
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscardRespBytes))
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+			_ = pr.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
 		}
 	}()
 
@@ -898,6 +923,10 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	conn.onClose = func() {
 		writer.mu.Lock()
 		writer.aborted = true
+		writer.timerArmed = false
+		if writer.timer != nil {
+			writer.timer.Stop()
+		}
 		writer.cond.Broadcast()
 		writer.mu.Unlock()
 		writerCancel()

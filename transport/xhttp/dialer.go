@@ -296,9 +296,17 @@ func endpointHost(ep EndpointConfig) string {
 }
 
 func buildXHTTPClient(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.ExtraOption) (*Client, error) {
-	if cfg.Config == nil {
-		cfg.Config = &Config{}
+	var localCfg Config
+	if cfg.Config != nil {
+		localCfg = *cfg.Config
+		localCfg.prepared = false
+		if localCfg.DownloadConfig != nil {
+			dl := *localCfg.DownloadConfig
+			dl.prepared = false
+			localCfg.DownloadConfig = &dl
+		}
 	}
+	cfg.Config = &localCfg
 	primaryMaker, hasReality, err := buildEndpointTransportMaker(parentDialer, cfg.Primary, option)
 	if err != nil {
 		return nil, err

@@ -1293,3 +1293,121 @@ type closeTrackRT struct {
 
 func (c *closeTrackRT) RoundTrip(r *http.Request) (*http.Response, error) { return c.rt.RoundTrip(r) }
 func (c *closeTrackRT) Close() error                                       { c.onClose(); return nil }
+
+func TestDialStreamUpSurfacesUploadError(t *testing.T) {
+	uploadErr := errors.New("upload boom")
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			pr, pw := io.Pipe()
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				_ = pw.Close()
+			}()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       pr,
+				Header:     make(http.Header),
+			}, nil
+		}
+		return nil, uploadErr
+	})
+	cl, err := NewClient(&Config{Host: "example.com", Path: "/su", Mode: ModeStreamUp}, func() http.RoundTripper {
+		return rt
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	conn, err := cl.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Retry briefly while the upload goroutine runs RoundTrip.
+	deadline := time.Now().Add(time.Second)
+	var werr error
+	for time.Now().Before(deadline) {
+		_, werr = conn.Write([]byte("x"))
+		if werr != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !errors.Is(werr, uploadErr) {
+		t.Fatalf("StreamUp Write err = %v, want %v (must not swallow into io.ErrClosedPipe)", werr, uploadErr)
+	}
+}
+
+func TestDialerDisconnectConnectNoConfigRace(t *testing.T) {
+	sharedCfg := &Config{
+		Host: "example.com",
+		Path: "/x",
+		Mode: ModePacketUp,
+		DownloadConfig: &Config{
+			Host: "dl.example.com",
+			Path: "/dl",
+		},
+	}
+	d, err := NewDialer(directTestDialer{}, DialerConfig{
+		Primary:  EndpointConfig{Address: "example.com:443", Security: "tls"},
+		Download: &EndpointConfig{Address: "dl.example.com:443", Security: "tls"},
+		Config:   sharedCfg,
+	}, &dialer.ExtraOption{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_ = d.Disconnect()
+				_ = d.Connect()
+			}
+		}()
+	}
+	wg.Wait()
+	if sharedCfg.Scheme != "" || sharedCfg.prepared {
+		t.Fatalf("buildXHTTPClient mutated caller Config: scheme=%q prepared=%v", sharedCfg.Scheme, sharedCfg.prepared)
+	}
+}
+
+func TestPacketUpWriterCloseExitsPromptlyOnAbort(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+		}, nil
+	})
+	cfg := &Config{Host: "example.com", Path: "/pu", Mode: ModePacketUp}
+	if err := cfg.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{}, "sid", rt)
+	// Mark flushing in progress without cancelling ctx, then abort while Close waits.
+	w.mu.Lock()
+	w.flushing = true
+	w.buf = append(w.buf, 'z')
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = w.Close()
+	}()
+	time.Sleep(20 * time.Millisecond)
+	w.mu.Lock()
+	w.aborted = true
+	w.cond.Broadcast()
+	w.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("PacketUpWriter.Close did not exit promptly after abort")
+	}
+}

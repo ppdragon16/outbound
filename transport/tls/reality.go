@@ -496,20 +496,23 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		appliedCustom := false
 		needCustom := (!hybridHello && x.hasHybridKeyShare) || len(x.alpn) > 0
 		if needCustom {
-			if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
-				if !hybridHello {
-					stripHybridKeyShareExtensions(spec.Extensions)
-				}
-				if len(x.alpn) > 0 {
-					spec.Extensions = EnsureALPNExtension(spec.Extensions, x.alpn)
-				}
-				uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, utls.HelloCustom)
-				if err = uConn.ApplyPreset(&spec); err != nil {
-					_ = uConn.Close()
-					return nil, err
-				}
-				appliedCustom = true
+			spec, specErr := utls.UTLSIdToSpec(*x.fingerprint)
+			if specErr != nil {
+				_ = uConn.wrap.Close()
+				return nil, specErr
 			}
+			if !hybridHello {
+				stripHybridKeyShareExtensions(spec.Extensions)
+			}
+			if len(x.alpn) > 0 {
+				spec.Extensions = EnsureALPNExtension(spec.Extensions, x.alpn)
+			}
+			uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, utls.HelloCustom)
+			if err = uConn.ApplyPreset(&spec); err != nil {
+				_ = uConn.Close()
+				return nil, err
+			}
+			appliedCustom = true
 		}
 		if !appliedCustom {
 			uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, *x.fingerprint)
@@ -521,23 +524,6 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				return nil, err
 			}
 			hello := uConn.HandshakeState.Hello
-			if !appliedCustom {
-				rebuilt := false
-				if !hybridHello && stripHybridKeyShareExtensions(uConn.Extensions) {
-					rebuilt = true
-				}
-				if len(x.alpn) > 0 {
-					uConn.Extensions = EnsureALPNExtension(uConn.Extensions, x.alpn)
-					rebuilt = true
-				}
-				if rebuilt {
-					if err = uConn.BuildHandshakeState(); err != nil {
-						_ = uConn.Close()
-						return nil, err
-					}
-					hello = uConn.HandshakeState.Hello
-				}
-			}
 			if len(hello.Raw) < 39+32 {
 				_ = uConn.Close()
 				return nil, fmt.Errorf("REALITY: ClientHello too short (%d bytes)", len(hello.Raw))
@@ -597,7 +583,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 			// payload. Retry once with the other ClientHello shape, because the
 			// shape is what differs between server generations, then give up and
 			// act as cover traffic.
-			if !retryHybrid && x.hasHybridKeyShare && (hybridHello || time.Now().Unix() >= x.pqRetryAfter.Load()) {
+			if !retryHybrid && x.hasHybridKeyShare && time.Now().Unix() >= x.pqRetryAfter.Load() {
 				retryHybrid = true
 				hybridHello = !hybridHello
 				// Close through the uTLS conn, not just the underlay: the
@@ -608,7 +594,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				// old one from leaking.
 				goto retryHandshake
 			}
-			x.pqRetryAfter.Store(time.Now().Add(realityBothShapesBackoff).Unix())
+			if retryHybrid {
+				x.pqRetryAfter.Store(time.Now().Add(realityBothShapesBackoff).Unix())
+			}
 			// Trigger spider.
 			go func() {
 				// This goroutine lives as long as the process and nothing else
