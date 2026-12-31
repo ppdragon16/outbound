@@ -431,13 +431,6 @@ func CreatPadding(paddingLens, paddingGaps [][3]int) (length int, lens []int, ga
 	return
 }
 
-func max[T ~int | ~uint | ~int64 | ~uint64 | ~int32 | ~uint32 | ~int16 | ~uint16 | ~int8 | ~uint8](a, b T) T {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func randBetween(from int64, to int64) int64 {
 	if from == to {
 		return from

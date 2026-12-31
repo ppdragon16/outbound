@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+
+	"github.com/daeuniverse/outbound/common"
 )
 
 // SOCKS auth type
@@ -162,27 +164,6 @@ func ParseAddr(s string) (Addr, error) {
 	return Addr(buf), nil
 }
 
-// couldBeIP reports whether s could be a valid IPv4 or IPv6 literal so callers
-// can skip netip.ParseAddr (and its boxed parseAddrError allocation) on normal
-// domain names.
-func couldBeIP(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] == ':' {
-			return true
-		}
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c < '0' || c > '9') && c != '.' {
-			return false
-		}
-	}
-	return true
-}
-
 // AppendParseAddr parses the address in string s, and append bytes to the given buffer.
 func AppendParseAddr(s string, buf []byte) ([]byte, error) {
 	host, port, err := net.SplitHostPort(s)
@@ -199,7 +180,7 @@ func AppendParseAddr(s string, buf []byte) ([]byte, error) {
 	}
 
 	// Parse ip addr.
-	if couldBeIP(host) {
+	if common.CouldBeIP(host) {
 		if addr, err := netip.ParseAddr(host); err == nil {
 			addr = addr.Unmap()
 			if addr.Is4() {

@@ -152,8 +152,10 @@ func (d *directDialer) DialContext(ctx context.Context, network, addr string) (c
 	}
 
 	// If the host is already an IP, dial directly — no DNS needed.
-	if _, err := netip.ParseAddr(host); err == nil {
-		return d.dialer.DialContext(ctx, network, addr)
+	if common.CouldBeIP(host) {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return d.dialer.DialContext(ctx, network, addr)
+		}
 	}
 
 	return d.dialDomain(ctx, network, addr)

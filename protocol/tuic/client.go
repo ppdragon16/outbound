@@ -623,8 +623,10 @@ func (t *clientImpl) ListenPacketWithDialer(ctx context.Context, metadata *proto
 	var targetAddrPort netip.AddrPort
 	if metadata.CachedAddr.IsValid() {
 		targetAddrPort = netip.AddrPortFrom(metadata.CachedAddr.Unmap(), metadata.Port)
-	} else if ap, perr := netip.ParseAddr(metadata.Hostname); perr == nil {
-		targetAddrPort = netip.AddrPortFrom(ap.Unmap(), metadata.Port)
+	} else if metadata.Type != protocol.MetadataTypeDomain && common.CouldBeIP(metadata.Hostname) {
+		if ap, perr := netip.ParseAddr(metadata.Hostname); perr == nil {
+			targetAddrPort = netip.AddrPortFrom(ap.Unmap(), metadata.Port)
+		}
 	}
 	pc := &quicStreamPacketConn{
 		targetAddrPort:        targetAddrPort,

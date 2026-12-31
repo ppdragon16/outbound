@@ -82,8 +82,10 @@ func resolveIPAddrsWithTimeout(ctx context.Context, address string) ([]net.IPAdd
 		// No port to strip (mirrors common.ResolveIPAddrs).
 		host = address
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return []net.IPAddr{{IP: net.IP(addr.AsSlice()), Zone: addr.Zone()}}, nil
+	if common.CouldBeIP(host) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return []net.IPAddr{{IP: net.IP(addr.AsSlice()), Zone: addr.Zone()}}, nil
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, resolveAddrTimeout)

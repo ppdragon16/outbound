@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -42,8 +43,10 @@ func (c *PacketConn) Write(b []byte) (int, error) {
 	if c.Conn.Metadata.CachedAddr.IsValid() {
 		return c.WriteToAddrPort(b, netip.AddrPortFrom(c.Conn.Metadata.CachedAddr, c.Conn.Metadata.Port))
 	}
-	if ip, err := netip.ParseAddr(c.Conn.Metadata.Hostname); err == nil {
-		return c.WriteToAddrPort(b, netip.AddrPortFrom(ip, c.Conn.Metadata.Port))
+	if c.Conn.Metadata.Type != protocol.MetadataTypeDomain && common.CouldBeIP(c.Conn.Metadata.Hostname) {
+		if ip, err := netip.ParseAddr(c.Conn.Metadata.Hostname); err == nil {
+			return c.WriteToAddrPort(b, netip.AddrPortFrom(ip, c.Conn.Metadata.Port))
+		}
 	}
 	if c.Conn.Metadata.Hostname == "" {
 		return 0, errors.New("juicity: invalid destination address")

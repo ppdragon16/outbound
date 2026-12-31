@@ -92,71 +92,21 @@ func buildPacketBuf(connId, pktId uint16, fragTotal, fragId uint8, data []byte, 
 // path reuses one buffer per association instead of a shared-pool round
 // trip per datagram.
 func writePacketBufInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, data []byte, addr netip.AddrPort) []byte {
-	var addrType byte
-	var ip4 [4]byte
-	var ip6 [16]byte
-	var addrRaw []byte
-	ip := addr.Addr().Unmap()
-	if ip.Is4() {
-		addrType = AtypIPv4
-		ip4 = ip.As4()
-		addrRaw = ip4[:]
-	} else {
-		addrType = AtypIPv6
-		ip6 = ip.As16()
-		addrRaw = ip6[:]
-	}
-	off := 0
-	buf[off] = Ver5
-	off++
-	buf[off] = byte(PacketType)
-	off++
-	binary.BigEndian.PutUint16(buf[off:], connId)
-	off += 2
-	binary.BigEndian.PutUint16(buf[off:], pktId)
-	off += 2
-	buf[off] = fragTotal
-	off++
-	buf[off] = fragId
-	off++
-	binary.BigEndian.PutUint16(buf[off:], uint16(len(data)))
-	off += 2
-	buf[off] = addrType
-	off++
-	copy(buf[off:], addrRaw)
-	off += len(addrRaw)
-	binary.BigEndian.PutUint16(buf[off:], addr.Port())
-	off += 2
-	off += copy(buf[off:], data)
+	hdr := writePacketHeaderInto(buf, connId, pktId, fragTotal, fragId, uint16(len(data)), addr)
+	n := copy(buf[len(hdr):], data)
 	// The returned slice must include the payload: sing-quic's decoder
 	// rejects any datagram whose remaining bytes after the address differ
 	// from the declared dataLength (io.ErrUnexpectedEOF), and the server
 	// turns that into CloseWithError(0, "").
-	return buf[:off]
+	return buf[:len(hdr)+n]
 }
 
 // writePacketBufAddrNoneInto writes a tuic packet without address (ATYP_NONE)
 // into dst (must have len >= 11 + len(data)) and returns the populated subslice.
 func writePacketBufAddrNoneInto(buf []byte, connId, pktId uint16, fragTotal, fragId uint8, data []byte) []byte {
-	off := 0
-	buf[off] = Ver5
-	off++
-	buf[off] = byte(PacketType)
-	off++
-	binary.BigEndian.PutUint16(buf[off:], connId)
-	off += 2
-	binary.BigEndian.PutUint16(buf[off:], pktId)
-	off += 2
-	buf[off] = fragTotal
-	off++
-	buf[off] = fragId
-	off++
-	binary.BigEndian.PutUint16(buf[off:], uint16(len(data)))
-	off += 2
-	buf[off] = AtypNone
-	off++
-	off += copy(buf[off:], data)
-	return buf[:off]
+	hdr := writePacketHeaderAddrNoneInto(buf, connId, pktId, fragTotal, fragId, uint16(len(data)))
+	n := copy(buf[len(hdr):], data)
+	return buf[:len(hdr)+n]
 }
 
 // buildPacketBufAddrNone builds a tuic packet without address (ATYP_NONE).

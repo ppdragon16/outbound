@@ -119,10 +119,17 @@ func ParseMetadata(tgt string) (mdata Metadata, err error) {
 	if err != nil {
 		return mdata, fmt.Errorf("failed to parse port: %w", err)
 	}
-	tgtIP, err := netip.ParseAddr(host)
-	var typ MetadataType
-	var cachedAddr netip.Addr
-	if err != nil {
+	var (
+		tgtIP      netip.Addr
+		typ        MetadataType
+		cachedAddr netip.Addr
+	)
+	if common.CouldBeIP(host) {
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			tgtIP = ip
+		}
+	}
+	if !tgtIP.IsValid() {
 		if len(host) == 0 || len(host) > 255 {
 			return mdata, fmt.Errorf("invalid domain name length: %d", len(host))
 		}

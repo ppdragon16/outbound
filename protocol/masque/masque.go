@@ -528,8 +528,8 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			}
 			return &tcpConn{
 				RequestStream: str,
-				localAddr:     &net.TCPAddr{},
-				remoteAddr:    &net.TCPAddr{},
+				localAddr:     emptyTCPAddr,
+				remoteAddr:    emptyTCPAddr,
 				cli:           c,
 			}, nil
 		}
@@ -545,11 +545,16 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	}
 	return &tcpConn{
 		RequestStream:     str,
-		localAddr:         &net.TCPAddr{},
-		remoteAddr:        &net.TCPAddr{},
+		localAddr:         emptyTCPAddr,
+		remoteAddr:        emptyTCPAddr,
 		responseValidated: true,
 	}, nil
 }
+
+var (
+	emptyTCPAddr = &net.TCPAddr{}
+	emptyUDPAddr = &net.UDPAddr{}
+)
 
 // ListenPacket creates a UDP packet conn whose datagrams travel over
 // per-target CONNECT-UDP streams on the shared H3 connection.

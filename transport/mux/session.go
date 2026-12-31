@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -189,8 +191,13 @@ func (s *session) run() {
 
 // openStream sends a SessionStatusNew frame and returns a new stream.
 func (s *session) openStream(network string, host string, port int) (*stream, error) {
-	ip := net.ParseIP(host)
-	if ip == nil && len(host) > 255 {
+	isIP := false
+	if common.CouldBeIP(host) {
+		if _, err := netip.ParseAddr(host); err == nil {
+			isIP = true
+		}
+	}
+	if !isIP && len(host) > 255 {
 		return nil, fmt.Errorf("mux: domain name too long: %d", len(host))
 	}
 	s.cancelIdleTimer()

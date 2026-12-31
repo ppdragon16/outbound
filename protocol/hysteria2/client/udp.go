@@ -449,7 +449,8 @@ drained:
 }
 
 func (u *udpConn) SetDeadline(t time.Time) error {
-	return oops.Join(u.SetReadDeadline(t), u.SetWriteDeadline(t))
+	u.readDeadline.Set(t)
+	return nil
 }
 
 func (u *udpConn) SetReadDeadline(t time.Time) error {

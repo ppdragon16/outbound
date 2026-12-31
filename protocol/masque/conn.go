@@ -540,7 +540,7 @@ func (pc *packetConn) dropFlow(flow *udpFlow) {
 	}
 }
 
-func (pc *packetConn) LocalAddr() net.Addr { return &net.UDPAddr{} }
+func (pc *packetConn) LocalAddr() net.Addr { return emptyUDPAddr }
 
 func (pc *packetConn) SetDeadline(t time.Time) error {
 	pc.SetReadDeadline(t)
