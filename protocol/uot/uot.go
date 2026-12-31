@@ -96,7 +96,7 @@ func encodeRequestHeader(dst []byte, isConnect bool, dest string) int {
 		dst[0] = isConnByte
 		return 1 + putZeroSocksAddr(dst[1:])
 	}
-	info, err := socks5.AddressFromString(dest)
+	info, err := socks5.ParseAddressInfo(dest)
 	if err != nil {
 		dst[0] = isConnByte
 		return 1 + putZeroSocksAddr(dst[1:])
@@ -144,8 +144,9 @@ type Conn struct {
 	writeBroken    bool
 	writeErr       error
 
-	readMu      sync.Mutex
-	readDestAP  netip.AddrPort // guarded by readMu; caches resolved domain dest for connected reads
+	readMu        sync.Mutex
+	readDestAP    netip.AddrPort // guarded by readMu; caches resolved domain dest for connected reads
+	readDestTried bool           // guarded by readMu; avoids repeated DNS stalls on unresolvable dest
 	readScratch [28]byte       // embedded to avoid per-packet stack escape through io.ReadFull
 	reader      *iout.AdaptiveReader
 	readClosed  atomic.Bool
@@ -195,7 +196,7 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
-	n, _, err := c.ReadFromAddrPort(p)
+	n, _, err := c.readFromAddrPort(p, false)
 	return n, err
 }
 
@@ -203,7 +204,7 @@ func (c *Conn) resolveDest() (netip.AddrPort, error) {
 	if c.destAP.IsValid() {
 		return c.destAP, nil
 	}
-	info, err := socks5.AddressFromString(c.dest)
+	info, err := socks5.ParseAddressInfo(c.dest)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
@@ -245,6 +246,10 @@ func (c *Conn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	return c.readFromAddrPort(p, true)
+}
+
+func (c *Conn) readFromAddrPort(p []byte, needAddr bool) (int, netip.AddrPort, error) {
 	c.readMu.Lock()
 	defer func() {
 		if c.readClosed.Load() && c.reader != nil {
@@ -267,7 +272,8 @@ func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 	var mapErr error
 	if c.isConnect {
 		ap = c.readDestAP
-		if !ap.IsValid() && c.dest != "" {
+		if needAddr && !ap.IsValid() && !c.readDestTried && c.dest != "" {
+			c.readDestTried = true
 			if resolved, err := c.resolveDest(); err == nil {
 				ap = resolved
 				c.readDestAP = resolved

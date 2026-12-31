@@ -73,9 +73,6 @@ func (c *Conn) readPacketAddrLocked(p []byte) (int, netip.AddrPort, error) {
 		}
 		return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
 	}
-	if ap.Addr().Is4In6() {
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	}
 	payloadLen := frameLen - addrLen
 	if len(p) < payloadLen {
 		if _, derr := io.CopyN(io.Discard, r, int64(payloadLen)); derr != nil {

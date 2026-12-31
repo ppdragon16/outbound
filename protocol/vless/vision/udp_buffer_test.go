@@ -119,3 +119,26 @@ func TestReadFromDrainsOversizedPayload(t *testing.T) {
 		t.Fatalf("second addr = %v, want %v", gotAddr, addr)
 	}
 }
+
+func TestXUDPKeepFrameReusesLastAddrUnmapped(t *testing.T) {
+	mapped := netip.MustParseAddrPort("[::ffff:203.0.113.10]:53")
+	want := netip.MustParseAddrPort("203.0.113.10:53")
+	first := frameVisionUDPDatagram(t, mapped, []byte("ONE"))
+	// Second frame: Keep (0x02) with frameLength == 4 (no address bytes).
+	second := []byte{
+		0x00, 0x04, // frameLength = 4
+		0x00, 0x00, 0x02, 0x01, // Keep + OptionData
+		0x00, 0x03, // payload length = 3
+		'T', 'W', 'O',
+	}
+	pc, _ := newVisionPacketConn(append(first, second...))
+	buf := make([]byte, 64)
+	n1, ap1, err := pc.ReadFromAddrPort(buf)
+	if err != nil || string(buf[:n1]) != "ONE" || ap1 != want {
+		t.Fatalf("first read: n=%d ap=%v err=%v, want ONE %v", n1, ap1, err, want)
+	}
+	n2, ap2, err := pc.ReadFromAddrPort(buf)
+	if err != nil || string(buf[:n2]) != "TWO" || ap2 != want {
+		t.Fatalf("second read: n=%d ap=%v err=%v, want TWO %v", n2, ap2, err, want)
+	}
+}

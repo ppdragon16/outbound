@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/pool"
 	"golang.org/x/sys/cpu"
 	"lukechampine.com/blake3"
 )
@@ -97,16 +98,23 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 	}
 	var (
 		clientHello   []byte
+		helloOwned    bool
 		paddingLength int
 		paddingLens   []int
 		paddingGaps   []time.Duration
 	)
 	if use0RTT {
-		clientHello = make([]byte, ivAndRealysLength+18+32)
+		clientHello = pool.GetBuffer(ivAndRealysLength + 18 + 32)
 	} else {
 		paddingLength, paddingLens, paddingGaps = CreatPadding(i.PaddingLens, i.PaddingGaps)
-		clientHello = make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+		clientHello = pool.GetBuffer(ivAndRealysLength + pfsKeyExchangeLength + paddingLength)
 	}
+	helloOwned = true
+	defer func() {
+		if helloOwned && clientHello != nil {
+			pool.PutBuffer(clientHello)
+		}
+	}()
 
 	iv := clientHello[:16]
 	crand.Read(iv)
@@ -145,15 +153,24 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 	}
 	nfsAEAD := NewAEAD(iv, nfsKey, c.UseAES)
 
+	var lenBuf [2]byte
 	if i.Seconds > 0 {
 		i.RWLock.RLock()
 		if time.Now().Before(i.Expire) {
 			c.Client = i
-			c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
-			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
+			if len(i.PfsKey)+len(nfsKey) <= len(c.unitedKeyBuf) {
+				n := copy(c.unitedKeyBuf[:], i.PfsKey)
+				n += copy(c.unitedKeyBuf[n:], nfsKey)
+				c.UnitedKey = c.unitedKeyBuf[:n]
+			} else {
+				c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
+			}
+			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, putLength(lenBuf[:], 32), nil)
 			nfsAEAD.Seal(clientHello[:ivAndRealysLength+18], nil, i.Ticket, nil)
 			i.RWLock.RUnlock()
 			c.PreWrite = clientHello[:ivAndRealysLength+18+32]
+			c.preWritePooled = true
+			helloOwned = false
 			c.AEAD = NewAEAD(clientHello[ivAndRealysLength+18:ivAndRealysLength+18+32], c.UnitedKey, c.UseAES)
 			if i.XorMode == 2 {
 				c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), nil, len(c.PreWrite), 16)
@@ -165,20 +182,23 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 	if use0RTT {
 		// Ticket expired between the early check and the seal; grow for full 1-RTT.
 		paddingLength, paddingLens, paddingGaps = CreatPadding(i.PaddingLens, i.PaddingGaps)
-		fullHello := make([]byte, ivAndRealysLength+pfsKeyExchangeLength+paddingLength)
+		fullHello := pool.GetBuffer(ivAndRealysLength + pfsKeyExchangeLength + paddingLength)
 		copy(fullHello[:ivAndRealysLength], clientHello[:ivAndRealysLength])
+		pool.PutBuffer(clientHello)
 		clientHello = fullHello
 	}
 
 	pfsKeyExchange := clientHello[ivAndRealysLength : ivAndRealysLength+pfsKeyExchangeLength]
-	nfsAEAD.Seal(pfsKeyExchange[:0], nil, EncodeLength(pfsKeyExchangeLength-18), nil)
+	nfsAEAD.Seal(pfsKeyExchange[:0], nil, putLength(lenBuf[:], pfsKeyExchangeLength-18), nil)
 	mlkem768DKey, _ := mlkem.GenerateKey768()
 	x25519SKey, _ := ecdh.X25519().GenerateKey(crand.Reader)
-	pfsPublicKey := append(mlkem768DKey.EncapsulationKey().Bytes(), x25519SKey.PublicKey().Bytes()...)
-	nfsAEAD.Seal(pfsKeyExchange[:18], nil, pfsPublicKey, nil)
+	var pfsPublicKey [1184 + 32]byte
+	copy(pfsPublicKey[:], mlkem768DKey.EncapsulationKey().Bytes())
+	copy(pfsPublicKey[1184:], x25519SKey.PublicKey().Bytes())
+	nfsAEAD.Seal(pfsKeyExchange[:18], nil, pfsPublicKey[:], nil)
 
 	padding := clientHello[ivAndRealysLength+pfsKeyExchangeLength:]
-	nfsAEAD.Seal(padding[:0], nil, EncodeLength(paddingLength-18), nil)
+	nfsAEAD.Seal(padding[:0], nil, putLength(lenBuf[:], paddingLength-18), nil)
 	nfsAEAD.Seal(padding[:18], nil, padding[18:paddingLength-16], nil)
 
 	if dl, ok := ctx.Deadline(); ok {
@@ -197,26 +217,43 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 		}
 	}()
 
+	var gapTimer *time.Timer
+	defer func() {
+		if gapTimer != nil {
+			gapTimer.Stop()
+		}
+	}()
+	helloRem := clientHello
 	paddingLens[0] = ivAndRealysLength + pfsKeyExchangeLength + paddingLens[0]
 	for idx, l := range paddingLens { // sends padding in a fragmented way, to create variable traffic pattern, before inner VLESS flow takes control
 		if l > 0 {
-			if _, err := conn.Write(clientHello[:l]); err != nil {
+			if _, err := conn.Write(helloRem[:l]); err != nil {
 				return nil, err
 			}
-			clientHello = clientHello[l:]
+			helloRem = helloRem[l:]
 		}
 		if len(paddingGaps) > idx && paddingGaps[idx] > 0 {
-			timer := time.NewTimer(paddingGaps[idx])
+			if gapTimer == nil {
+				gapTimer = time.NewTimer(paddingGaps[idx])
+			} else {
+				if !gapTimer.Stop() {
+					select {
+					case <-gapTimer.C:
+					default:
+					}
+				}
+				gapTimer.Reset(paddingGaps[idx])
+			}
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return nil, ctx.Err()
-			case <-timer.C:
+			case <-gapTimer.C:
 			}
 		}
 	}
 
-	encryptedPfsPublicKey := make([]byte, 1088+32+16)
+	encryptedPfsPublicKey := pool.GetBuffer(1088 + 32 + 16)
+	defer pool.PutBuffer(encryptedPfsPublicKey)
 	if _, err := io.ReadFull(conn, encryptedPfsPublicKey); err != nil {
 		return nil, err
 	}
@@ -235,39 +272,51 @@ func (i *ClientInstance) HandshakeContext(ctx context.Context, conn net.Conn) (*
 	if err != nil {
 		return nil, err
 	}
-	pfsKey := make([]byte, 32+32) // no more capacity
-	copy(pfsKey, mlkem768Key)
+	var pfsKey [32 + 32]byte
+	copy(pfsKey[:32], mlkem768Key)
 	copy(pfsKey[32:], x25519Key)
-	c.UnitedKey = append(pfsKey, nfsKey...)
-	c.AEAD = NewAEAD(pfsPublicKey, c.UnitedKey, c.UseAES)
+	if len(pfsKey)+len(nfsKey) <= len(c.unitedKeyBuf) {
+		n := copy(c.unitedKeyBuf[:], pfsKey[:])
+		n += copy(c.unitedKeyBuf[n:], nfsKey)
+		c.UnitedKey = c.unitedKeyBuf[:n]
+	} else {
+		c.UnitedKey = make([]byte, len(pfsKey)+len(nfsKey))
+		copy(c.UnitedKey, pfsKey[:])
+		copy(c.UnitedKey[len(pfsKey):], nfsKey)
+	}
+	c.AEAD = NewAEAD(pfsPublicKey[:], c.UnitedKey, c.UseAES)
 	c.PeerAEAD = NewAEAD(encryptedPfsPublicKey[:1088+32], c.UnitedKey, c.UseAES)
 
-	encryptedTicket := make([]byte, 32)
-	if _, err := io.ReadFull(conn, encryptedTicket); err != nil {
+	var encryptedTicket [32]byte
+	if _, err := io.ReadFull(conn, encryptedTicket[:]); err != nil {
 		return nil, err
 	}
-	if _, err := c.PeerAEAD.Open(encryptedTicket[:0], nil, encryptedTicket, nil); err != nil {
+	if _, err := c.PeerAEAD.Open(encryptedTicket[:0], nil, encryptedTicket[:], nil); err != nil {
 		return nil, err
 	}
-	seconds := DecodeLength(encryptedTicket)
+	seconds := DecodeLength(encryptedTicket[:])
 
 	if i.Seconds > 0 && seconds > 0 {
+		pfsCopy := make([]byte, len(pfsKey))
+		copy(pfsCopy, pfsKey[:])
+		ticketCopy := make([]byte, 16)
+		copy(ticketCopy, encryptedTicket[:16])
 		i.RWLock.Lock()
 		i.Expire = time.Now().Add(time.Duration(seconds) * time.Second)
-		i.PfsKey = pfsKey
-		i.Ticket = encryptedTicket[:16]
+		i.PfsKey = pfsCopy
+		i.Ticket = ticketCopy
 		i.RWLock.Unlock()
 	}
 
-	encryptedLength := make([]byte, 18)
-	if _, err := io.ReadFull(conn, encryptedLength); err != nil {
+	var encryptedLength [18]byte
+	if _, err := io.ReadFull(conn, encryptedLength[:]); err != nil {
 		return nil, err
 	}
-	if _, err := c.PeerAEAD.Open(encryptedLength[:0], nil, encryptedLength, nil); err != nil {
+	if _, err := c.PeerAEAD.Open(encryptedLength[:0], nil, encryptedLength[:], nil); err != nil {
 		return nil, err
 	}
 	length := DecodeLength(encryptedLength[:2])
-	c.PeerPadding = make([]byte, length) // important: allows server sends padding slowly, eliminating 1-RTT's traffic pattern
+	c.peerPaddingLen = length // important: allows server sends padding slowly, eliminating 1-RTT's traffic pattern
 
 	if i.XorMode == 2 {
 		c.Conn = NewXorConn(conn, NewCTR(c.UnitedKey, iv), NewCTR(c.UnitedKey, encryptedTicket[:16]), 0, length)

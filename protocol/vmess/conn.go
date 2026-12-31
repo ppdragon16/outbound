@@ -845,6 +845,100 @@ func (c *Conn) readWholeChunkFromPool() (b []byte, err error) {
 	return c.readChunkFromPool()
 }
 
+func (c *Conn) readPacketInto(p []byte) (n int, addr netip.AddrPort, needResolve bool, err error) {
+	c.readMutex.Lock()
+	defer func() {
+		if c.readClosed.Load() {
+			c.releaseReadStateLocked()
+		}
+		c.readMutex.Unlock()
+		if c.readClosed.Load() {
+			c.readMutex.Lock()
+			c.releaseReadStateLocked()
+			c.readMutex.Unlock()
+		}
+	}()
+	if c.readClosed.Load() {
+		return 0, netip.AddrPort{}, false, net.ErrClosed
+	}
+	if err = c.ensureReadInitLocked(); err != nil {
+		return 0, netip.AddrPort{}, false, err
+	}
+	if c.readNonce.size == 0 {
+		return 0, netip.AddrPort{}, false, net.ErrClosed
+	}
+
+	var chunk []byte
+	var pooled bool
+	var fromLeft bool
+	if c.indexToRead < len(c.leftToRead) {
+		fromLeft = true
+		chunk = c.leftToRead[c.indexToRead:]
+		defer func() {
+			pool.PutBuffer(c.leftToRead)
+			c.leftToRead = nil
+			c.indexToRead = 0
+		}()
+	} else {
+		size, padding, err := c.readSize()
+		if err != nil {
+			return 0, netip.AddrPort{}, false, err
+		}
+		minSize := c.readBodyCipher.Overhead() + int(padding)
+		if int(size) < minSize {
+			return 0, netip.AddrPort{}, false, fmt.Errorf("vmess: invalid chunk size %d (minimum %d)", size, minSize)
+		}
+		if int(size) == minSize {
+			return 0, netip.AddrPort{}, false, io.EOF
+		}
+		if len(p) >= int(size) {
+			target := p[:int(size)]
+			if _, err = io.ReadFull(c.getReaderLocked(), target); err != nil {
+				return 0, netip.AddrPort{}, false, err
+			}
+			chunk, err = c.readBodyCipher.Open(p[:0], c.readNonce.next(), target[:int(size)-int(padding)], nil)
+			if err != nil {
+				return 0, netip.AddrPort{}, false, err
+			}
+		} else {
+			raw := pool.GetBuffer(int(size))
+			if _, err = io.ReadFull(c.getReaderLocked(), raw); err != nil {
+				pool.PutBuffer(raw)
+				return 0, netip.AddrPort{}, false, err
+			}
+			chunk, err = c.readBodyCipher.Open(raw[:0], c.readNonce.next(), raw[:int(size)-int(padding)], nil)
+			if err != nil {
+				pool.PutBuffer(raw)
+				return 0, netip.AddrPort{}, false, err
+			}
+			pooled = true
+			defer pool.PutBuffer(raw)
+		}
+	}
+
+	if c.metadata.IsPacketAddr() {
+		if len(chunk) == 0 {
+			return 0, netip.AddrPort{}, false, netproxy.DatagramDropped(fmt.Errorf("not enough data to read for PacketAddr"))
+		}
+		addrTyp, address, err := ExtractPacketAddr(chunk)
+		if err != nil {
+			return 0, netip.AddrPort{}, false, netproxy.DatagramDropped(err)
+		}
+		payload := chunk[PacketAddrLength(addrTyp):]
+		if len(payload) > len(p) {
+			return 0, address, false, netproxy.DatagramDropped(io.ErrShortBuffer)
+		}
+		return copy(p, payload), address, false, nil
+	}
+	if len(chunk) > len(p) {
+		return 0, netip.AddrPort{}, false, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	if pooled || fromLeft || (len(chunk) > 0 && &chunk[0] != &p[0]) {
+		return copy(p, chunk), netip.AddrPort{}, true, nil
+	}
+	return len(chunk), netip.AddrPort{}, true, nil
+}
+
 func (c *Conn) readChunkFromPool() (b []byte, err error) {
 	size, padding, err := c.readSize()
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -54,6 +55,9 @@ type CommonConn struct {
 	peerHeader      [5]byte
 	serverRandomBuf [16]byte
 	serverRandomOff int
+	unitedKeyBuf    [96]byte
+	preWritePooled  bool
+	peerPaddingLen  int
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -83,6 +87,14 @@ func (c *CommonConn) Close() error {
 		if c.readMu.TryLock() {
 			c.releaseReadStateLocked()
 			c.readMu.Unlock()
+		}
+		if c.writeMu.TryLock() {
+			if c.preWritePooled && c.PreWrite != nil {
+				pool.PutBuffer(c.PreWrite)
+				c.PreWrite = nil
+				c.preWritePooled = false
+			}
+			c.writeMu.Unlock()
 		}
 	})
 	return c.closeErr
@@ -133,6 +145,10 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 	off := 0
 	if preLen > 0 {
 		off = copy(outBytes, c.PreWrite)
+		if c.preWritePooled {
+			pool.PutBuffer(c.PreWrite)
+			c.preWritePooled = false
+		}
 		c.PreWrite = nil
 	}
 	written := 0
@@ -227,7 +243,19 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	if c.reader == nil {
 		c.reader = iout.NewAdaptiveReader(c.Conn)
 	}
-	if c.PeerPadding != nil { // client's 1-RTT
+	if c.peerPaddingLen > 0 { // client's 1-RTT pooled padding drain
+		padBuf := pool.GetBuffer(c.peerPaddingLen)
+		if _, err := io.ReadFull(c.reader, padBuf); err != nil {
+			pool.PutBuffer(padBuf)
+			return 0, err
+		}
+		_, err := c.PeerAEAD.Open(padBuf[:0], nil, padBuf, nil)
+		pool.PutBuffer(padBuf)
+		if err != nil {
+			return 0, err
+		}
+		c.peerPaddingLen = 0
+	} else if c.PeerPadding != nil { // backwards compatibility if caller set PeerPadding directly
 		if _, err := io.ReadFull(c.reader, c.PeerPadding); err != nil {
 			return 0, err
 		}
@@ -309,8 +337,9 @@ type AEAD struct {
 }
 
 func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
-	k := make([]byte, 32)
-	blake3.DeriveKey(k, string(ctx), key)
+	k := pool.GetBuffer(32)
+	defer pool.PutBuffer(k)
+	blake3.DeriveKey(k, unsafe.String(unsafe.SliceData(ctx), len(ctx)), key)
 	var aead cipher.AEAD
 	if useAES {
 		block, _ := aes.NewCipher(k)
@@ -346,6 +375,12 @@ func IncreaseNonce(nonce []byte) []byte {
 }
 
 var MaxNonce = bytes.Repeat([]byte{255}, 12)
+
+func putLength(dst []byte, l int) []byte {
+	dst[0] = byte(l >> 8)
+	dst[1] = byte(l)
+	return dst[:2]
+}
 
 func EncodeLength(l int) []byte {
 	return []byte{byte(l >> 8), byte(l)}

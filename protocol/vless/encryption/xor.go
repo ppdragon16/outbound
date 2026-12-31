@@ -10,11 +10,13 @@ import (
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 	"lukechampine.com/blake3"
 )
 
 func NewCTR(key, iv []byte) cipher.Stream {
-	k := make([]byte, 32)
+	k := pool.GetBuffer(32)
+	defer pool.PutBuffer(k)
 	blake3.DeriveKey(k, "VLESS", key) // avoids using key directly
 	block, _ := aes.NewCipher(k)
 	return cipher.NewCTR(block, iv)
@@ -23,27 +25,30 @@ func NewCTR(key, iv []byte) cipher.Stream {
 
 type XorConn struct {
 	net.Conn
-	CTR         cipher.Stream
-	PeerCTR     cipher.Stream
-	OutSkip     int
-	OutHeader   []byte
-	InSkip      int
-	InHeader    []byte
-	writeMu     sync.Mutex
-	writeBroken bool
-	writeErr    error
+	CTR          cipher.Stream
+	PeerCTR      cipher.Stream
+	OutSkip      int
+	OutHeader    []byte
+	InSkip       int
+	InHeader     []byte
+	outHeaderBuf [5]byte
+	inHeaderBuf  [5]byte
+	writeMu      sync.Mutex
+	writeBroken  bool
+	writeErr     error
 }
 
 func NewXorConn(conn net.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip int) *XorConn {
-	return &XorConn{
-		Conn:      conn,
-		CTR:       ctr,
-		PeerCTR:   peerCTR,
-		OutSkip:   outSkip,
-		OutHeader: make([]byte, 0, 5), // important
-		InSkip:    inSkip,
-		InHeader:  make([]byte, 0, 5), // important
+	c := &XorConn{
+		Conn:    conn,
+		CTR:     ctr,
+		PeerCTR: peerCTR,
+		OutSkip: outSkip,
+		InSkip:  inSkip,
 	}
+	c.OutHeader = c.outHeaderBuf[:0]
+	c.InHeader = c.inHeaderBuf[:0]
+	return c
 }
 
 func (c *XorConn) Write(b []byte) (int, error) {

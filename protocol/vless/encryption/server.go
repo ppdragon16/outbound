@@ -33,11 +33,13 @@ type ServerInstance struct {
 	PaddingLens   [][3]int
 	PaddingGaps   [][3]int
 
-	RWLock   sync.RWMutex
-	Closed   bool
-	Lasts    map[int64][16]byte
-	Tickets  [][16]byte
-	Sessions map[[16]byte]*ServerSession
+	RWLock    sync.RWMutex
+	Closed    bool
+	closeOnce sync.Once
+	closeCh   chan struct{}
+	Lasts     map[int64][16]byte
+	Tickets   [][16]byte
+	Sessions  map[[16]byte]*ServerSession
 }
 
 func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFrom, secondsTo int64, padding string) (err error) {
@@ -76,12 +78,19 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 		return
 	}
 	if i.SecondsFrom > 0 || i.SecondsTo > 0 {
+		i.closeCh = make(chan struct{})
 		i.Lasts = make(map[int64][16]byte)
 		i.Tickets = make([][16]byte, 0, 1024)
 		i.Sessions = make(map[[16]byte]*ServerSession)
-		go func() {
+		go func(closeCh <-chan struct{}) {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
 			for {
-				time.Sleep(time.Minute)
+				select {
+				case <-closeCh:
+					return
+				case <-ticker.C:
+				}
 				i.RWLock.Lock()
 				if i.Closed {
 					i.RWLock.Unlock()
@@ -95,14 +104,15 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 					for j, ticket := range i.Tickets {
 						delete(i.Sessions, ticket)
 						if ticket == last {
-							i.Tickets = i.Tickets[j+1:]
+							rem := copy(i.Tickets, i.Tickets[j+1:])
+							i.Tickets = i.Tickets[:rem]
 							break
 						}
 					}
 				}
 				i.RWLock.Unlock()
 			}
-		}()
+		}(i.closeCh)
 	}
 	return
 }
@@ -110,7 +120,11 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 func (i *ServerInstance) Close() (err error) {
 	i.RWLock.Lock()
 	i.Closed = true
+	closeCh := i.closeCh
 	i.RWLock.Unlock()
+	if closeCh != nil {
+		i.closeOnce.Do(func() { close(closeCh) })
+	}
 	return
 }
 
@@ -274,7 +288,8 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 	} else {
 		seconds = randBetween(i.SecondsFrom, i.SecondsTo)
 	}
-	copy(ticket[:], EncodeLength(int(seconds)))
+	var lenBuf [2]byte
+	copy(ticket[:], putLength(lenBuf[:], int(seconds)))
 	if seconds > 0 {
 		i.RWLock.Lock()
 		i.Lasts[(time.Now().Unix()+max(i.SecondsFrom, i.SecondsTo))/60+2] = ticket
@@ -290,7 +305,7 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 	nfsAEAD.Seal(serverHello[:0], MaxNonce, pfsPublicKey, nil)
 	c.AEAD.Seal(serverHello[:pfsKeyExchangeLength], nil, ticket[:], nil)
 	padding := serverHello[pfsKeyExchangeLength+encryptedTicketLength:]
-	c.AEAD.Seal(padding[:0], nil, EncodeLength(paddingLength-18), nil)
+	c.AEAD.Seal(padding[:0], nil, putLength(lenBuf[:], paddingLength-18), nil)
 	c.AEAD.Seal(padding[:18], nil, padding[18:paddingLength-16], nil)
 
 	paddingLens[0] = pfsKeyExchangeLength + encryptedTicketLength + paddingLens[0]

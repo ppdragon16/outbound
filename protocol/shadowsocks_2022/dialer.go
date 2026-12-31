@@ -11,6 +11,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/socks5"
+	"lukechampine.com/blake3"
 )
 
 func init() {
@@ -25,6 +26,9 @@ type Dialer struct {
 	uPSK               []byte
 	blockCipherEncrypt cipher.Block
 	blockCipherDecrypt cipher.Block
+	udpCipher          cipher.AEAD
+	identityHashes     [][16]byte
+	eihBlocks          []cipher.Block
 }
 
 func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
@@ -50,6 +54,9 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	}
 	uPSK := pskList[len(pskList)-1]
 	var blockCipherEncrypt, blockCipherDecrypt cipher.Block
+	var udpCipher cipher.AEAD
+	var identityHashes [][16]byte
+	var eihBlocks []cipher.Block
 	if conf.NewBlockCipher != nil {
 		var err error
 		blockCipherEncrypt, err = conf.NewBlockCipher(pskList[0]) // iPSK0/uPSK
@@ -60,6 +67,28 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		if err != nil {
 			return nil, err
 		}
+		if len(pskList) > 1 {
+			identityHashes = make([][16]byte, len(pskList)-1)
+			eihBlocks = make([]cipher.Block, len(pskList)-1)
+			for i := 0; i < len(pskList)-1; i++ {
+				h := blake3.Sum512(pskList[i+1])
+				copy(identityHashes[i][:], h[:16])
+				bc, err := conf.NewBlockCipher(pskList[i])
+				if err != nil {
+					return nil, err
+				}
+				eihBlocks[i] = bc
+			}
+		}
+	} else {
+		uc, err := conf.NewUDPAEAD(uPSK)
+		if err != nil {
+			return nil, err
+		}
+		if uc == nil {
+			return nil, fmt.Errorf("shadowsocks2022: missing UDP cipher constructor")
+		}
+		udpCipher = uc
 	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
@@ -71,13 +100,16 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		uPSK:               uPSK,
 		blockCipherEncrypt: blockCipherEncrypt,
 		blockCipherDecrypt: blockCipherDecrypt,
+		udpCipher:          udpCipher,
+		identityHashes:     identityHashes,
+		eihBlocks:          eihBlocks,
 	}, nil
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
-		addrInfo, err := socks5.AddressFromString(addr)
+		addrInfo, err := socks5.ParseAddressInfo(addr)
 		if err != nil {
 			return nil, err
 		}
@@ -86,7 +118,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return NewTCPConn(conn, d.conf, d.pskList, d.uPSK, addrInfo), nil
+		return newTCPConn(conn, d.conf, d.pskList, d.uPSK, addrInfo, d.identityHashes), nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, d.proxyAddress)
 		if err != nil {
@@ -107,5 +139,5 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 	if err != nil {
 		return nil, err
 	}
-	return NewUdpConn(conn, d.conf, d.blockCipherEncrypt, d.blockCipherDecrypt, d.pskList, d.uPSK)
+	return newUdpConnWithPrecomputed(conn, d.conf, d.blockCipherEncrypt, d.blockCipherDecrypt, d.pskList, d.uPSK, d.udpCipher, d.identityHashes, d.eihBlocks)
 }

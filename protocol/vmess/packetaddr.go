@@ -35,7 +35,7 @@ func ExtractPacketAddr(src []byte) (protocol.MetadataType, netip.AddrPort, error
 		)
 	case protocol.MetadataTypeIPv6:
 		addr = netip.AddrPortFrom(
-			netip.AddrFrom16(*(*[16]byte)(src[1:17])),
+			netip.AddrFrom16(*(*[16]byte)(src[1:17])).Unmap(),
 			binary.BigEndian.Uint16(src[17:19]),
 		)
 	}
@@ -43,21 +43,14 @@ func ExtractPacketAddr(src []byte) (protocol.MetadataType, netip.AddrPort, error
 }
 
 func PutPacketAddr(src []byte, addr *net.UDPAddr) error {
+	if addr == nil {
+		return errors.New("invalid IP")
+	}
 	nip, ok := netip.AddrFromSlice(addr.IP)
 	if !ok {
 		return errors.New("invalid IP")
 	}
-
-	if nip.Is4() {
-		src[0] = 1
-		copy(src[1:5], nip.AsSlice())
-		binary.BigEndian.PutUint16(src[5:7], uint16(addr.Port))
-	} else {
-		src[0] = 2
-		copy(src[1:17], nip.AsSlice())
-		binary.BigEndian.PutUint16(src[17:19], uint16(addr.Port))
-	}
-
+	PutPacketAddrFromAddrPort(src, netip.AddrPortFrom(nip, uint16(addr.Port)))
 	return nil
 }
 
@@ -100,16 +93,14 @@ func ParsePacketAddrType(t byte) protocol.MetadataType {
 }
 
 func UDPAddrToPacketAddrLength(addr *net.UDPAddr) int {
+	if addr == nil {
+		return 0
+	}
 	nip, ok := netip.AddrFromSlice(addr.IP)
 	if !ok {
 		return 0
 	}
-
-	if nip.Is4() {
-		return 1 + 4 + 2
-	} else {
-		return 1 + 16 + 2
-	}
+	return AddrPortToPacketAddrLength(netip.AddrPortFrom(nip, uint16(addr.Port)))
 }
 
 func PacketAddrLength(typ protocol.MetadataType) int {

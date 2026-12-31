@@ -10,14 +10,6 @@ var (
 	tlsClientHandshakeStart = []byte{0x16, 0x03}
 	tlsServerHandshakeStart = []byte{0x16, 0x03, 0x03}
 	tlsApplicationDataStart = []byte{0x17, 0x03, 0x03}
-
-	tls13CipherSuiteMap = map[uint16]string{
-		0x1301: "TLS_AES_128_GCM_SHA256",
-		0x1302: "TLS_AES_256_GCM_SHA384",
-		0x1303: "TLS_CHACHA20_POLY1305_SHA256",
-		0x1304: "TLS_AES_128_CCM_SHA256",
-		0x1305: "TLS_AES_128_CCM_8_SHA256",
-	}
 )
 
 const (
@@ -71,9 +63,8 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 			end += i
 		}
 		if bytes.Contains(buffer[i:end], tls13SupportedVersions) {
-			// TLS 1.3 Client Hello
-			cs, ok := tls13CipherSuiteMap[vc.cipher]
-			if ok && cs != "TLS_AES_128_CCM_8_SHA256" {
+			// TLS 1.3 Client Hello (0x1301..0x1304 exclude TLS_AES_128_CCM_8_SHA256)
+			if vc.cipher >= 0x1301 && vc.cipher <= 0x1304 {
 				vc.enableXTLS = true
 			}
 			// logrus.Infof("XTLS Vision found TLS 1.3, packetLength=%d， CipherSuite=%s", lenP, cs)

@@ -191,3 +191,45 @@ func TestWriteToAddrPortRejectsOversizedDatagram(t *testing.T) {
 		t.Fatalf("n = %d, want 0 for a rejected datagram", n)
 	}
 }
+
+func TestNonPacketAddrWriteToDomainAndReadDirect(t *testing.T) {
+	wbuf := bytes.NewBuffer(nil)
+	wc := &Conn{
+		Conn: &bufferConn{Buffer: wbuf},
+		metadata: Metadata{
+			Metadata: protocol.Metadata{Type: protocol.MetadataTypeDomain, Hostname: "dns.example"},
+			Network:  "udp",
+		},
+	}
+	wc.initWrite.Do(func() {})
+	wc.writeBodyCipher = identityAEAD{}
+	wc.writeChunkSizeParser = PlainChunkSizeParser{}
+	wc.writePaddingGenerator = PlainPaddingGenerator{}
+	wc.writeNonce.size = 12
+	if n, err := wc.WriteTo([]byte("ping"), netproxy.NewAddr("udp", "dns.example:53")); err != nil || n != 4 {
+		t.Fatalf("non-PacketAddr WriteTo(domain) = (%d, %v), want (4, nil)", n, err)
+	}
+
+	// Verify direct decrypt path in ReadFromAddrPort (frame directly since
+	// identityAEAD.Seal allocates instead of sealing in place).
+	framed := []byte{0x00, 0x04, 'p', 'i', 'n', 'g'}
+	rc := &Conn{
+		Conn: &bufferConn{Buffer: bytes.NewBuffer(framed)},
+		metadata: Metadata{
+			Metadata: protocol.Metadata{Type: protocol.MetadataTypeIPv4, Hostname: "203.0.113.10", Port: 53},
+			Network:  "udp",
+		},
+		dialTgt:         "203.0.113.10:53",
+		dialTgtAddrPort: netip.MustParseAddrPort("203.0.113.10:53"),
+	}
+	rc.readInitialized = true
+	rc.readChunkSizeParser = PlainChunkSizeParser{}
+	rc.readPaddingGenerator = PlainPaddingGenerator{}
+	rc.readNonce.size = 12
+	rc.readBodyCipher = identityAEAD{}
+	dst := make([]byte, 64)
+	n, ap, err := rc.ReadFromAddrPort(dst)
+	if err != nil || string(dst[:n]) != "ping" || ap != netip.MustParseAddrPort("203.0.113.10:53") {
+		t.Fatalf("direct ReadFromAddrPort = (%q, %v, %v)", dst[:n], ap, err)
+	}
+}

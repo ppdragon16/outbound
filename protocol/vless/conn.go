@@ -68,7 +68,6 @@ type Conn struct {
 	respHdrBuf  [2]byte
 	pktAddrBuf  [19]byte
 	udpReader   *iout.AdaptiveReader
-	readClosed  atomic.Bool
 }
 
 // Unwrap returns the underlying net.Conn, allowing transport layers
@@ -103,7 +102,6 @@ func (c *Conn) CloseWrite() error {
 // without waiting on writeMutex (which Write holds across blocking I/O).
 func (c *Conn) Close() error {
 	c.closed.Store(true)
-	c.readClosed.Store(true)
 	c.stopFlushTimer()
 	err := c.Conn.Close()
 	if c.readMutex.TryLock() {
@@ -183,37 +181,39 @@ func (c *Conn) IntrinsicConn() net.Conn {
 	return c.Conn
 }
 
-// reqHeader builds the request header into a small pooled buffer. The payload
-// is written separately via net.Buffers so a large payload cannot inflate this
-// buffer past the pool's largest bucket (the same cliff anytls hit).
-func (c *Conn) reqHeader() (buf []byte) {
-	addrLen := c.metadata.AddrLen()
+// reqHeaderLen returns the exact wire length of the VLESS request header.
+func (c *Conn) reqHeaderLen() int {
 	if !c.metadata.Mux {
-		buf = pool.GetBuffer(1 + 16 + len(c.addonsBytes) + 1 + 1 + 2 + 1 + addrLen)
-	} else {
-		buf = pool.GetBuffer(1 + 16 + len(c.addonsBytes) + 1 + 1)
+		return 1 + 16 + len(c.addonsBytes) + 1 + 1 + 2 + 1 + c.metadata.AddrLen()
 	}
+	return 1 + 16 + len(c.addonsBytes) + 1 + 1
+}
+
+// putReqHeader encodes the VLESS request header into dst (must have length >= reqHeaderLen()).
+func (c *Conn) putReqHeader(dst []byte) int {
 	start := 0
-	buf[start] = 0 // version
+	dst[start] = 0 // version
 	start += 1
-	copy(buf[start:], c.cmdKey)
+	copy(dst[start:], c.cmdKey)
 	start += 16
-	buf[start] = byte(len(c.addonsBytes)) // length of addons
+	dst[start] = byte(len(c.addonsBytes)) // length of addons
 	start += 1
-	copy(buf[start:], c.addonsBytes)
+	copy(dst[start:], c.addonsBytes)
 	start += len(c.addonsBytes)
 	if !c.metadata.Mux {
-		buf[start] = vmess.NetworkToByte(c.metadata.Network) // inst
+		dst[start] = vmess.NetworkToByte(c.metadata.Network) // inst
 		start += 1
-		binary.BigEndian.PutUint16(buf[start:], c.metadata.Port) // port
+		binary.BigEndian.PutUint16(dst[start:], c.metadata.Port) // port
 		start += 2
-		buf[start] = vmess.MetadataTypeToByte(c.metadata.Type) // addr type
+		dst[start] = vmess.MetadataTypeToByte(c.metadata.Type) // addr type
 		start += 1
-		c.metadata.PutAddr(buf[start:])
+		c.metadata.PutAddr(dst[start:])
+		start += c.metadata.AddrLen()
 	} else {
-		buf[start] = vmess.NetworkToByte("mux") // inst
+		dst[start] = vmess.NetworkToByte("mux") // inst
+		start += 1
 	}
-	return buf
+	return start
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
@@ -256,65 +256,40 @@ func (c *Conn) write(b []byte) (n int, err error) {
 	}
 	if !c.onceWrite {
 		if c.metadata.IsClient {
-			header := c.reqHeader()
-			defer pool.PutBuffer(header)
-			if len(b) == 0 {
-				var written int
-				if written, err = iout.WriteFull(c.Conn, header); err != nil {
-					werr := fmt.Errorf("write header: %w", err)
-					if written > 0 {
-						c.writeBroken = true
-						c.writeErr = werr
-					}
-					return 0, werr
+			const maxCoalesceLen = 64 << 10
+			hdrLen := c.reqHeaderLen()
+			bufSize := max(min(hdrLen+len(b), maxCoalesceLen), hdrLen)
+			buf := pool.GetBuffer(bufSize)
+			c.putReqHeader(buf[:hdrLen])
+			inlined := copy(buf[hdrLen:], b)
+			written, err := iout.WriteFull(c.Conn, buf[:hdrLen+inlined])
+			pool.PutBuffer(buf)
+			if err != nil {
+				werr := fmt.Errorf("write header: %w", err)
+				if written > 0 {
+					c.writeBroken = true
+					c.writeErr = werr
 				}
-			} else if len(header)+len(b) <= cap(header) {
-				full := header[:len(header)+len(b)]
-				copy(full[len(header):], b)
-				var written int
-				if written, err = iout.WriteFull(c.Conn, full); err != nil {
-					werr := fmt.Errorf("write header: %w", err)
-					if written > 0 {
-						c.writeBroken = true
-						c.writeErr = werr
-					}
-					return 0, werr
-				}
-			} else {
-				const maxCoalesceLen = 64 << 10
-				buf := pool.GetBuffer(min(len(header)+len(b), maxCoalesceLen))
-				copy(buf, header)
-				inlined := copy(buf[len(header):], b)
-				written, err := iout.WriteFull(c.Conn, buf[:len(header)+inlined])
-				pool.PutBuffer(buf)
+				return 0, werr
+			}
+			// Header and inlined prefix are already on the wire; mark
+			// onceWrite before writing the tail so a tail error never
+			// causes a subsequent Write to emit a duplicate VLESS header.
+			c.onceWrite = true
+			if inlined < len(b) {
+				n2, err := iout.WriteFull(c.Conn, b[inlined:])
 				if err != nil {
-					werr := fmt.Errorf("write header: %w", err)
-					if written > 0 {
+					werr := fmt.Errorf("write payload tail: %w", err)
+					if c.metadata.isFramedUDP() {
+						// UDP frames carry a 2-byte length prefix whose
+						// caller discards inlined+n2 and returns (0, err),
+						// leaving a truncated frame on the wire.
 						c.writeBroken = true
 						c.writeErr = werr
 					}
-					return 0, werr
-				}
-				// Header and inlined prefix are already on the wire; mark
-				// onceWrite before writing the tail so a tail error never
-				// causes a subsequent Write to emit a duplicate VLESS header.
-				c.onceWrite = true
-				if inlined < len(b) {
-					n2, err := iout.WriteFull(c.Conn, b[inlined:])
-					if err != nil {
-						werr := fmt.Errorf("write payload tail: %w", err)
-						if c.metadata.isFramedUDP() {
-							// UDP frames carry a 2-byte length prefix whose
-							// caller discards inlined+n2 and returns (0, err),
-							// leaving a truncated frame on the wire.
-							c.writeBroken = true
-							c.writeErr = werr
-						}
-						return inlined + n2, werr
-					}
+					return inlined + n2, werr
 				}
 			}
-			c.onceWrite = true
 			return len(b), nil
 		}
 	}
@@ -330,12 +305,12 @@ func (c *Conn) write(b []byte) (n int, err error) {
 }
 
 func (c *Conn) unlockUDPRead() {
-	if c.readClosed.Load() && c.udpReader != nil {
+	if c.closed.Load() && c.udpReader != nil {
 		c.udpReader.Release()
 		c.udpReader = nil
 	}
 	c.readMutex.Unlock()
-	if c.readClosed.Load() {
+	if c.closed.Load() {
 		c.readMutex.Lock()
 		if c.udpReader != nil {
 			c.udpReader.Release()
@@ -456,7 +431,11 @@ func (c *tcpConn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	var total int64
 	buf := pool.GetBuffer(32 << 10)
-	defer pool.PutBuffer(buf)
+	defer func() {
+		if buf != nil {
+			pool.PutBuffer(buf)
+		}
+	}()
 	for {
 		nr, rerr := r.Read(buf)
 		if nr > 0 {
@@ -487,6 +466,8 @@ func (c *tcpConn) ReadFrom(r io.Reader) (int64, error) {
 			break
 		}
 	}
+	pool.PutBuffer(buf)
+	buf = nil
 	n, err := netproxy.CopyPooledOrSplice(c.Conn.Conn, r)
 	return total + n, err
 }

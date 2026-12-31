@@ -40,7 +40,7 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 }
 
 func (d *Dialer) dialPacketConn(ctx context.Context, addr string) (*PacketConn, error) {
-	addressInfo, err := socks5.AddressFromString(addr)
+	addressInfo, err := socks5.ParseAddressInfo(addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse address: %w", err)
 	}
@@ -48,7 +48,7 @@ func (d *Dialer) dialPacketConn(ctx context.Context, addr string) (*PacketConn, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to proxy: %w", err)
 	}
-	tcpConn := NewConn(conn, addressInfo, "udp", d.hexPassword)
+	tcpConn := newConn(conn, addressInfo, "udp", d.hexPassword)
 	return &PacketConn{Conn: tcpConn}, nil
 }
 
@@ -56,7 +56,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 	switch network {
 	case "tcp":
 		// 1. Prepare address metadata
-		addressInfo, err := socks5.AddressFromString(addr)
+		addressInfo, err := socks5.ParseAddressInfo(addr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse address: %w", err)
 		}
@@ -69,7 +69,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 
 		// 3. Wrap with Trojan protocol.
 		// Note: Pass hexPassword directly to avoid re-hashing.
-		return NewConn(conn, addressInfo, network, d.hexPassword), nil
+		return newConn(conn, addressInfo, network, d.hexPassword), nil
 	case "udp":
 		pc, err := d.dialPacketConn(ctx, addr)
 		if err != nil {

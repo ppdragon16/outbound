@@ -2,13 +2,10 @@ package vmess
 
 import (
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"net/netip"
 
 	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 )
 
@@ -21,41 +18,27 @@ func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *Conn) ReadFromAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
-	// Read the entire decrypted chunk atomically under c.readMutex into a pooled
-	// buffer, then strip any PacketAddr header BEFORE checking len(p). That way
-	// a valid payload that fits in p is never dropped due to the 7-19B header
-	// prefix, and an oversized payload is cleanly dropped without desyncing.
-	chunk, err := c.readWholeChunkFromPool()
+	// Fast path decrypts directly into p when p fits the full encrypted chunk
+	// (including padding); falls back to a pooled chunk when p is smaller so
+	// PacketAddr headers are stripped before checking len(payload) > len(p).
+	n, addr, needResolve, err := c.readPacketInto(p)
 	if err != nil {
-		return 0, netip.AddrPort{}, err
+		return 0, addr, err
 	}
-	defer pool.PutBuffer(chunk)
-
-	if c.metadata.IsPacketAddr() {
-		if len(chunk) == 0 {
-			return 0, netip.AddrPort{}, netproxy.DatagramDropped(fmt.Errorf("not enough data to read for PacketAddr"))
+	if needResolve {
+		ap, rerr := c.resolveDialTgtAddrPort()
+		if rerr != nil {
+			return 0, netip.AddrPort{}, rerr
 		}
-		addrTyp, address, err := ExtractPacketAddr(chunk)
-		if err != nil {
-			return 0, netip.AddrPort{}, netproxy.DatagramDropped(err)
-		}
-		payload := chunk[PacketAddrLength(addrTyp):]
-		if len(payload) > len(p) {
-			return 0, address, netproxy.DatagramDropped(io.ErrShortBuffer)
-		}
-		return copy(p, payload), address, nil
+		return n, ap, nil
 	}
-	if len(chunk) > len(p) {
-		return 0, netip.AddrPort{}, netproxy.DatagramDropped(io.ErrShortBuffer)
-	}
-	ap, err := c.resolveDialTgtAddrPort()
-	if err != nil {
-		return 0, netip.AddrPort{}, err
-	}
-	return copy(p, chunk), ap, nil
+	return n, addr, nil
 }
 
 func (c *Conn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	if !c.metadata.IsPacketAddr() {
+		return c.write(p)
+	}
 	ap, aErr := protocol.ToAddrPort(addr)
 	if aErr != nil {
 		return 0, aErr

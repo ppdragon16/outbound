@@ -36,10 +36,11 @@ const (
 // TCPConn represents a Shadowsocks TCP connection
 type TCPConn struct {
 	net.Conn
-	addr       *socks5.AddressInfo
-	cipherConf *ciphers.CipherConf2022
-	pskList    [][]byte
-	uPSK       []byte
+	addr           socks5.AddressInfo
+	cipherConf     *ciphers.CipherConf2022
+	pskList        [][]byte
+	identityHashes [][16]byte
+	uPSK           []byte
 
 	cipherRead  cipher.AEAD
 	cipherWrite cipher.AEAD
@@ -52,8 +53,9 @@ type TCPConn struct {
 	// client to check the echoed value against the request salt, which binds
 	// a response stream to this request. Guarded by saltMu because the first
 	// Read and first Write may run on different goroutines.
-	requestSalt []byte
-	saltMu      sync.RWMutex
+	requestSalt    [32]byte
+	requestSaltLen uint8
+	saltMu         sync.RWMutex
 
 	nonceRead  [12]byte
 	nonceWrite [12]byte
@@ -76,26 +78,36 @@ type tcpCloseWriteConn struct {
 	netproxy.CloseWriter
 }
 
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, addr *socks5.AddressInfo) net.Conn {
+func newTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, addr socks5.AddressInfo, identityHashes [][16]byte) net.Conn {
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		return &tcpCloseWriteConn{
 			TCPConn: TCPConn{
-				Conn:       conn,
-				addr:       addr,
-				cipherConf: conf,
-				pskList:    pskList,
-				uPSK:       uPSK,
+				Conn:           conn,
+				addr:           addr,
+				cipherConf:     conf,
+				pskList:        pskList,
+				identityHashes: identityHashes,
+				uPSK:           uPSK,
 			},
 			CloseWriter: cw,
 		}
 	}
 	return &TCPConn{
-		Conn:       conn,
-		addr:       addr,
-		cipherConf: conf,
-		pskList:    pskList,
-		uPSK:       uPSK,
+		Conn:           conn,
+		addr:           addr,
+		cipherConf:     conf,
+		pskList:        pskList,
+		identityHashes: identityHashes,
+		uPSK:           uPSK,
 	}
+}
+
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf2022, pskList [][]byte, uPSK []byte, addr *socks5.AddressInfo) net.Conn {
+	var info socks5.AddressInfo
+	if addr != nil {
+		info = *addr
+	}
+	return newTCPConn(conn, conf, pskList, uPSK, info, nil)
 }
 
 func (c *TCPConn) releaseReadStateLocked() {
@@ -192,7 +204,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 			// response stream to this request. The echo lives between the
 			// timestamp and the payload length in the fixed header.
 			c.saltMu.RLock()
-			sent := c.requestSalt
+			sent := c.requestSalt[:c.requestSaltLen]
 			matched := len(sent) == c.cipherConf.SaltLen &&
 				bytes.Equal(sent, header[offset:offset+c.cipherConf.SaltLen])
 			c.saltMu.RUnlock()
@@ -339,7 +351,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		salt := buf[curr : curr+c.cipherConf.SaltLen]
 		fastrand.Read(salt)
 		c.saltMu.Lock()
-		c.requestSalt = append(c.requestSalt[:0], salt...)
+		c.requestSaltLen = uint8(copy(c.requestSalt[:], salt))
 		c.saltMu.Unlock()
 		curr += c.cipherConf.SaltLen
 
@@ -361,8 +373,14 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 			if err != nil {
 				return 0, fmt.Errorf("failed to derive identity header cipher for PSK #%d: %w", i, err)
 			}
-			plaintext := blake3.Sum512(c.pskList[i+1])
-			bc.Encrypt(buf[curr:curr+16], plaintext[:16])
+			var plaintext [16]byte
+			if i < len(c.identityHashes) {
+				plaintext = c.identityHashes[i]
+			} else {
+				h := blake3.Sum512(c.pskList[i+1])
+				copy(plaintext[:], h[:16])
+			}
+			bc.Encrypt(buf[curr:curr+16], plaintext[:])
 			curr += 16
 		}
 
@@ -371,7 +389,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		vHeader := headerBuf[11:]
 		fLen, vLen, consumed, err := EncodeRequestHeaderInPlace(
 			HeaderTypeClientStream, uint64(time.Now().Unix()),
-			c.addr, remainingB, fHeader, vHeader)
+			&c.addr, remainingB, fHeader, vHeader)
 		if err != nil {
 			return 0, err
 		}

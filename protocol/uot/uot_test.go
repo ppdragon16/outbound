@@ -227,3 +227,22 @@ func TestUoTV2UnresolvableFQDNDrainsPayload(t *testing.T) {
 		t.Fatalf("subsequent frame mismatch: n=%d ap=%v data=%q err=%v", n, ap, buf[:n], err)
 	}
 }
+
+func TestUoTConnectedReadSkipsDNS(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	c := NewConn(cConn, true, "nonexistent.invalid.:5353")
+	go func() {
+		_, _ = sConn.Write([]byte{0x00, 0x04, 'p', 'o', 'n', 'g'})
+	}()
+	buf := make([]byte, 16)
+	n, err := c.Read(buf)
+	if err != nil || string(buf[:n]) != "pong" {
+		t.Fatalf("connected Read = (%q, %v), want (pong, nil)", buf[:n], err)
+	}
+	if c.readDestTried {
+		t.Fatal("connected Read() must not attempt DNS resolution for c.dest")
+	}
+}

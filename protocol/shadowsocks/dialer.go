@@ -42,7 +42,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
-		addrInfo, err := socks5.AddressFromString(addr)
+		addrInfo, err := socks5.ParseAddressInfo(addr)
 		if err != nil {
 			return nil, err
 		}
@@ -51,7 +51,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return NewTCPConn(conn, d.conf, d.key, addrInfo), nil
+		return newTCPConn(conn, d.conf, d.key, addrInfo), nil
 	case "udp":
 		conn, err := d.ListenPacket(ctx, d.proxyAddress)
 		if err != nil {

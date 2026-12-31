@@ -41,6 +41,7 @@ type xudpBase struct {
 	network     string
 	addr        string
 	addrPort    netip.AddrPort
+	lastAddr    netip.AddrPort // guarded by readMu; reused for Keep frames with frameLength == 4
 }
 
 func (x *xudpBase) init(network, addr string) {
@@ -246,6 +247,15 @@ func (x *xudpBase) readFromAddrPort(conn net.Conn, p []byte) (n int, addr netip.
 				}
 				if err != nil {
 					return 0, netip.AddrPort{}, err
+				}
+				if addr.Addr().Is4In6() {
+					addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+				}
+				x.lastAddr = addr
+			} else {
+				addr = x.lastAddr
+				if !addr.IsValid() {
+					addr = x.addrPort
 				}
 			}
 		case 0x03:

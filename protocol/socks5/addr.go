@@ -41,7 +41,7 @@ type bufferWriter interface {
 }
 
 func WriteAddr(addr string, buf bufferWriter) error {
-	info, err := parseAddressInfo(addr)
+	info, err := ParseAddressInfo(addr)
 	if err != nil {
 		return err
 	}
@@ -154,7 +154,8 @@ func WriteAddrInfoInplace(addr *AddressInfo, buf []byte) (int, error) {
 	return curr + 2, nil
 }
 
-func parseAddressInfo(addr string) (AddressInfo, error) {
+// ParseAddressInfo parses host:port into a value AddressInfo without heap allocation.
+func ParseAddressInfo(addr string) (AddressInfo, error) {
 	hostname, port_, err := net.SplitHostPort(addr)
 	if err != nil {
 		return AddressInfo{}, err
@@ -182,7 +183,7 @@ func parseAddressInfo(addr string) (AddressInfo, error) {
 }
 
 func AddressFromString(addr string) (*AddressInfo, error) {
-	info, err := parseAddressInfo(addr)
+	info, err := ParseAddressInfo(addr)
 	if err != nil {
 		return nil, err
 	}

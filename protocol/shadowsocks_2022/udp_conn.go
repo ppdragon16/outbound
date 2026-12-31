@@ -38,7 +38,7 @@ type UdpConn struct {
 	udpCipher          cipher.AEAD // non-nil for 2022-blake3-chacha20-poly1305 (XChaCha20-Poly1305)
 
 	pskList        [][]byte
-	identityHashes [][]byte
+	identityHashes [][16]byte
 	cipherBlocks   []cipher.Block
 	uPSK           []byte
 
@@ -49,6 +49,10 @@ type UdpConn struct {
 }
 
 func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt cipher.Block, blockCipherDecrypt cipher.Block, pskList [][]byte, uPSK []byte) (*UdpConn, error) {
+	return newUdpConnWithPrecomputed(conn, conf, blockCipherEncrypt, blockCipherDecrypt, pskList, uPSK, nil, nil, nil)
+}
+
+func newUdpConnWithPrecomputed(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt cipher.Block, blockCipherDecrypt cipher.Block, pskList [][]byte, uPSK []byte, udpCipher cipher.AEAD, identityHashes [][16]byte, cipherBlocks []cipher.Block) (*UdpConn, error) {
 	u := &UdpConn{
 		Conn:               conn,
 		cipherConf:         conf,
@@ -60,30 +64,38 @@ func NewUdpConn(conn net.Conn, conf *ciphers.CipherConf2022, blockCipherEncrypt 
 	fastrand.Read(u.sessionID[:])
 
 	if conf.NewBlockCipher == nil {
-		uc, err := conf.NewUDPAEAD(uPSK)
-		if err != nil {
-			return nil, err
+		if udpCipher == nil {
+			uc, err := conf.NewUDPAEAD(uPSK)
+			if err != nil {
+				return nil, err
+			}
+			if uc == nil {
+				return nil, fmt.Errorf("shadowsocks2022: missing UDP cipher constructor")
+			}
+			udpCipher = uc
 		}
-		if uc == nil {
-			return nil, fmt.Errorf("shadowsocks2022: missing UDP cipher constructor")
-		}
-		u.udpCipher = uc
+		u.udpCipher = udpCipher
 		return u, nil
 	}
 
 	if len(pskList) > 1 {
-		u.identityHashes = make([][]byte, len(pskList)-1)
-		u.cipherBlocks = make([]cipher.Block, len(pskList)-1)
-		for i := 0; i < len(pskList)-1; i++ {
-			// Precompute identity header hash and block cipher for multi-PSK EIH.
-			h := blake3.Sum512(pskList[i+1])
-			u.identityHashes[i] = h[:16]
+		if len(identityHashes) == len(pskList)-1 && len(cipherBlocks) == len(pskList)-1 {
+			u.identityHashes = identityHashes
+			u.cipherBlocks = cipherBlocks
+		} else {
+			u.identityHashes = make([][16]byte, len(pskList)-1)
+			u.cipherBlocks = make([]cipher.Block, len(pskList)-1)
+			for i := 0; i < len(pskList)-1; i++ {
+				// Precompute identity header hash and block cipher for multi-PSK EIH.
+				h := blake3.Sum512(pskList[i+1])
+				copy(u.identityHashes[i][:], h[:16])
 
-			bc, err := conf.NewBlockCipher(pskList[i])
-			if err != nil {
-				return nil, err
+				bc, err := conf.NewBlockCipher(pskList[i])
+				if err != nil {
+					return nil, err
+				}
+				u.cipherBlocks[i] = bc
 			}
-			u.cipherBlocks[i] = bc
 		}
 	}
 
@@ -188,7 +200,7 @@ func (c *UdpConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	// Identity Headers
 	currPos := 16
 	for i := 0; i < len(c.pskList)-1; i++ {
-		subtle.XORBytes(buf[currPos:currPos+16], c.identityHashes[i], separateHeader)
+		subtle.XORBytes(buf[currPos:currPos+16], c.identityHashes[i][:], separateHeader)
 		c.cipherBlocks[i].Encrypt(buf[currPos:currPos+16], buf[currPos:currPos+16])
 		currPos += 16
 	}

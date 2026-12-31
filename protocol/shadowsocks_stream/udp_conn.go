@@ -9,6 +9,7 @@ import (
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
 
@@ -78,11 +79,12 @@ func (c *UdpConn) writeTo(p []byte, addr socks.Addr) (n int, err error) {
 }
 
 func (c *UdpConn) WriteTo(p []byte, to string) (n int, err error) {
-	addr, err := socks.ParseAddr(to)
+	var addrBuf [socks.MaxAddrLen]byte
+	addr, err := socks.AppendParseAddr(to, addrBuf[:0])
 	if err != nil {
 		return 0, err
 	}
-	return c.writeTo(p, addr)
+	return c.writeTo(p, socks.Addr(addr))
 }
 
 func (c *UdpConn) Write(b []byte) (n int, err error) {
@@ -221,6 +223,9 @@ func (c *netPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *netPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if addr == nil {
 		return 0, fmt.Errorf("shadowsocks_stream: nil destination address")
+	}
+	if ap, err := protocol.ToAddrPort(addr); err == nil {
+		return c.WriteToAddrPort(p, ap)
 	}
 	return c.UdpConn.WriteTo(p, addr.String())
 }

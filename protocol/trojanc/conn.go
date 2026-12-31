@@ -24,7 +24,7 @@ const (
 
 type Conn struct {
 	net.Conn
-	addr    *socks5.AddressInfo
+	addr    socks5.AddressInfo
 	command byte
 	pass    [56]byte // Hex SHA224
 
@@ -54,8 +54,7 @@ type trojanCloseWriteConn struct {
 	netproxy.CloseWriter
 }
 
-// NewConn now accepts the pre-computed hexPass to save CPU cycles.
-func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []byte) net.Conn {
+func newConn(conn net.Conn, addr socks5.AddressInfo, network string, hexPass []byte) net.Conn {
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		w := &trojanCloseWriteConn{
 			Conn: Conn{
@@ -75,6 +74,15 @@ func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []
 	}
 	copy(c.pass[:], hexPass)
 	return c
+}
+
+// NewConn now accepts the pre-computed hexPass to save CPU cycles.
+func NewConn(conn net.Conn, addr *socks5.AddressInfo, network string, hexPass []byte) net.Conn {
+	var info socks5.AddressInfo
+	if addr != nil {
+		info = *addr
+	}
+	return newConn(conn, info, network, hexPass)
 }
 
 // WriteTo forwards downstream io.WriterTo / splice(2) or pooled 32 KiB copying
@@ -103,7 +111,11 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	var total int64
 	buf := pool.GetBuffer(32 << 10)
-	defer pool.PutBuffer(buf)
+	defer func() {
+		if buf != nil {
+			pool.PutBuffer(buf)
+		}
+	}()
 	for {
 		nr, rerr := r.Read(buf)
 		if nr > 0 {
@@ -133,6 +145,8 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 			break
 		}
 	}
+	pool.PutBuffer(buf)
+	buf = nil
 	n, err := netproxy.CopyPooledOrSplice(c.Conn, r)
 	return total + n, err
 }
@@ -163,7 +177,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		buf[curr] = c.command
 		curr++
 
-		aLen, err := socks5.WriteAddrInfoInplace(c.addr, buf[curr:])
+		aLen, err := socks5.WriteAddrInfoInplace(&c.addr, buf[curr:])
 		if err != nil {
 			return 0, fmt.Errorf("failed to write address: %w", err)
 		}

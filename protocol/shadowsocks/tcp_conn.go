@@ -25,7 +25,7 @@ const TCPChunkMaxLen = (1 << 14) - 1
 
 type TCPConn struct {
 	net.Conn
-	addr       *socks5.AddressInfo
+	addr       socks5.AddressInfo
 	cipherConf *ciphers.CipherConf
 	masterKey  []byte
 
@@ -56,7 +56,7 @@ type tcpCloseWriteConn struct {
 	netproxy.CloseWriter
 }
 
-func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr *socks5.AddressInfo) net.Conn {
+func newTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr socks5.AddressInfo) net.Conn {
 	if cw, ok := conn.(netproxy.CloseWriter); ok {
 		return &tcpCloseWriteConn{
 			TCPConn: TCPConn{
@@ -74,6 +74,14 @@ func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr 
 		cipherConf: conf,
 		masterKey:  masterKey,
 	}
+}
+
+func NewTCPConn(conn net.Conn, conf *ciphers.CipherConf, masterKey []byte, addr *socks5.AddressInfo) net.Conn {
+	var info socks5.AddressInfo
+	if addr != nil {
+		info = *addr
+	}
+	return newTCPConn(conn, conf, masterKey, info)
 }
 
 func (c *TCPConn) releaseReadStateLocked() {
@@ -128,8 +136,7 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 
 	// 2. Handshake: Receive and verify Salt
 	if !c.onceRead {
-		var saltStack [64]byte
-		salt := saltStack[:c.cipherConf.SaltLen]
+		salt := c.lenReadBuf[:c.cipherConf.SaltLen]
 		if _, err = io.ReadFull(c.reader, salt); err != nil {
 			return 0, err
 		}
@@ -224,7 +231,7 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 	var addrMetadata []byte
 	if !c.onceWrite {
 		var addrStack [512]byte // Large enough for any SOCKS5 address
-		aLen, err := socks5.WriteAddrInfoInplace(c.addr, addrStack[:])
+		aLen, err := socks5.WriteAddrInfoInplace(&c.addr, addrStack[:])
 		if err != nil {
 			return 0, err
 		}

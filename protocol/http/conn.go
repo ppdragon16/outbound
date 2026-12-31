@@ -14,7 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"strings"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +36,7 @@ var httpConnectHandshakeTimeout = netproxy.DialTimeout
 
 var (
 	httpReqLineRe         = regexp.MustCompile(`^\S+ \S+ HTTP/[\d.]+$`)
+	connectMethodReq      = &http.Request{Method: http.MethodConnect}
 	httpConnectReaderPool = sync.Pool{
 		New: func() any { return bufio.NewReader(nil) },
 	}
@@ -227,15 +228,19 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 		var req *http.Request
 		var plainTrailing []byte
+		directHTTP1Connect := !plainHTTPForward && !c.proxy.transport && !c.proxy.https
 		if plainHTTPForward {
 			// HTTP Request: parse only the header block and retain any bytes
 			// coalesced after \r\n\r\n (partial POST/PUT body, chunked prefix,
 			// pipelined request, or Upgrade payload) verbatim so split-body
 			// requests are streamed instead of failing req.WriteProxy.
 			r := bytes.NewReader(probe)
-			br := bufio.NewReader(r)
+			br := httpConnectReaderPool.Get().(*bufio.Reader)
+			br.Reset(r)
 			req, err = http.ReadRequest(br)
 			if err != nil {
+				br.Reset(nil)
+				httpConnectReaderPool.Put(br)
 				if errors.Is(err, io.ErrUnexpectedEOF) {
 					// Buffer partial headers and wait for more data without
 					// marking the handshake finished.
@@ -252,6 +257,8 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 			// br.Buffered(), which only reflects bytes prefetched into bufio's
 			// 4 KiB buffer and would drop any remaining bytes still in r.
 			consumed := len(probe) - r.Len() - br.Buffered()
+			br.Reset(nil)
+			httpConnectReaderPool.Put(br)
 			if consumed < len(probe) {
 				plainTrailing = probe[consumed:]
 			}
@@ -259,7 +266,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 			req.URL.Scheme = "http"
 			req.URL.Host = c.tgt
-		} else {
+		} else if !directHTTP1Connect {
 			// Arbitrary TCP
 
 			// HACK. http.ReadRequest also does this.
@@ -279,26 +286,31 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				return 0, err
 			}
 		}
-		if c.proxy.Host != "" {
-			req.Host = c.proxy.Host
-		} else if c.proxy.transport {
-			req.Host = "www.example.com"
-		}
-		if c.proxy.transport {
-			req.URL.Path = c.proxy.Path
-		}
-		req.Close = false
+		var proxyAuth string
 		if c.proxy.HaveAuth {
-			auth := c.proxy.basicAuth
-			if auth == "" {
-				auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.proxy.Username+":"+c.proxy.Password))
+			proxyAuth = c.proxy.basicAuth
+			if proxyAuth == "" {
+				proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.proxy.Username+":"+c.proxy.Password))
 			}
-			req.Header.Set("Proxy-Authorization", auth)
 		}
-		// https://www.rfc-editor.org/rfc/rfc7230#appendix-A.1.2
-		// As a result, clients are encouraged not to send the Proxy-Connection header field in any requests.
-		if len(req.Header.Values("Proxy-Connection")) > 0 {
-			req.Header.Del("Proxy-Connection")
+		if req != nil {
+			if c.proxy.Host != "" {
+				req.Host = c.proxy.Host
+			} else if c.proxy.transport {
+				req.Host = "www.example.com"
+			}
+			if c.proxy.transport {
+				req.URL.Path = c.proxy.Path
+			}
+			req.Close = false
+			if proxyAuth != "" {
+				req.Header.Set("Proxy-Authorization", proxyAuth)
+			}
+			// https://www.rfc-editor.org/rfc/rfc7230#appendix-A.1.2
+			// As a result, clients are encouraged not to send the Proxy-Connection header field in any requests.
+			if len(req.Header.Values("Proxy-Connection")) > 0 {
+				req.Header.Del("Proxy-Connection")
+			}
 		}
 
 		connectHttp1 := func(rawConn net.Conn) (n int, err error) {
@@ -319,20 +331,39 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 			}()
 			if plainHTTPForward {
-				var hdrBuf bytes.Buffer
-				fmt.Fprintf(&hdrBuf, "%s %s %s\r\n", req.Method, req.URL.String(), req.Proto)
+				var hdrBuf pool.PooledBuffer
+				hdrBuf.Grow(512 + len(plainTrailing))
+				defer hdrBuf.Reset()
+				_, _ = hdrBuf.WriteString(req.Method)
+				_ = hdrBuf.WriteByte(' ')
+				_, _ = hdrBuf.WriteString(req.URL.String())
+				_ = hdrBuf.WriteByte(' ')
+				_, _ = hdrBuf.WriteString(req.Proto)
+				_, _ = hdrBuf.WriteString("\r\n")
 				if req.Host != "" {
-					fmt.Fprintf(&hdrBuf, "Host: %s\r\n", req.Host)
+					_, _ = hdrBuf.WriteString("Host: ")
+					_, _ = hdrBuf.WriteString(req.Host)
+					_, _ = hdrBuf.WriteString("\r\n")
 				}
 				if len(req.TransferEncoding) > 0 {
-					fmt.Fprintf(&hdrBuf, "Transfer-Encoding: %s\r\n", strings.Join(req.TransferEncoding, ", "))
+					_, _ = hdrBuf.WriteString("Transfer-Encoding: ")
+					for i, te := range req.TransferEncoding {
+						if i > 0 {
+							_, _ = hdrBuf.WriteString(", ")
+						}
+						_, _ = hdrBuf.WriteString(te)
+					}
+					_, _ = hdrBuf.WriteString("\r\n")
 				} else if req.ContentLength > 0 && req.Header.Get("Content-Length") == "" {
-					fmt.Fprintf(&hdrBuf, "Content-Length: %d\r\n", req.ContentLength)
+					_, _ = hdrBuf.WriteString("Content-Length: ")
+					var numBuf [20]byte
+					_, _ = hdrBuf.Write(strconv.AppendInt(numBuf[:0], req.ContentLength, 10))
+					_, _ = hdrBuf.WriteString("\r\n")
 				}
 				_ = req.Header.Write(&hdrBuf)
-				hdrBuf.WriteString("\r\n")
+				_, _ = hdrBuf.WriteString("\r\n")
 				if len(plainTrailing) > 0 {
-					hdrBuf.Write(plainTrailing)
+					_, _ = hdrBuf.Write(plainTrailing)
 				}
 				if _, err = rawConn.Write(hdrBuf.Bytes()); err != nil {
 					return 0, err
@@ -346,9 +377,40 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				}
 				return len(b), nil
 			} else {
-				err = req.WriteProxy(rawConn)
-				if err != nil {
-					return 0, err
+				readReq := req
+				if directHTTP1Connect {
+					host := c.tgt
+					if c.proxy.Host != "" {
+						host = c.proxy.Host
+					}
+					need := 26 + len(host) + len(c.tgt) + len(proxyAuth) + 28
+					var stackBuf [256]byte
+					var reqBytes []byte
+					if need <= len(stackBuf) {
+						reqBytes = stackBuf[:0]
+					} else {
+						reqBytes = make([]byte, 0, need)
+					}
+					reqBytes = append(reqBytes, "CONNECT "...)
+					reqBytes = append(reqBytes, c.tgt...)
+					reqBytes = append(reqBytes, " HTTP/1.1\r\nHost: "...)
+					reqBytes = append(reqBytes, host...)
+					reqBytes = append(reqBytes, "\r\n"...)
+					if proxyAuth != "" {
+						reqBytes = append(reqBytes, "Proxy-Authorization: "...)
+						reqBytes = append(reqBytes, proxyAuth...)
+						reqBytes = append(reqBytes, "\r\n"...)
+					}
+					reqBytes = append(reqBytes, "\r\n"...)
+					if _, err = rawConn.Write(reqBytes); err != nil {
+						return 0, err
+					}
+					readReq = connectMethodReq
+				} else {
+					err = req.WriteProxy(rawConn)
+					if err != nil {
+						return 0, err
+					}
 				}
 				// We should read tcp connection here, and we will be guaranteed higher priority by chShakeFinished.
 				//
@@ -361,7 +423,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 				// the isHttpReq path above never allocates a reader.
 				br := httpConnectReaderPool.Get().(*bufio.Reader)
 				br.Reset(rawConn)
-				resp, err := http.ReadResponse(br, req)
+				resp, err := http.ReadResponse(br, readReq)
 				if err != nil {
 					br.Reset(nil)
 					httpConnectReaderPool.Put(br)
@@ -594,7 +656,11 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	var total int64
 	buf := pool.GetBuffer(32 << 10)
-	defer pool.PutBuffer(buf)
+	defer func() {
+		if buf != nil {
+			pool.PutBuffer(buf)
+		}
+	}()
 	for c.established.Load() == nil {
 		nr, rerr := r.Read(buf)
 		if nr > 0 {
@@ -614,6 +680,8 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 			return total, rerr
 		}
 	}
+	pool.PutBuffer(buf)
+	buf = nil
 	if p := c.established.Load(); p != nil {
 		n, err := netproxy.CopyPooledOrSplice(*p, r)
 		return total + n, err
