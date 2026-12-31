@@ -37,3 +37,23 @@ func TestWrapfNil(t *testing.T) {
 		t.Fatalf("Wrapf(nil) should return nil, got %v", err)
 	}
 }
+
+type testCustomErr struct{ msg string }
+
+func (e *testCustomErr) Error() string { return e.msg }
+
+func TestErrorfMultiWrap(t *testing.T) {
+	e1 := errors.New("first")
+	e2 := &testCustomErr{msg: "second"}
+	err := Errorf("failed: %w (%w)", e1, e2)
+	if !errors.Is(err, e1) {
+		t.Fatalf("expected errors.Is(err, e1) to be true, got %v", err)
+	}
+	var ce *testCustomErr
+	if !errors.As(err, &ce) || ce != e2 {
+		t.Fatalf("expected errors.As(err, &ce) to find e2, got %v", ce)
+	}
+	if got := err.Error(); strings.Count(got, "first") != 1 || strings.Count(got, "second") != 1 {
+		t.Fatalf("expected non-duplicated message, got %q", got)
+	}
+}

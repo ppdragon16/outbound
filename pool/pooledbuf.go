@@ -161,6 +161,9 @@ func (b *PooledBuffer) Grow(n int) {
 // array is NOT returned to the pool — the caller is responsible for it.
 // Required to satisfy utls.BytesBuffer (injected by dae via NewBytesBufferFunc).
 func (b *PooledBuffer) Detach() []byte {
+	if b.buf != nil {
+		AbandonBuffer(b.buf)
+	}
 	data := b.buf[b.off:]
 	b.buf = nil
 	b.off = 0

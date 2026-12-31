@@ -227,3 +227,22 @@ func TestPooledBufferReadFromNExactEOF(t *testing.T) {
 		t.Fatalf("Bytes = %q, want %q", b.Bytes(), "12345")
 	}
 }
+
+func TestPooledBufferDetachUpdatesAbandonedStats(t *testing.T) {
+	b := NewPooledBuffer()
+	b.Write(bytes.Repeat([]byte("a"), 128))
+	idx := exactClassIndex(cap(b.buf))
+	if idx < 0 {
+		t.Fatalf("expected class-sized buffer, got cap=%d", cap(b.buf))
+	}
+	var before, after StatsSnapshot
+	PoolStats(&before)
+	detached := b.Detach()
+	PoolStats(&after)
+	if len(detached) != 128 {
+		t.Fatalf("detached len = %d, want 128", len(detached))
+	}
+	if after[idx].Abandoned != before[idx].Abandoned+1 {
+		t.Fatalf("Abandoned[%d] = %d -> %d, want +1", idx, before[idx].Abandoned, after[idx].Abandoned)
+	}
+}

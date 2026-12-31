@@ -55,7 +55,7 @@ type djbChaCha20Stream struct {
 	nonce     [8]byte
 	counterHi uint32
 	rem       uint64
-	inner     *chacha20.Cipher
+	inner     chacha20.Cipher
 }
 
 func inexactOverlap(x, y []byte) bool {
@@ -96,7 +96,7 @@ func (c *djbChaCha20Stream) XORKeyStream(dst, src []byte) {
 			if err != nil {
 				panic(err)
 			}
-			c.inner = inner
+			c.inner = *inner
 			c.rem = chacha20EpochBytes
 		}
 		chunk := len(src)
@@ -122,7 +122,7 @@ func newChaCha20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	}
 	s := &djbChaCha20Stream{
 		rem:   chacha20EpochBytes,
-		inner: inner,
+		inner: *inner,
 	}
 	copy(s.key[:], key)
 	copy(s.nonce[:], iv)
@@ -140,15 +140,13 @@ func newRC4Stream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
 	return rc4.NewCipher(key)
 }
 
-type NoneStream struct {
-	cipher.Stream
-}
+type NoneStream struct{}
 
 func (*NoneStream) XORKeyStream(dst, src []byte) {
 	copy(dst, src)
 }
 
-var noneStreamSingleton cipher.Stream = new(NoneStream)
+var noneStreamSingleton cipher.Stream = (*NoneStream)(nil)
 
 func newNoneStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
 	return noneStreamSingleton, nil
@@ -186,6 +184,12 @@ func (ci *cipherInfo) makeStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, e
 		return ci.newFromBlock(block, iv, doe), nil
 	}
 	return ci.newStream(key, iv, doe)
+}
+
+// IsStreamCipher reports whether method is a supported legacy stream cipher.
+func IsStreamCipher(method string) bool {
+	_, ok := streamCipherMethod[method]
+	return ok
 }
 
 var streamCipherMethod = map[string]*cipherInfo{

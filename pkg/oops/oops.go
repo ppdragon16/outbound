@@ -100,6 +100,11 @@ func Tags(tags ...string) OopsErrorBuilder {
 func (b OopsErrorBuilder) Errorf(format string, args ...any) error {
 	fe := fmt.Errorf(format, args...)
 	wrapped := errors.Unwrap(fe)
+	if wrapped == nil {
+		if _, ok := fe.(interface{ Unwrap() []error }); ok {
+			wrapped = fe
+		}
+	}
 	return &OopsError{
 		domain:            b.domain,
 		message:           fe.Error(),

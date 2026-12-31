@@ -1,7 +1,6 @@
 package netproxy
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -30,12 +29,10 @@ func NewAddr(network, address string) (addr net.Addr) {
 		if common.CouldBeIP(host) {
 			if addrport, err := netip.ParseAddrPort(address); err == nil {
 				switch network {
-				case "tcp":
+				case "tcp", "tcp4", "tcp6":
 					return net.TCPAddrFromAddrPort(addrport)
-				case "udp":
+				case "udp", "udp4", "udp6":
 					return net.UDPAddrFromAddrPort(addrport)
-				default:
-					panic(fmt.Sprintf("unknown network type: %v", network))
 				}
 			}
 		}

@@ -85,6 +85,15 @@ func TestChaCha20(t *testing.T) {
 	testBlockCipher(t, "chacha20")
 }
 
+func TestIsStreamCipher(t *testing.T) {
+	if !IsStreamCipher("chacha20") || !IsStreamCipher("aes-128-cfb") || !IsStreamCipher("none") {
+		t.Fatal("expected known stream ciphers to return true")
+	}
+	if IsStreamCipher("aes-128-gcm") || IsStreamCipher("salsa20") || IsStreamCipher("unknown") {
+		t.Fatal("expected non-stream/dropped ciphers to return false")
+	}
+}
+
 var cipherKey = make([]byte, 64)
 var cipherIv = make([]byte, 64)
 
