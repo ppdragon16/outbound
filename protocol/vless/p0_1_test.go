@@ -426,3 +426,50 @@ func TestPacketAddrAndXUDPSteadyStateAllocs(t *testing.T) {
 		}
 	})
 }
+
+func TestXUDPListenPacketEmptyAddr(t *testing.T) {
+	p := &pipeParentDialer{serverConn: make(chan net.Conn, 1)}
+	d, err := NewDialer(p, protocol.Header{
+		ProxyAddress: "127.0.0.1:443",
+		Password:     testUUID,
+		Flags:        protocol.Flags_VLess_UseXUDP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := d.ListenPacket(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenPacket empty addr with xudp failed: %v", err)
+	}
+	defer pc.Close()
+	srv := <-p.serverConn
+	defer srv.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		// VLESS mux header: ver(1)+uuid(16)+addonsLen(1)+cmdMux(1) = 19 bytes.
+		hdr := make([]byte, 19)
+		if _, err := io.ReadFull(srv, hdr); err != nil {
+			srvErr <- err
+			return
+		}
+		if hdr[18] != 0x03 { // cmdMux
+			srvErr <- errors.New("expected mux command byte")
+			return
+		}
+		// Drain the XUDP frame written alongside the VLESS header on net.Pipe().
+		buf := make([]byte, 64)
+		if _, err := srv.Read(buf); err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- nil
+	}()
+	xpc := pc.(*vision.XUDPPacketConn)
+	if _, err := xpc.WriteToAddrPort([]byte("hi"), netip.MustParseAddrPort("1.1.1.1:53")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatal(err)
+	}
+}

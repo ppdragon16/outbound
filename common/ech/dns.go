@@ -365,14 +365,17 @@ func queryHTTPSUDP(ctx context.Context, domain, addr string) ([]byte, time.Durat
 		return nil, 0, false, fmt.Errorf("ech: dial DNS UDP %s: %w", addr, err)
 	}
 	defer conn.Close()
-	if ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-		defer stop()
-	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(dnsQueryTimeout))
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+		defer stop()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, fmt.Errorf("ech: DNS UDP %s: %w", addr, err)
 	}
 	if _, err := conn.Write(wire); err != nil {
 		return nil, 0, false, fmt.Errorf("ech: write DNS UDP %s: %w", addr, err)
@@ -408,14 +411,18 @@ func queryHTTPSTCP(ctx context.Context, domain, addr string) ([]byte, time.Durat
 		return nil, 0, fmt.Errorf("ech: dial DNS TCP %s: %w", addr, err)
 	}
 	defer conn.Close()
-	if ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-		defer stop()
-	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(dnsQueryTimeout))
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+		defer stop()
+	}
+	if err := ctx.Err(); err != nil {
+		pool.PutBuffer(qbuf)
+		return nil, 0, fmt.Errorf("ech: DNS TCP %s: %w", addr, err)
 	}
 	_, err = conn.Write(qbuf[:qLen])
 	if err != nil {

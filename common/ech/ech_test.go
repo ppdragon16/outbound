@@ -569,3 +569,88 @@ func TestStateSingleflightCacheUpdateAndAllocs(t *testing.T) {
 		t.Fatal("Resolve must reject malformed custom resolver output")
 	}
 }
+
+func TestECHPerDomainCacheAndDNSCancel(t *testing.T) {
+	_, listA, _ := makeTestECHConfigList(t, 0x01, "a.example")
+	_, listB, _ := makeTestECHConfigList(t, 0x02, "b.example")
+
+	SetResolver(func(_ context.Context, domain string) ([]byte, time.Duration, error) {
+		if domain == "a.example" {
+			return listA, time.Minute, nil
+		}
+		return listB, time.Minute, nil
+	})
+	defer SetResolver(nil)
+
+	st, err := NewState(Options{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	gotA, err := st.Resolve(ctx, "a.example")
+	if err != nil || !bytes.Equal(gotA, listA) {
+		t.Fatalf("resolve a.example err=%v mismatch", err)
+	}
+	gotB, err := st.Resolve(ctx, "b.example")
+	if err != nil || !bytes.Equal(gotB, listB) {
+		t.Fatalf("resolve b.example err=%v mismatch", err)
+	}
+	// HandleRejection for a.example must not overwrite b.example.
+	if _, ok := st.HandleRejection("a.example", &tls.ECHRejectionError{RetryConfigList: listB}); !ok {
+		t.Fatal("HandleRejection should accept valid retry config")
+	}
+	// Switch resolver to fail to verify cache isolation.
+	SetResolver(func(context.Context, string) ([]byte, time.Duration, error) {
+		return nil, 0, errors.New("resolver should not be called")
+	})
+	if gotA2, err := st.Resolve(ctx, "a.example"); err != nil || !bytes.Equal(gotA2, listB) {
+		t.Fatalf("expected updated a.example, err=%v", err)
+	}
+	// b.example must still be cached with listB; update a.example to listA and check b stays listB.
+	if _, ok := st.HandleRejection("a.example", &tls.ECHRejectionError{RetryConfigList: listA}); !ok {
+		t.Fatal("HandleRejection should accept listA")
+	}
+	if gotB2, err := st.Resolve(ctx, "b.example"); err != nil || !bytes.Equal(gotB2, listB) {
+		t.Fatalf("b.example cache poisoned by a.example rejection: err=%v", err)
+	}
+
+	// Cache is bounded at maxECHCacheEntries.
+	SetResolver(func(context.Context, string) ([]byte, time.Duration, error) {
+		return listA, time.Minute, nil
+	})
+	stCap, err := NewState(Options{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxECHCacheEntries + 10 {
+		if _, err := stCap.Resolve(ctx, "d"+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))+".example"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stCap.mu.RLock()
+	cacheLen := len(stCap.cache)
+	stCap.mu.RUnlock()
+	if cacheLen > maxECHCacheEntries {
+		t.Fatalf("ECH cache exceeded cap: %d > %d", cacheLen, maxECHCacheEntries)
+	}
+
+	// queryHTTPSUDP / queryHTTPSTCP return promptly when ctx is already canceled.
+	oldHolder := defaultDialer.Load()
+	defaultDialer.Store(&dialerHolder{
+		fn: func(context.Context, string, string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			t.Cleanup(func() { _ = c2.Close() })
+			return c1, nil
+		},
+		client: oldHolder.client,
+	})
+	defer defaultDialer.Store(oldHolder)
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, _, err := queryHTTPSUDP(cctx, "example.com", "1.1.1.1:53"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queryHTTPSUDP canceled ctx err=%v, want context.Canceled", err)
+	}
+	if _, _, err := queryHTTPSTCP(cctx, "example.com", "1.1.1.1:53"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queryHTTPSTCP canceled ctx err=%v, want context.Canceled", err)
+	}
+}

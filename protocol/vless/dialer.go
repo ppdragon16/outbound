@@ -114,11 +114,17 @@ func (d *Dialer) handshakeEncryption(ctx context.Context, conn net.Conn) (net.Co
 }
 
 func (d *Dialer) dialVLESS(ctx context.Context, network, addr string, mux bool) (*Conn, error) {
-	mdata, err := protocol.ParseMetadata(addr)
-	if err != nil {
-		return nil, err
+	var mdata protocol.Metadata
+	if mux && addr == "" {
+		mdata = protocol.Metadata{IsClient: true}
+	} else {
+		var err error
+		mdata, err = protocol.ParseMetadata(addr)
+		if err != nil {
+			return nil, err
+		}
+		mdata.IsClient = true
 	}
-	mdata.IsClient = true
 
 	conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
 	if err != nil {

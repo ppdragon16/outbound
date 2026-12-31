@@ -264,6 +264,7 @@ func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 
 	r := c.getReaderLocked()
 	var ap netip.AddrPort
+	var mapErr error
 	if c.isConnect {
 		ap = c.readDestAP
 		if !ap.IsValid() && c.dest != "" {
@@ -274,7 +275,7 @@ func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 		}
 	} else {
 		var err error
-		ap, err = c.readAddrLocked(r)
+		ap, mapErr, err = c.readAddrLocked(r)
 		if err != nil {
 			return 0, netip.AddrPort{}, err
 		}
@@ -285,6 +286,12 @@ func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 		return 0, netip.AddrPort{}, err
 	}
 	length := int(binary.BigEndian.Uint16(lenBuf))
+	if mapErr != nil {
+		if _, derr := io.CopyN(io.Discard, r, int64(length)); derr != nil {
+			return 0, netip.AddrPort{}, derr
+		}
+		return 0, netip.AddrPort{}, netproxy.DatagramDropped(mapErr)
+	}
 	if length > len(p) {
 		if _, derr := io.CopyN(io.Discard, r, int64(length)); derr != nil {
 			return 0, netip.AddrPort{}, derr
@@ -295,37 +302,37 @@ func (c *Conn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 	return n, ap, err
 }
 
-func (c *Conn) readAddrLocked(r io.Reader) (netip.AddrPort, error) {
+func (c *Conn) readAddrLocked(r io.Reader) (netip.AddrPort, error, error) {
 	if _, err := io.ReadFull(r, c.readScratch[:1]); err != nil {
-		return netip.AddrPort{}, err
+		return netip.AddrPort{}, nil, err
 	}
 	switch c.readScratch[0] {
 	case atypIPv4:
 		if _, err := io.ReadFull(r, c.readScratch[1:7]); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, nil, err
 		}
 		ip := netip.AddrFrom4(*(*[4]byte)(c.readScratch[1:5]))
 		port := binary.BigEndian.Uint16(c.readScratch[5:7])
-		return netip.AddrPortFrom(ip, port), nil
+		return netip.AddrPortFrom(ip, port), nil, nil
 	case atypIPv6:
 		if _, err := io.ReadFull(r, c.readScratch[1:19]); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, nil, err
 		}
 		ip := netip.AddrFrom16(*(*[16]byte)(c.readScratch[1:17])).Unmap()
 		port := binary.BigEndian.Uint16(c.readScratch[17:19])
-		return netip.AddrPortFrom(ip, port), nil
+		return netip.AddrPortFrom(ip, port), nil, nil
 	case atypDomain:
 		if _, err := io.ReadFull(r, c.readScratch[1:2]); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, nil, err
 		}
 		dlen := int(c.readScratch[1])
 		if dlen == 0 {
-			return netip.AddrPort{}, errors.New("uot: empty domain name")
+			return netip.AddrPort{}, nil, errors.New("uot: empty domain name")
 		}
 		buf := pool.GetBuffer(dlen + 2)
 		defer pool.PutBuffer(buf)
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, nil, err
 		}
 		host := string(buf[:dlen])
 		port := binary.BigEndian.Uint16(buf[dlen : dlen+2])
@@ -336,14 +343,14 @@ func (c *Conn) readAddrLocked(r io.Reader) (netip.AddrPort, error) {
 		}
 		ap, err := m.DomainIpMapping(&c.domainCache)
 		if err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, err, nil
 		}
 		if ap.Addr().Is4In6() {
 			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		}
-		return ap, nil
+		return ap, nil, nil
 	default:
-		return netip.AddrPort{}, fmt.Errorf("uot: unsupported address type: %#x", c.readScratch[0])
+		return netip.AddrPort{}, nil, fmt.Errorf("uot: unsupported address type: %#x", c.readScratch[0])
 	}
 }
 

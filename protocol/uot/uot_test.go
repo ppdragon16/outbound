@@ -197,3 +197,33 @@ func TestUoTV2SteadyStateAllocs(t *testing.T) {
 		t.Fatalf("steady-state WriteToAddrPort allocs = %v, want 0", allocs)
 	}
 }
+
+func TestUoTV2UnresolvableFQDNDrainsPayload(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	c := NewConn(cConn, false, "")
+	badHost := "nonexistent.invalid."
+	payload := []byte("drop-me-cleanly")
+	go func() {
+		frame := []byte{atypDomain, byte(len(badHost))}
+		frame = append(frame, badHost...)
+		frame = binary.BigEndian.AppendUint16(frame, 5353)
+		frame = binary.BigEndian.AppendUint16(frame, uint16(len(payload)))
+		frame = append(frame, payload...)
+		// Followed by a valid IPv4 frame to confirm stream alignment is preserved.
+		frame = append(frame, atypIPv4, 1, 2, 3, 4, 0, 53, 0, 2, 'o', 'k')
+		_, _ = sConn.Write(frame)
+	}()
+
+	buf := make([]byte, 64)
+	var dropped *netproxy.ErrDatagramDropped
+	if _, _, err := c.ReadFromAddrPort(buf); !errors.As(err, &dropped) {
+		t.Fatalf("expected ErrDatagramDropped for unresolvable FQDN, got %v", err)
+	}
+	n, ap, err := c.ReadFromAddrPort(buf)
+	if err != nil || ap != netip.MustParseAddrPort("1.2.3.4:53") || string(buf[:n]) != "ok" {
+		t.Fatalf("subsequent frame mismatch: n=%d ap=%v data=%q err=%v", n, ap, buf[:n], err)
+	}
+}

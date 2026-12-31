@@ -344,6 +344,13 @@ func ValidateDNS(raw string) error {
 	return fmt.Errorf("ech: invalid DNS address %q (expected https://..., host:port, or IP)", raw)
 }
 
+const maxECHCacheEntries = 64
+
+type echCacheEntry struct {
+	list     []byte
+	expireAt time.Time
+}
+
 // State holds runtime ECH resolution state and cache for one dialer.
 // A nil *State indicates ECH is disabled.
 type State struct {
@@ -352,10 +359,49 @@ type State struct {
 	dnsServer       string
 
 	mu       sync.RWMutex
+	cache    map[string]echCacheEntry
 	cached   []byte
 	expireAt time.Time
 
 	sf singleflight.Group
+}
+
+func (s *State) cacheKey(serverName string) string {
+	qname := s.queryServerName
+	if qname == "" {
+		qname = serverName
+	}
+	return strings.TrimSuffix(strings.TrimSpace(qname), ".")
+}
+
+func (s *State) putCacheLocked(qname string, list []byte, expireAt time.Time) {
+	if s.cache == nil {
+		s.cache = make(map[string]echCacheEntry)
+	}
+	if _, exists := s.cache[qname]; !exists && len(s.cache) >= maxECHCacheEntries {
+		now := time.Now()
+		for k, e := range s.cache {
+			if !now.Before(e.expireAt) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxECHCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, e := range s.cache {
+				if first || e.expireAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = e.expireAt
+					first = false
+				}
+			}
+			if !first {
+				delete(s.cache, oldestKey)
+			}
+		}
+	}
+	s.cache[qname] = echCacheEntry{list: list, expireAt: expireAt}
 }
 
 // NewState constructs a *State from opts, returning (nil, nil) when ECH is
@@ -389,8 +435,16 @@ func (s *State) Resolve(ctx context.Context, serverName string) ([]byte, error) 
 	if s == nil {
 		return nil, nil
 	}
+	qname := s.cacheKey(serverName)
 	now := time.Now()
 	s.mu.RLock()
+	if s.cache != nil {
+		if entry, ok := s.cache[qname]; ok && len(entry.list) > 0 && now.Before(entry.expireAt) {
+			cfg := entry.list
+			s.mu.RUnlock()
+			return cfg, nil
+		}
+	}
 	if len(s.cached) > 0 && now.Before(s.expireAt) {
 		cfg := s.cached
 		s.mu.RUnlock()
@@ -402,11 +456,6 @@ func (s *State) Resolve(ctx context.Context, serverName string) ([]byte, error) 
 		return s.staticConfig, nil
 	}
 
-	qname := s.queryServerName
-	if qname == "" {
-		qname = serverName
-	}
-	qname = strings.TrimSuffix(strings.TrimSpace(qname), ".")
 	if qname == "" {
 		return nil, errors.New("ech: empty server name for DNS HTTPS lookup")
 	}
@@ -430,8 +479,7 @@ func (s *State) Resolve(ctx context.Context, serverName string) ([]byte, error) 
 		}
 		ttl = max(minCacheTTL, min(maxCacheTTL, ttl))
 		s.mu.Lock()
-		s.cached = list
-		s.expireAt = time.Now().Add(ttl)
+		s.putCacheLocked(qname, list, time.Now().Add(ttl))
 		s.mu.Unlock()
 		return list, nil
 	})
@@ -458,9 +506,31 @@ func (s *State) Update(retryConfigList []byte) bool {
 		return false
 	}
 	cp := append([]byte(nil), retryConfigList...)
+	exp := time.Now().Add(defaultRetryTTL)
 	s.mu.Lock()
-	s.cached = cp
-	s.expireAt = time.Now().Add(defaultRetryTTL)
+	if s.queryServerName != "" {
+		s.putCacheLocked(s.cacheKey(""), cp, exp)
+	} else {
+		clear(s.cache)
+		s.cached = cp
+		s.expireAt = exp
+	}
+	s.mu.Unlock()
+	return true
+}
+
+func (s *State) updateFor(serverName string, retryConfigList []byte) bool {
+	if s == nil || len(retryConfigList) == 0 {
+		return false
+	}
+	if err := ValidateConfigList(retryConfigList); err != nil {
+		return false
+	}
+	cp := append([]byte(nil), retryConfigList...)
+	key := s.cacheKey(serverName)
+	exp := time.Now().Add(defaultRetryTTL)
+	s.mu.Lock()
+	s.putCacheLocked(key, cp, exp)
 	s.mu.Unlock()
 	return true
 }
@@ -473,7 +543,7 @@ func (s *State) HandleRejection(serverName string, err error) ([]byte, bool) {
 		return nil, false
 	}
 	retryList, ok := ExtractRetryConfigs(err)
-	if !ok || !s.Update(retryList) {
+	if !ok || !s.updateFor(serverName, retryList) {
 		return nil, false
 	}
 	logger.Debugf("ech: server rejected ECH for %s; retrying once with %d-byte retry_configs", serverName, len(retryList))
