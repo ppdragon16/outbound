@@ -56,18 +56,11 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 	}
 	serverName := query.Get("serverName")
 	if serverName == "" {
-		uHost := u.Hostname()
-		mHost := meekUrl.Hostname()
-		if uHost != "" {
-			if _, err := netip.ParseAddr(uHost); err == nil && mHost != "" {
-				if _, merr := netip.ParseAddr(mHost); merr != nil {
-					serverName = mHost
-				} else {
-					serverName = uHost
-				}
-			} else {
-				serverName = uHost
-			}
+		uHost, mHost := u.Hostname(), meekUrl.Hostname()
+		_, uIsIP := netip.ParseAddr(uHost)
+		_, mIsIP := netip.ParseAddr(mHost)
+		if uHost != "" && (uIsIP != nil || mHost == "" || mIsIP == nil) {
+			serverName = uHost
 		} else {
 			serverName = mHost
 		}

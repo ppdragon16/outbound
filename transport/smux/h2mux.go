@@ -95,6 +95,10 @@ func (s *h2MuxClientSession) SetOnIdle(fn func()) {
 
 func (s *h2MuxClientSession) notifyStreamClosed() {
 	if s.activeStreams.Add(-1) == 0 && !s.closed.Load() {
+		if s.markedDead.Load() {
+			_ = s.Close()
+			return
+		}
 		s.onIdleMu.Lock()
 		fn := s.onIdle
 		s.onIdleMu.Unlock()
@@ -120,6 +124,13 @@ func (s *h2MuxClientSession) OpenStream() (net.Conn, error) {
 	req = req.WithContext(reqCtx)
 
 	s.activeStreams.Add(1)
+	if s.IsClosed() {
+		pipeReader.Close()
+		pipeWriter.Close()
+		reqCancel()
+		s.notifyStreamClosed()
+		return nil, net.ErrClosed
+	}
 	sc := &h2StreamConn{
 		session: s,
 		writer:  pipeWriter,

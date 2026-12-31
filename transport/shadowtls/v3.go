@@ -243,9 +243,6 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 		hn, err := io.ReadFull(c.reader, c.readHdr[:tlsHeaderSize])
 		if err != nil {
 			if c.readClosed.Load() {
-				c.releaseReadBufferLocked()
-				c.readOffset = 0
-				c.readTarget = 0
 				return 0, net.ErrClosed
 			}
 			c.readOffset = hn
@@ -268,9 +265,6 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			tn, terr := io.ReadFull(c.reader, c.readHdr[tlsHeaderSize:tlsHMACHeaderSize])
 			if terr != nil {
 				if c.readClosed.Load() {
-					c.releaseReadBufferLocked()
-					c.readOffset = 0
-					c.readTarget = 0
 					return 0, net.ErrClosed
 				}
 				var netErr net.Error
@@ -294,9 +288,6 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 			if perr != nil {
 				if c.readClosed.Load() {
 					clear(p[:pn])
-					c.releaseReadBufferLocked()
-					c.readOffset = 0
-					c.readTarget = 0
 					return 0, net.ErrClosed
 				}
 				var netErr net.Error
@@ -344,9 +335,6 @@ func (c *verifiedConn) Read(p []byte) (int, error) {
 		frame, err := c.readRecord()
 		if err != nil {
 			if c.readClosed.Load() {
-				c.releaseReadBufferLocked()
-				c.readOffset = 0
-				c.readTarget = 0
 				return 0, net.ErrClosed
 			}
 			var netErr net.Error

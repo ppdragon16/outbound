@@ -117,6 +117,7 @@ type ReuseManager struct {
 	entries    []*reuseEntry
 	sweepTimer *time.Timer
 	sweepAt    time.Time
+	sweepGen   uint64
 }
 
 // NewReuseManager constructs a ReuseManager from cfg and makeTransport.
@@ -150,6 +151,7 @@ func (m *ReuseManager) Close() error {
 	m.mu.Lock()
 	m.closed = true
 	if m.sweepTimer != nil {
+		m.sweepGen++
 		m.sweepTimer.Stop()
 		m.sweepTimer = nil
 		m.sweepAt = time.Time{}
@@ -218,6 +220,7 @@ func (m *ReuseManager) scheduleSweepLocked(now time.Time) {
 	}
 	if earliest.IsZero() {
 		if m.sweepTimer != nil {
+			m.sweepGen++
 			m.sweepTimer.Stop()
 			m.sweepTimer = nil
 			m.sweepAt = time.Time{}
@@ -232,11 +235,17 @@ func (m *ReuseManager) scheduleSweepLocked(now time.Time) {
 		wait = time.Millisecond
 	}
 	m.sweepAt = earliest
+	m.sweepGen++
+	gen := m.sweepGen
 	if m.sweepTimer != nil {
 		m.sweepTimer.Stop()
 	}
 	m.sweepTimer = time.AfterFunc(wait, func() {
 		m.mu.Lock()
+		if gen != m.sweepGen {
+			m.mu.Unlock()
+			return
+		}
 		m.sweepTimer = nil
 		m.sweepAt = time.Time{}
 		if m.closed {

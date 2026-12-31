@@ -344,9 +344,7 @@ func parseSip003Bool(v string, hasEq bool) bool {
 	return b
 }
 
-func splitSip003(s string) []string {
-	var parts []string
-	start := 0
+func indexUnescaped(s string, sep byte) int {
 	escaped := false
 	for i := 0; i < len(s); i++ {
 		if escaped {
@@ -357,13 +355,23 @@ func splitSip003(s string) []string {
 			escaped = true
 			continue
 		}
-		if s[i] == ';' {
-			parts = append(parts, s[start:i])
-			start = i + 1
+		if s[i] == sep {
+			return i
 		}
 	}
-	parts = append(parts, s[start:])
-	return parts
+	return -1
+}
+
+func splitSip003(s string) []string {
+	var parts []string
+	for {
+		i := indexUnescaped(s, ';')
+		if i < 0 {
+			return append(parts, s)
+		}
+		parts = append(parts, s[:i])
+		s = s[i+1:]
+	}
 }
 
 func unescapeSip003(s string) string {
@@ -382,19 +390,8 @@ func unescapeSip003(s string) string {
 }
 
 func splitSip003KV(field string) (k, v string, hasEq bool) {
-	escaped := false
-	for i := 0; i < len(field); i++ {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if field[i] == '\\' {
-			escaped = true
-			continue
-		}
-		if field[i] == '=' {
-			return unescapeSip003(field[:i]), unescapeSip003(field[i+1:]), true
-		}
+	if i := indexUnescaped(field, '='); i >= 0 {
+		return unescapeSip003(field[:i]), unescapeSip003(field[i+1:]), true
 	}
 	return unescapeSip003(field), "", false
 }
@@ -460,22 +457,7 @@ func ParseSip003Opts(opts string) Sip003Opts {
 func ParseSip003(plugin string) Sip003 {
 	var sip003 Sip003
 	var name, opts string
-	escaped := false
-	sep := -1
-	for i := 0; i < len(plugin); i++ {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if plugin[i] == '\\' {
-			escaped = true
-			continue
-		}
-		if plugin[i] == ';' {
-			sep = i
-			break
-		}
-	}
+	sep := indexUnescaped(plugin, ';')
 	if sep >= 0 {
 		name = unescapeSip003(plugin[:sep])
 		opts = plugin[sep+1:]

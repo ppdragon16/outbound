@@ -176,11 +176,15 @@ func (s *Session) popData() (dataFrame, bool) {
 		default:
 		}
 	}
+	s.signalDataSpace()
+	return df, true
+}
+
+func (s *Session) signalDataSpace() {
 	select {
 	case s.dataSpace <- struct{}{}:
 	default:
 	}
-	return df, true
 }
 
 func (s *Session) drainDataOnExit() {

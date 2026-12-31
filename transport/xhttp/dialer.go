@@ -53,12 +53,13 @@ type DialerConfig struct {
 // Dialer implements netproxy.Dialer on top of an XHTTP Client.
 type Dialer struct {
 	protocol.StatelessDialer
-	mu     sync.Mutex
-	closed atomic.Bool
-	client *Client
-	addr   string
-	cfg    DialerConfig
-	option *dialer.ExtraOption
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	closed      atomic.Bool
+	client      *Client
+	addr        string
+	cfg         DialerConfig
+	option      *dialer.ExtraOption
 }
 
 var closedChan = func() chan struct{} {
@@ -383,6 +384,8 @@ func NewDialer(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.Ex
 }
 
 func (d *Dialer) Connect() error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	if d.ParentDialer != nil {
 		if err := d.StatelessDialer.Connect(); err != nil {
 			return err
@@ -434,6 +437,8 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 }
 
 func (d *Dialer) Disconnect() error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	d.closed.Store(true)
 	d.mu.Lock()
 	client := d.client

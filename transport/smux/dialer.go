@@ -206,10 +206,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 				continue
 			}
 			alive = append(alive, ps)
-			if chosen == nil && (s.Brutal.Enabled || s.Concurrency <= 0 || ps.NumStreams()+ps.reserved < s.Concurrency) {
-				if h2, ok := ps.muxSession.(*h2MuxClientSession); ok && !h2.CanAcceptStream() {
-					continue
-				}
+			if chosen == nil && s.canPickSessionLocked(ps) {
 				chosen = ps
 			}
 		}
@@ -265,7 +262,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 					if existing.IsClosed() || existing.IsStreamIDFull() {
 						continue
 					}
-					if s.Brutal.Enabled || s.Concurrency <= 0 || existing.NumStreams()+existing.reserved < s.Concurrency {
+					if s.canPickSessionLocked(existing) {
 						fallback = existing
 						break
 					}
@@ -581,6 +578,16 @@ func (s *Smux) replenish() {
 // releaseReservation decrements the reserved-stream count for a session after
 // OpenStream succeeds, so the reservation tracked in getSession is retired and
 // the opened stream is now reflected in NumStreams.
+func (s *Smux) canPickSessionLocked(ps *pooledSession) bool {
+	if !(s.Brutal.Enabled || s.Concurrency <= 0 || ps.NumStreams()+ps.reserved < s.Concurrency) {
+		return false
+	}
+	if h2, ok := ps.muxSession.(*h2MuxClientSession); ok && !h2.CanAcceptStream() {
+		return false
+	}
+	return true
+}
+
 func (s *Smux) releaseReservation(ps *pooledSession) {
 	s.mu.Lock()
 	if ps.reserved > 0 {

@@ -85,7 +85,7 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 	var p unsafe.Pointer
 	c.closeConn = ic
 	if tlsConn, ok := ic.(*utls.Conn); ok {
-		c.Conn = tlsConn.NetConn()
+		c.Conn = unwrapFragmentConn(tlsConn.NetConn())
 		c.tlsConn = tlsConn
 		if useBuffers(tlsConn) {
 			return c, nil
@@ -93,12 +93,12 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		t = reflect.TypeOf(tlsConn).Elem()
 		p = unsafe.Pointer(tlsConn)
 	} else if tlsConn, ok := ic.(*xtls.Conn); ok {
-		c.Conn = tlsConn.NetConn()
+		c.Conn = unwrapFragmentConn(tlsConn.NetConn())
 		c.tlsConn = tlsConn
 		t = reflect.TypeOf(tlsConn).Elem()
 		p = unsafe.Pointer(tlsConn)
 	} else if utlsConn, ok := ic.(*utls.UConn); ok {
-		c.Conn = utlsConn.NetConn()
+		c.Conn = unwrapFragmentConn(utlsConn.NetConn())
 		c.tlsConn = utlsConn
 		if useBuffers(utlsConn.Conn) {
 			return c, nil
@@ -107,7 +107,7 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		p = unsafe.Pointer(utlsConn.Conn)
 	} else if realityConn, ok := ic.(*tls.RealityUConn); ok {
 		// logrus.Infoln("realityConn")
-		c.Conn = realityConn.NetConn()
+		c.Conn = unwrapFragmentConn(realityConn.NetConn())
 		c.tlsConn = realityConn.UConn
 		if useBuffers(realityConn.Conn) {
 			return c, nil
@@ -116,13 +116,6 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		p = unsafe.Pointer(realityConn.Conn)
 	} else {
 		return nil, fmt.Errorf("XTLS only supports TLS and REALITY directly for now: %T", ic)
-	}
-	// Unwrap FragmentConn so directWrite never treats inner TLS ciphertext
-	// starting with 0x16 as a plaintext ClientHello and preserves splice(2).
-	if fc, ok := c.Conn.(*tls.FragmentConn); ok {
-		if raw, ok := fc.Upstream().(net.Conn); ok {
-			c.Conn = raw
-		}
 	}
 	// Fallback for TLS implementations without VisionReadBuffers
 	// (crypto/tls always lands here, and so do utls builds that predate the
@@ -164,4 +157,15 @@ func NewConn(conn net.Conn, userUUID []byte) (*Conn, error) {
 		c.rawInput = raw
 	}
 	return c, nil
+}
+
+func unwrapFragmentConn(c net.Conn) net.Conn {
+	// Unwrap FragmentConn so directWrite never treats inner TLS ciphertext
+	// starting with 0x16 as a plaintext ClientHello and preserves splice(2).
+	if fc, ok := c.(*tls.FragmentConn); ok {
+		if raw, ok := fc.Upstream().(net.Conn); ok {
+			return raw
+		}
+	}
+	return c
 }

@@ -379,6 +379,14 @@ func (s *Stream) acquireSendWindow(want uint32) (uint32, error) {
 func (s *Stream) enqueueData(df dataFrame) error {
 	s.enqueueMu.Lock()
 	defer s.enqueueMu.Unlock()
+	// Re-signal dataSpace if this writer consumed a wake token and exits
+	// without enqueueing so another blocked writer cannot stall forever.
+	signalSpace := false
+	defer func() {
+		if signalSpace {
+			s.session.signalDataSpace()
+		}
+	}()
 
 	for {
 		s.sendMu.Lock()
@@ -409,12 +417,14 @@ func (s *Stream) enqueueData(df dataFrame) error {
 
 		ok, qClosed := s.session.tryEnqueueData(df)
 		if ok {
+			signalSpace = false
 			if timer != nil {
 				timer.Stop()
 			}
 			return nil
 		}
 		if qClosed {
+			signalSpace = false
 			if timer != nil {
 				timer.Stop()
 			}
@@ -423,6 +433,7 @@ func (s *Stream) enqueueData(df dataFrame) error {
 
 		select {
 		case <-s.session.dataSpace:
+			signalSpace = true
 		case <-s.sendNotify:
 		case <-s.streamDie:
 			if timer != nil {

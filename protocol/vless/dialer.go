@@ -115,7 +115,7 @@ func (d *Dialer) handshakeEncryption(ctx context.Context, conn net.Conn) (net.Co
 
 func (d *Dialer) dialVLESS(ctx context.Context, network, addr string, mux bool) (*Conn, error) {
 	var mdata protocol.Metadata
-	if mux && addr == "" {
+	if mux && network == "udp" && addr == "" {
 		mdata = protocol.Metadata{IsClient: true}
 	} else {
 		var err error

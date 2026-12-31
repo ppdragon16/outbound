@@ -66,13 +66,15 @@ func (c *earlyDataConn) finishDialLocked(wc *conn, err error) {
 
 func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) {
 	c.dialMu.Lock()
-	defer c.dialMu.Unlock()
 
 	if c.dialed.Load() {
-		return c.conn, 0, c.dialErr
+		wc, err := c.conn, c.dialErr
+		c.dialMu.Unlock()
+		return wc, 0, err
 	}
 	if c.closed.Load() {
 		c.finishDialLocked(nil, net.ErrClosed)
+		c.dialMu.Unlock()
 		return nil, 0, net.ErrClosed
 	}
 
@@ -80,6 +82,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 	wdl := c.writeDeadline
 	c.dlMu.Unlock()
 	if !wdl.IsZero() && !time.Now().Before(wdl) {
+		c.dialMu.Unlock()
 		return nil, 0, os.ErrDeadlineExceeded
 	}
 
@@ -103,6 +106,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 			werr = net.ErrClosed
 		}
 		c.finishDialLocked(nil, werr)
+		c.dialMu.Unlock()
 		return nil, 0, werr
 	}
 
@@ -110,6 +114,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 	if c.closed.Load() {
 		_ = rc.Close()
 		c.finishDialLocked(nil, net.ErrClosed)
+		c.dialMu.Unlock()
 		return nil, 0, net.ErrClosed
 	}
 	c.dlMu.Lock()
@@ -117,6 +122,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 		c.dlMu.Unlock()
 		_ = rc.Close()
 		c.finishDialLocked(nil, net.ErrClosed)
+		c.dialMu.Unlock()
 		return nil, 0, net.ErrClosed
 	}
 	if !c.rawReadDeadline.IsZero() {
@@ -137,6 +143,9 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 	c.readDeadline.Close()
 	c.dlMu.Unlock()
 	close(c.dialDone)
+	// Release dialMu before the blocking remainder write so Close() can
+	// immediately close c.conn while wc.writeMu preserves frame ordering.
+	c.dialMu.Unlock()
 	if needRemainder {
 		werr := wc.Conn.WriteMessage(websocket.BinaryMessage, earlyData[edLen:])
 		wc.writeMu.Unlock()
