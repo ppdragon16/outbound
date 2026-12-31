@@ -8,7 +8,9 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"errors"
+	"math"
 	"sync"
+	"unsafe"
 
 	"github.com/daeuniverse/outbound/common"
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
@@ -16,9 +18,9 @@ import (
 	"github.com/dgryski/go-camellia"
 	"github.com/dgryski/go-idea"
 	"github.com/dgryski/go-rc2"
-	"gitlab.com/yawning/chacha20.git"
 	"golang.org/x/crypto/blowfish"
 	"golang.org/x/crypto/cast5"
+	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/salsa20/salsa"
 )
 
@@ -47,8 +49,98 @@ func newRC4MD5Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	return rc4.NewCipher(rc4key[:])
 }
 
+const chacha20EpochBytes = uint64(1) << 38 // 2^32 blocks * 64 bytes/block (256 GiB)
+
+// djbChaCha20Stream implements original DJB ChaCha20 (32-byte key, 8-byte
+// nonce, 64-bit little-endian block counter) on top of golang.org/x/crypto/chacha20.
+// In the 16-word ChaCha20 state, DJB places [counter_lo, counter_hi, iv[0:4], iv[4:8]]
+// in words 12..15, which is identical to IETF ChaCha20 with counter=counter_lo and
+// 12-byte nonce [counter_hi (LE), iv[0:8]]. Rolling over every 2^32 blocks preserves
+// full 64-bit counter semantics while retaining x/crypto's SIMD acceleration.
+type djbChaCha20Stream struct {
+	key       [chacha20.KeySize]byte
+	nonce     [8]byte
+	counterHi uint32
+	rem       uint64
+	inner     *chacha20.Cipher
+}
+
+func inexactOverlap(x, y []byte) bool {
+	if len(x) == 0 || len(y) == 0 || &x[0] == &y[0] {
+		return false
+	}
+	return uintptr(unsafe.Pointer(&x[0])) <= uintptr(unsafe.Pointer(&y[len(y)-1])) &&
+		uintptr(unsafe.Pointer(&y[0])) <= uintptr(unsafe.Pointer(&x[len(x)-1]))
+}
+
+func (c *djbChaCha20Stream) XORKeyStream(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	if len(dst) < len(src) {
+		panic("chacha20: output smaller than input")
+	}
+	dst = dst[:len(src)]
+	if inexactOverlap(dst, src) {
+		panic("chacha20: invalid buffer overlap")
+	}
+	if uint64(len(src)) <= c.rem {
+		c.inner.XORKeyStream(dst, src)
+		c.rem -= uint64(len(src))
+		return
+	}
+	epochsNeeded := (uint64(len(src))-c.rem-1)/chacha20EpochBytes + 1
+	if uint64(c.counterHi)+epochsNeeded > math.MaxUint32 {
+		panic("chacha20: counter overflow")
+	}
+	for len(src) > 0 {
+		if c.rem == 0 {
+			c.counterHi++
+			var nonce12 [chacha20.NonceSize]byte
+			binary.LittleEndian.PutUint32(nonce12[0:4], c.counterHi)
+			copy(nonce12[4:12], c.nonce[:])
+			inner, err := chacha20.NewUnauthenticatedCipher(c.key[:], nonce12[:])
+			if err != nil {
+				panic(err)
+			}
+			c.inner = inner
+			c.rem = chacha20EpochBytes
+		}
+		chunk := len(src)
+		if uint64(chunk) > c.rem {
+			chunk = int(c.rem)
+		}
+		c.inner.XORKeyStream(dst[:chunk], src[:chunk])
+		c.rem -= uint64(chunk)
+		dst = dst[chunk:]
+		src = src[chunk:]
+	}
+}
+
 func newChaCha20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
-	return chacha20.New(key, iv)
+	if len(iv) != 8 {
+		return nil, errors.New("chacha20: wrong nonce size")
+	}
+	var nonce12 [chacha20.NonceSize]byte
+	copy(nonce12[4:12], iv)
+	inner, err := chacha20.NewUnauthenticatedCipher(key, nonce12[:])
+	if err != nil {
+		return nil, err
+	}
+	s := &djbChaCha20Stream{
+		rem:   chacha20EpochBytes,
+		inner: inner,
+	}
+	copy(s.key[:], key)
+	copy(s.nonce[:], iv)
+	return s, nil
+}
+
+func newChaCha20IETFStream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
+	if len(iv) != chacha20.NonceSize {
+		return nil, errors.New("chacha20: wrong nonce size")
+	}
+	return chacha20.NewUnauthenticatedCipher(key, iv)
 }
 
 type salsaStreamCipher struct {
@@ -169,7 +261,7 @@ var streamCipherMethod = map[string]*cipherInfo{
 	"rc4-md5":          {16, 16, newRC4MD5Stream, nil, nil},
 	"rc4-md5-6":        {16, 6, newRC4MD5Stream, nil, nil},
 	"chacha20":         {32, 8, newChaCha20Stream, nil, nil},
-	"chacha20-ietf":    {32, 12, newChaCha20Stream, nil, nil},
+	"chacha20-ietf":    {32, 12, newChaCha20IETFStream, nil, nil},
 	"salsa20":          {32, 8, newSalsa20Stream, nil, nil},
 	"camellia-128-cfb": {16, 16, nil, camellia.New, cfbFromBlock},
 	"camellia-192-cfb": {24, 16, nil, camellia.New, cfbFromBlock},
