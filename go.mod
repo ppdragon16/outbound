@@ -4,9 +4,6 @@ go 1.27.5
 
 require (
 	github.com/daeuniverse/quic-go v0.0.0-20250210145620-2083199a7851
-	github.com/dgryski/go-camellia v0.0.0-20191119043421-69a8a13fb23d
-	github.com/dgryski/go-idea v0.0.0-20170306091226-d2fb45a411fb
-	github.com/dgryski/go-rc2 v0.0.0-20150621095337-8a9021637152
 	github.com/google/uuid v1.6.0
 	github.com/refraction-networking/utls v1.8.2
 	golang.org/x/crypto v0.62.0
@@ -21,7 +18,6 @@ require (
 require (
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
 	github.com/andybalholm/brotli v1.3.0 // indirect
-	github.com/ebfe/rc2 v0.0.0-20131011165748-24b9757f5521 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
 	github.com/google/pprof v0.0.0-20261230204839-d7239a2d8d7f // indirect

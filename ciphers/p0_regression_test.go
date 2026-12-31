@@ -1,7 +1,6 @@
 package ciphers
 
 import (
-	"bytes"
 	"math"
 	"testing"
 )
@@ -100,59 +99,5 @@ func TestSlidingWindowFilterReplayAndShift(t *testing.T) {
 	}
 	if !fHigh.CheckAndUpdate(math.MaxUint64 - 1) {
 		t.Fatal("unseen MaxUint64-1 should be accepted")
-	}
-}
-
-func TestSalsaStreamCipherDoesNotClobberPastLenDst(t *testing.T) {
-	key := bytes.Repeat([]byte{0x11}, 32)
-	iv := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-
-	// Single-shot reference ciphertext.
-	refEnc, err := newSalsa20Stream(key, iv, Encrypt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain := bytes.Repeat([]byte("0123456789abcdef"), 10) // 160 bytes
-	want := make([]byte, len(plain))
-	refEnc.XORKeyStream(want, plain)
-
-	// Piecewise encryption with unaligned sizes into sub-slices whose cap >> len.
-	enc, err := newSalsa20Stream(key, iv, Encrypt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chunks := []int{7, 13, 60, 1, 79} // crosses multiple 64-byte blocks with non-zero padLen
-	var got []byte
-	off := 0
-	for _, sz := range chunks {
-		backing := bytes.Repeat([]byte{0xAA}, sz+128)
-		dst := backing[:sz]
-		enc.XORKeyStream(dst, plain[off:off+sz])
-		// Every sentinel byte past len(dst) must remain completely untouched.
-		for i := sz; i < len(backing); i++ {
-			if backing[i] != 0xAA {
-				t.Fatalf("chunk size %d (off=%d): XORKeyStream clobbered backing[%d]=%#x past len(dst)", sz, off, i, backing[i])
-			}
-		}
-		got = append(got, dst...)
-		off += sz
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("piecewise salsa20 output does not match single-shot reference")
-	}
-
-	// Also test in-place decryption with unaligned chunks.
-	dec, err := newSalsa20Stream(key, iv, Decrypt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	buf := append([]byte(nil), got...)
-	off = 0
-	for _, sz := range []int{5, 64, 19, 72} {
-		dec.XORKeyStream(buf[off:off+sz], buf[off:off+sz])
-		off += sz
-	}
-	if !bytes.Equal(buf, plain) {
-		t.Fatalf("in-place piecewise salsa20 decrypt mismatch")
 	}
 }

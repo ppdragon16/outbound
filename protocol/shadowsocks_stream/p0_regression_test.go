@@ -10,7 +10,7 @@ import (
 )
 
 func TestTcpConnWriteDoesNotMutateCallerSlice(t *testing.T) {
-	for _, method := range []string{"aes-128-cfb", "salsa20"} {
+	for _, method := range []string{"aes-128-cfb", "chacha20"} {
 		t.Run(method, func(t *testing.T) {
 			encCipher, err := ciphers.NewStreamCipher(method, "secret-password")
 			if err != nil {

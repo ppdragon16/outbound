@@ -3,7 +3,6 @@ package ciphers
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/des"
 	"crypto/md5"
 	"crypto/rc4"
 	"encoding/binary"
@@ -15,13 +14,7 @@ import (
 	"github.com/daeuniverse/outbound/common"
 	rand "github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
-	"github.com/dgryski/go-camellia"
-	"github.com/dgryski/go-idea"
-	"github.com/dgryski/go-rc2"
-	"golang.org/x/crypto/blowfish"
-	"golang.org/x/crypto/cast5"
 	"golang.org/x/crypto/chacha20"
-	"golang.org/x/crypto/salsa20/salsa"
 )
 
 var errEmptyPassword = errors.New("empty key")
@@ -143,52 +136,6 @@ func newChaCha20IETFStream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
 	return chacha20.NewUnauthenticatedCipher(key, iv)
 }
 
-type salsaStreamCipher struct {
-	nonce   [8]byte
-	key     [32]byte
-	counter uint64
-}
-
-func (c *salsaStreamCipher) XORKeyStream(dst, src []byte) {
-	if len(src) == 0 {
-		return
-	}
-	if len(dst) < len(src) {
-		panic("crypto/cipher: output smaller than input")
-	}
-
-	var subNonce [16]byte
-	copy(subNonce[:], c.nonce[:])
-
-	// Handle any unaligned leading bytes in a stack block so we never touch
-	// bytes beyond dst[:len(src)] (even when cap(dst) > len(dst)).
-	if padLen := int(c.counter % 64); padLen != 0 {
-		var block [64]byte
-		n := min(len(src), 64-padLen)
-		binary.LittleEndian.PutUint64(subNonce[len(c.nonce):], c.counter/64)
-		copy(block[padLen:], src[:n])
-		salsa.XORKeyStream(block[:padLen+n], block[:padLen+n], &subNonce, &c.key)
-		copy(dst[:n], block[padLen:padLen+n])
-		c.counter += uint64(n)
-		dst = dst[n:]
-		src = src[n:]
-		if len(src) == 0 {
-			return
-		}
-	}
-
-	binary.LittleEndian.PutUint64(subNonce[len(c.nonce):], c.counter/64)
-	salsa.XORKeyStream(dst[:len(src)], src, &subNonce, &c.key)
-	c.counter += uint64(len(src))
-}
-
-func newSalsa20Stream(key, iv []byte, _ DecOrEnc) (cipher.Stream, error) {
-	var c salsaStreamCipher
-	copy(c.nonce[:], iv[:8])
-	copy(c.key[:], key[:32])
-	return &c, nil
-}
-
 func newRC4Stream(key, iv []byte, doe DecOrEnc) (cipher.Stream, error) {
 	return rc4.NewCipher(key)
 }
@@ -222,10 +169,6 @@ func cfbFromBlock(block cipher.Block, iv []byte, doe DecOrEnc) cipher.Stream {
 	return cipher.NewCFBDecrypter(block, iv)
 }
 
-func newRC2Block(key []byte) (cipher.Block, error) {
-	return rc2.New(key, 16)
-}
-
 type cipherInfo struct {
 	keyLen       int
 	ivLen        int
@@ -246,32 +189,22 @@ func (ci *cipherInfo) makeStream(key, iv []byte, doe DecOrEnc) (cipher.Stream, e
 }
 
 var streamCipherMethod = map[string]*cipherInfo{
-	"aes-128-cfb":      {16, 16, nil, aes.NewCipher, cfbFromBlock},
-	"aes-192-cfb":      {24, 16, nil, aes.NewCipher, cfbFromBlock},
-	"aes-256-cfb":      {32, 16, nil, aes.NewCipher, cfbFromBlock},
-	"aes-128-ctr":      {16, 16, nil, aes.NewCipher, ctrFromBlock},
-	"aes-192-ctr":      {24, 16, nil, aes.NewCipher, ctrFromBlock},
-	"aes-256-ctr":      {32, 16, nil, aes.NewCipher, ctrFromBlock},
-	"aes-128-ofb":      {16, 16, nil, aes.NewCipher, ofbFromBlock},
-	"aes-192-ofb":      {24, 16, nil, aes.NewCipher, ofbFromBlock},
-	"aes-256-ofb":      {32, 16, nil, aes.NewCipher, ofbFromBlock},
-	"des-cfb":          {8, 8, nil, des.NewCipher, cfbFromBlock},
-	"bf-cfb":           {16, 8, nil, func(key []byte) (cipher.Block, error) { return blowfish.NewCipher(key) }, cfbFromBlock},
-	"cast5-cfb":        {16, 8, nil, func(key []byte) (cipher.Block, error) { return cast5.NewCipher(key) }, cfbFromBlock},
-	"rc4-md5":          {16, 16, newRC4MD5Stream, nil, nil},
-	"rc4-md5-6":        {16, 6, newRC4MD5Stream, nil, nil},
-	"chacha20":         {32, 8, newChaCha20Stream, nil, nil},
-	"chacha20-ietf":    {32, 12, newChaCha20IETFStream, nil, nil},
-	"salsa20":          {32, 8, newSalsa20Stream, nil, nil},
-	"camellia-128-cfb": {16, 16, nil, camellia.New, cfbFromBlock},
-	"camellia-192-cfb": {24, 16, nil, camellia.New, cfbFromBlock},
-	"camellia-256-cfb": {32, 16, nil, camellia.New, cfbFromBlock},
-	"idea-cfb":         {16, 8, nil, idea.NewCipher, cfbFromBlock},
-	"rc2-cfb":          {16, 8, nil, newRC2Block, cfbFromBlock},
-	"seed-cfb":         {16, 8, nil, newRC2Block, cfbFromBlock},
-	"rc4":              {16, 0, newRC4Stream, nil, nil},
-	"none":             {16, 0, newNoneStream, nil, nil},
-	"plain":            {16, 0, newNoneStream, nil, nil},
+	"aes-128-cfb":   {16, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-192-cfb":   {24, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-256-cfb":   {32, 16, nil, aes.NewCipher, cfbFromBlock},
+	"aes-128-ctr":   {16, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-192-ctr":   {24, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-256-ctr":   {32, 16, nil, aes.NewCipher, ctrFromBlock},
+	"aes-128-ofb":   {16, 16, nil, aes.NewCipher, ofbFromBlock},
+	"aes-192-ofb":   {24, 16, nil, aes.NewCipher, ofbFromBlock},
+	"aes-256-ofb":   {32, 16, nil, aes.NewCipher, ofbFromBlock},
+	"rc4-md5":       {16, 16, newRC4MD5Stream, nil, nil},
+	"rc4-md5-6":     {16, 6, newRC4MD5Stream, nil, nil},
+	"chacha20":      {32, 8, newChaCha20Stream, nil, nil},
+	"chacha20-ietf": {32, 12, newChaCha20IETFStream, nil, nil},
+	"rc4":           {16, 0, newRC4Stream, nil, nil},
+	"none":          {16, 0, newNoneStream, nil, nil},
+	"plain":         {16, 0, newNoneStream, nil, nil},
 }
 
 type StreamCipher struct {
@@ -379,19 +312,6 @@ func (c *StreamCipher) Decrypt(dst, src []byte) {
 
 // Clone creates a new cipher at its initial state.
 func (c *StreamCipher) Clone() *StreamCipher {
-	// This optimization maybe not necessary. But without this function, we
-	// need to maintain a table cache for newTableCipher and use lock to
-	// protect concurrent access to that cache.
-
-	// AES and DES ciphers does not return specific types, so it's difficult
-	// to create copy. But their initialization time is less than 4000ns on my
-	// 2.26 GHz Intel Core 2 Duo processor. So no need to worry.
-
-	// Currently, blow-fish and cast5 initialization cost is an order of
-	// magnitude slower than other ciphers. (I'm not sure whether this is
-	// because the current implementation is not highly optimized, or this is
-	// the nature of the algorithm.)
-
 	// Construct a fresh StreamCipher without copying ivMu or any per-stream
 	// encryption/decryption state or IVs: keeping an IV would make InitEncrypt
 	// reuse the parent's IV, encrypting two streams under the same key/IV pair

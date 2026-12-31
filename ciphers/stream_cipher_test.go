@@ -77,10 +77,6 @@ func TestAES256(t *testing.T) {
 	testBlockCipher(t, "aes-256-cfb")
 }
 
-func TestDES(t *testing.T) {
-	testBlockCipher(t, "des-cfb")
-}
-
 func TestRC4MD5(t *testing.T) {
 	testBlockCipher(t, "rc4-md5")
 }
@@ -130,28 +126,12 @@ func BenchmarkAES256Init(b *testing.B) {
 	benchmarkCipherInit(b, "aes-256-cfb")
 }
 
-func BenchmarkBlowFishInit(b *testing.B) {
-	benchmarkCipherInit(b, "bf-cfb")
-}
-
-func BenchmarkCast5Init(b *testing.B) {
-	benchmarkCipherInit(b, "cast5-cfb")
-}
-
-func BenchmarkDESInit(b *testing.B) {
-	benchmarkCipherInit(b, "des-cfb")
-}
-
 func BenchmarkRC4MD5Init(b *testing.B) {
 	benchmarkCipherInit(b, "rc4-md5")
 }
 
 func BenchmarkChaCha20Init(b *testing.B) {
 	benchmarkCipherInit(b, "chacha20")
-}
-
-func BenchmarkSalsa20Init(b *testing.B) {
-	benchmarkCipherInit(b, "salsa20")
 }
 
 func benchmarkCipherEncrypt(b *testing.B, method string) {
@@ -183,28 +163,12 @@ func BenchmarkAES256Encrypt(b *testing.B) {
 	benchmarkCipherEncrypt(b, "aes-256-cfb")
 }
 
-func BenchmarkBlowFishEncrypt(b *testing.B) {
-	benchmarkCipherEncrypt(b, "bf-cfb")
-}
-
-func BenchmarkCast5Encrypt(b *testing.B) {
-	benchmarkCipherEncrypt(b, "bf-cfb")
-}
-
-func BenchmarkDESEncrypt(b *testing.B) {
-	benchmarkCipherEncrypt(b, "des-cfb")
-}
-
 func BenchmarkRC4MD5Encrypt(b *testing.B) {
 	benchmarkCipherEncrypt(b, "rc4-md5")
 }
 
 func BenchmarkChacha20Encrypt(b *testing.B) {
 	benchmarkCipherEncrypt(b, "chacha20")
-}
-
-func BenchmarkSalsa20Encrypt(b *testing.B) {
-	benchmarkCipherEncrypt(b, "salsa20")
 }
 
 func benchmarkCipherDecrypt(b *testing.B, method string) {
@@ -241,26 +205,10 @@ func BenchmarkAES256Decrypt(b *testing.B) {
 	benchmarkCipherDecrypt(b, "aes-256-cfb")
 }
 
-func BenchmarkBlowFishDecrypt(b *testing.B) {
-	benchmarkCipherDecrypt(b, "bf-cfb")
-}
-
-func BenchmarkCast5Decrypt(b *testing.B) {
-	benchmarkCipherDecrypt(b, "bf-cfb")
-}
-
-func BenchmarkDESDecrypt(b *testing.B) {
-	benchmarkCipherDecrypt(b, "des-cfb")
-}
-
 func BenchmarkRC4MD5Decrypt(b *testing.B) {
 	benchmarkCipherDecrypt(b, "rc4-md5")
 }
 
 func BenchmarkChaCha20Decrypt(b *testing.B) {
 	benchmarkCipherDecrypt(b, "chacha20")
-}
-
-func BenchmarkSalsa20Decrypt(b *testing.B) {
-	benchmarkCipherDecrypt(b, "salsa20")
 }
