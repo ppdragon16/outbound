@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 )
@@ -92,8 +94,21 @@ func (s *Mux) DialContext(ctx context.Context, network, addr string) (c net.Conn
 		}
 		port := int(portU64)
 
+		if len(host) > 255 {
+			isIP := false
+			if common.CouldBeIP(host) {
+				if _, ipErr := netip.ParseAddr(host); ipErr == nil {
+					isIP = true
+				}
+			}
+			if !isIP {
+				return nil, fmt.Errorf("[Mux]: dial to %s: domain name too long: %d", s.Addr, len(host))
+			}
+		}
+
 		// Retry once: if openStream fails (session dead), getSession
 		// will skip the writeFailed session and give us a fresh one.
+		var lastErr error
 		for range 2 {
 			sess, err := s.getSession(ctx)
 			if err != nil {
@@ -103,8 +118,9 @@ func (s *Mux) DialContext(ctx context.Context, network, addr string) (c net.Conn
 			if err == nil {
 				return stream, nil
 			}
+			lastErr = err
 		}
-		return nil, fmt.Errorf("[Mux]: dial to %s: open stream failed after retry", s.Addr)
+		return nil, fmt.Errorf("[Mux]: dial to %s: open stream failed: %w", s.Addr, lastErr)
 	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}

@@ -243,3 +243,87 @@ func TestHalfClosePreservesUnreadBufferedData(t *testing.T) {
 		})
 	}
 }
+
+type shortWriteRWC struct {
+	io.ReadWriteCloser
+	maxChunk int
+}
+
+func (c *shortWriteRWC) Write(p []byte) (int, error) {
+	if len(p) > c.maxChunk {
+		return c.ReadWriteCloser.Write(p[:c.maxChunk])
+	}
+	return c.ReadWriteCloser.Write(p)
+}
+
+func TestSendLoopHandlesShortWriteWithNilErrAndDeadlinePastWakesAll(t *testing.T) {
+	// 1. sendLoop must write full frames even when underlying conn returns short writes with err == nil.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	cfg := *DefaultConfig
+	cfg.KeepAliveDisabled = true
+	cli, err := Client(&shortWriteRWC{ReadWriteCloser: c1, maxChunk: 5}, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := Server(c2, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	acceptCh := make(chan *Stream, 1)
+	go func() {
+		st, err := srv.AcceptStream()
+		if err == nil {
+			acceptCh <- st
+		}
+	}()
+	cst, err := cli.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cst.Close()
+	sst := <-acceptCh
+	defer sst.Close()
+
+	want := bytes.Repeat([]byte("SHORTWRITE"), 100)
+	go func() {
+		_, _ = cst.Write(want)
+		_ = cst.CloseWrite()
+	}()
+	got, err := io.ReadAll(sst)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("short-write roundtrip got %d bytes err=%v, want %d bytes", len(got), err, len(want))
+	}
+
+	// 2. smuxDeadline.set(past) must close prior d.ch so ALL concurrent waiters wake.
+	var d smuxDeadline
+	d.set(time.Now().Add(time.Hour))
+	ch, expired := d.wait()
+	if expired || ch == nil {
+		t.Fatalf("expected live deadline channel, got expired=%v ch=%v", expired, ch)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-ch
+		}()
+	}
+	d.set(time.Now().Add(-time.Second))
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("smuxDeadline.set(past) did not wake all concurrent waiters")
+	}
+}

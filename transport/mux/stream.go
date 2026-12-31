@@ -213,6 +213,7 @@ func (st *stream) Read(b []byte) (n int, err error) {
 		return 0, io.EOF
 	}
 
+	wasFull := st.queued >= maxStreamBuffer
 	mask := len(st.ring) - 1
 	for st.ringCount > 0 && n < len(b) {
 		node := &st.ring[st.ringHead]
@@ -229,8 +230,10 @@ func (st *stream) Read(b []byte) (n int, err error) {
 		}
 	}
 
-	// Wake up readData — it may be blocked waiting for queue space.
-	st.readCond.Signal()
+	// Wake up readData if it may be blocked waiting for queue space.
+	if wasFull && st.queued < maxStreamBuffer {
+		st.readCond.Broadcast()
+	}
 	st.readMu.Unlock()
 
 	for _, buf := range recycled {
@@ -268,13 +271,16 @@ func (st *stream) WriteTo(w io.Writer) (written int64, err error) {
 			return written, nil
 		}
 
+		wasFull := st.queued >= maxStreamBuffer
 		node := st.ring[st.ringHead]
 		st.ring[st.ringHead] = bufChunk{}
 		st.ringHead = (st.ringHead + 1) & (len(st.ring) - 1)
 		st.ringCount--
 		rem := len(node.buf) - node.off
 		st.queued -= rem
-		st.readCond.Signal()
+		if wasFull && st.queued < maxStreamBuffer {
+			st.readCond.Broadcast()
+		}
 		st.readMu.Unlock()
 
 		nw, werr := w.Write(node.buf[node.off:])
@@ -304,7 +310,7 @@ func (st *stream) Write(b []byte) (n int, err error) {
 
 func (st *stream) Close() error {
 	if st.closed.CompareAndSwap(false, true) {
-		st.session.removeStream(st.id)
+		st.session.removeStream(st)
 
 		// Drain queue and set readErr BEFORE writeEnd so session.run() blocked
 		// in readData (backpressure) unblocks immediately instead of stalling

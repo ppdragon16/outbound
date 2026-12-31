@@ -342,3 +342,44 @@ func TestYamuxForceCloseReturnsShutdownAndWriteDeadlineUnblocksEnqueue(t *testin
 	qs.dataHead = 0
 	qs.dataMu.Unlock()
 }
+
+func TestStreamCloseReturnsErrStreamClosedAndSessionDiePreservesEOF(t *testing.T) {
+	// 1. Local Close() must make Read() and WriteTo() return ErrStreamClosed, not io.EOF/nil.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	cli := Client(c1)
+	defer cli.Close()
+	st, err := cli.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if _, err := st.Read(make([]byte, 8)); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("Read after Close = %v, want ErrStreamClosed", err)
+	}
+	if _, err := st.WriteTo(io.Discard); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("WriteTo after Close = %v, want ErrStreamClosed", err)
+	}
+
+	// 2. When remote EOF arrived before session.die closed, Read returns io.EOF and WriteTo returns nil.
+	s1, s2 := net.Pipe()
+	defer s1.Close()
+	defer s2.Close()
+	cli2 := Client(s1)
+	st2, err := cli2.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2.recvMu.Lock()
+	st2.recvEOF = true
+	st2.recvMu.Unlock()
+	_ = cli2.Close()
+
+	if _, err := st2.Read(make([]byte, 8)); !errors.Is(err, io.EOF) {
+		t.Fatalf("Read with recvEOF + session.die = %v, want io.EOF", err)
+	}
+	if _, err := st2.WriteTo(io.Discard); err != nil {
+		t.Fatalf("WriteTo with recvEOF + session.die = %v, want nil", err)
+	}
+}

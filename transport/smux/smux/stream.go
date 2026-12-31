@@ -517,8 +517,12 @@ func (d *smuxDeadline) set(t time.Time) {
 	d.unixNs.Store(ns)
 	dur := time.Until(t)
 	if dur <= 0 {
-		// Past deadline: clear d.ch so wait() sees (closedDeadlineCh, true).
+		// Past deadline: close any live channel so all concurrent waiters wake
+		// immediately, then clear d.ch so wait() sees (closedDeadlineCh, true).
 		// Also clear d.timer to preserve the invariant (d.timer != nil => d.ch != nil).
+		if d.ch != nil {
+			close(d.ch)
+		}
 		d.ch = nil
 		d.timer = nil
 		d.armed = false

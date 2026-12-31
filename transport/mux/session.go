@@ -75,6 +75,12 @@ func setKeepAlive(conn net.Conn, period time.Duration) {
 			conn = u.Unwrap()
 			continue
 		}
+		if up, ok := conn.(interface{ Upstream() any }); ok {
+			if next, ok := up.Upstream().(net.Conn); ok && next != nil && next != conn {
+				conn = next
+				continue
+			}
+		}
 		break
 	}
 }
@@ -173,15 +179,11 @@ func (s *session) run() {
 					}
 				}
 			}
-			s.streamsMu.Lock()
-			if cur, exists := s.streams[sid]; exists {
-				delete(s.streams, sid)
+			s.streamsMu.RLock()
+			cur, exists := s.streams[sid]
+			s.streamsMu.RUnlock()
+			if exists {
 				cur.closeRemote()
-			}
-			empty := len(s.streams) == 0
-			s.streamsMu.Unlock()
-			if empty {
-				s.onStreamsEmpty()
 			}
 		default:
 			return
@@ -263,7 +265,9 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	pool.PutBuffer(b)
 	if err != nil {
 		s.streamsMu.Lock()
-		delete(s.streams, id)
+		if cur, ok := s.streams[id]; ok && cur == st {
+			delete(s.streams, id)
+		}
 		s.streamsMu.Unlock()
 		s.writeFailed.Store(true)
 		_ = s.Close()
@@ -273,9 +277,11 @@ func (s *session) openStream(network string, host string, port int) (*stream, er
 	return st, nil
 }
 
-func (s *session) removeStream(id uint16) {
+func (s *session) removeStream(st *stream) {
 	s.streamsMu.Lock()
-	delete(s.streams, id)
+	if cur, ok := s.streams[st.id]; ok && cur == st {
+		delete(s.streams, st.id)
+	}
 	empty := len(s.streams) == 0
 	s.streamsMu.Unlock()
 	if empty {

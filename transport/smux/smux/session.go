@@ -705,7 +705,7 @@ EVENT_LOOP:
 						buf = getBufferWithRequestHeader(len(request.frame.data), request)
 						copy(buf[headerSize:], request.frame.data)
 					}
-					n, err = s.conn.Write(buf)
+					n, err = iout.WriteFull(s.conn, buf)
 					pool.PutBuffer(buf)
 					n -= headerSize
 					if n < 0 {
@@ -744,7 +744,7 @@ EVENT_LOOP:
 					}
 					off += frameLen
 				}
-				n, err = s.conn.Write(buf[:total])
+				n, err = iout.WriteFull(s.conn, buf[:total])
 				pool.PutBuffer(buf)
 
 				off = 0

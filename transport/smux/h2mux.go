@@ -213,7 +213,6 @@ type h2StreamConn struct {
 	readErr   error
 
 	deadlineMu       sync.Mutex
-	readTimer        *time.Timer
 	deadlineTimer    *time.Timer
 	readDeadline     time.Time
 	writeDeadline    time.Time

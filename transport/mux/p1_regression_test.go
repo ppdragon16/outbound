@@ -188,3 +188,74 @@ func TestStreamWriteDeadlineExpiredDuringSingleChunkWrite(t *testing.T) {
 		t.Fatalf("Write err = %v, want fatal error %v (must not be masked as timeout)", err, fatalErr)
 	}
 }
+
+type upstreamKeepAliveConn struct {
+	net.Conn
+	called bool
+}
+
+func (c *upstreamKeepAliveConn) SetKeepAlive(bool) error                 { c.called = true; return nil }
+func (c *upstreamKeepAliveConn) SetKeepAlivePeriod(time.Duration) error { return nil }
+
+type upstreamWrapperConn struct {
+	net.Conn
+	up net.Conn
+}
+
+func (c *upstreamWrapperConn) Upstream() any { return c.up }
+
+func TestSetKeepAliveUnwrapsUpstreamAndHalfCloseSurvivesIdle(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ka := &upstreamKeepAliveConn{Conn: c1}
+	wrapped := &upstreamWrapperConn{Conn: c1, up: ka}
+	setKeepAlive(wrapped, 30*time.Second)
+	if !ka.called {
+		t.Fatal("setKeepAlive did not unwrap Upstream() net.Conn")
+	}
+
+	// Half-closed stream must stay in s.streams and not trigger IdleTimeout until local Close().
+	s := newSession(c1, 40*time.Millisecond)
+	defer s.Close()
+	st := newStream(s, 42)
+	s.streamsMu.Lock()
+	s.streams[st.id] = st
+	s.streamsMu.Unlock()
+
+	go func() {
+		// Send SessionStatusEnd for stream 42.
+		var end [6]byte
+		binary.BigEndian.PutUint16(end[0:2], 4)
+		binary.BigEndian.PutUint16(end[2:4], 42)
+		end[4] = SessionStatusEnd
+		end[5] = OptionNone
+		_, _ = c2.Write(end[:])
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	if s.IsClosed() {
+		t.Fatal("session closed by IdleTimeout while half-closed stream was still open locally")
+	}
+	s.streamsMu.RLock()
+	_, stillPresent := s.streams[st.id]
+	s.streamsMu.RUnlock()
+	if !stillPresent {
+		t.Fatal("SessionStatusEnd prematurely deleted stream from s.streams")
+	}
+
+	// Closing an unrelated stale stream sharing the same ID must not delete the new stream.
+	st2 := newStream(s, st.id)
+	s.streamsMu.Lock()
+	s.streams[st.id] = st2
+	s.streamsMu.Unlock()
+	s.removeStream(st)
+	s.streamsMu.RLock()
+	cur := s.streams[st.id]
+	s.streamsMu.RUnlock()
+	if cur != st2 {
+		t.Fatal("removeStream evicted newer stream reusing the same ID")
+	}
+	_ = st2.Close()
+}

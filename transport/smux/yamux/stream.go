@@ -27,6 +27,7 @@ type Stream struct {
 	id      uint32
 
 	readMu       sync.Mutex
+	readTimer    *time.Timer // owned by readMu
 	recvMu       sync.Mutex
 	recvRing     []recvChunk
 	recvRingInit [initRecvRingCap]recvChunk
@@ -39,7 +40,8 @@ type Stream struct {
 	recvNotify   chan struct{}
 
 	writeMu      sync.Mutex
-	enqueueMu    sync.Mutex // serializes DATA and FIN enqueue ordering on dataCh
+	writeTimer   *time.Timer // owned by writeMu
+	enqueueMu    sync.Mutex  // serializes DATA and FIN enqueue ordering on dataCh
 	sendMu       sync.Mutex
 	sendWindow   uint32
 	localClosed  bool
@@ -119,7 +121,7 @@ func (s *Stream) addSendWindow(delta uint32) {
 
 func (s *Stream) pushRecvChunk(buf []byte) bool {
 	s.recvMu.Lock()
-	if s.recvEOF || s.recvReset {
+	if s.recvEOF || s.recvReset || s.streamClosed.Load() {
 		s.recvMu.Unlock()
 		pool.PutBuffer(buf)
 		return true
@@ -257,10 +259,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	var timer *time.Timer
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
 		}
 	}()
 
@@ -306,7 +307,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 		var timerCh <-chan time.Time
 		var expired bool
-		timer, timerCh, expired = armWaitTimer(timer, s.readDeadline.Load())
+		s.readTimer, timerCh, expired = armWaitTimer(s.readTimer, s.readDeadline.Load())
 		if expired {
 			return 0, ErrTimeout
 		}
@@ -339,9 +340,17 @@ func (s *Stream) Read(p []byte) (int, error) {
 		case <-s.session.die:
 			s.recvMu.Lock()
 			hasData := s.recvCount > 0
+			reset := s.recvReset
+			eof := s.recvEOF
 			s.recvMu.Unlock()
 			if hasData {
 				continue
+			}
+			if reset {
+				return 0, ErrStreamReset
+			}
+			if eof {
+				return 0, io.EOF
 			}
 			return 0, ErrSessionShutdown
 		case <-timerCh:
@@ -354,10 +363,9 @@ func (s *Stream) WriteTo(w io.Writer) (int64, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
-	var timer *time.Timer
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
 		}
 	}()
 
@@ -410,7 +418,7 @@ func (s *Stream) WriteTo(w io.Writer) (int64, error) {
 
 		var timerCh <-chan time.Time
 		var expired bool
-		timer, timerCh, expired = armWaitTimer(timer, s.readDeadline.Load())
+		s.readTimer, timerCh, expired = armWaitTimer(s.readTimer, s.readDeadline.Load())
 		if expired {
 			return total, ErrTimeout
 		}
@@ -442,9 +450,17 @@ func (s *Stream) WriteTo(w io.Writer) (int64, error) {
 		case <-s.session.die:
 			s.recvMu.Lock()
 			hasData := s.recvCount > 0
+			reset := s.recvReset
+			eof := s.recvEOF
 			s.recvMu.Unlock()
 			if hasData {
 				continue
+			}
+			if reset {
+				return total, ErrStreamReset
+			}
+			if eof {
+				return total, nil
 			}
 			return total, ErrSessionShutdown
 		case <-timerCh:
@@ -490,10 +506,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 }
 
 func (s *Stream) acquireSendWindow(want uint32) (uint32, error) {
-	var timer *time.Timer
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
 		}
 	}()
 	for {
@@ -520,7 +535,7 @@ func (s *Stream) acquireSendWindow(want uint32) (uint32, error) {
 
 		var timerCh <-chan time.Time
 		var expired bool
-		timer, timerCh, expired = armWaitTimer(timer, s.writeDeadline.Load())
+		s.writeTimer, timerCh, expired = armWaitTimer(s.writeTimer, s.writeDeadline.Load())
 		if expired {
 			return 0, ErrTimeout
 		}
@@ -549,10 +564,9 @@ func (s *Stream) enqueueData(df dataFrame) error {
 		}
 	}()
 
-	var timer *time.Timer
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
 		}
 	}()
 
@@ -589,7 +603,7 @@ func (s *Stream) enqueueData(df dataFrame) error {
 
 		var timerCh <-chan time.Time
 		var expired bool
-		timer, timerCh, expired = armWaitTimer(timer, dlNs)
+		s.writeTimer, timerCh, expired = armWaitTimer(s.writeTimer, dlNs)
 		if expired {
 			return ErrTimeout
 		}
@@ -663,7 +677,6 @@ func (s *Stream) Close() error {
 		hadUnread := s.recvCount > 0
 		remoteDone := s.recvEOF || s.recvReset
 		s.releaseRecvChunksLocked()
-		s.recvEOF = true
 		s.recvMu.Unlock()
 
 		if hadUnread && !remoteDone && !s.session.IsClosed() {
