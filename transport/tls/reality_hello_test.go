@@ -189,3 +189,39 @@ func TestDropHybridKeyShareLeavesOtherFingerprintsUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestPreStrippedHybridKeyShareSkipsMLKEM(t *testing.T) {
+	for _, id := range []utls.ClientHelloID{utls.HelloChrome_Auto, utls.HelloChrome_133} {
+		spec, err := utls.UTLSIdToSpec(id)
+		if err != nil {
+			t.Fatalf("UTLSIdToSpec(%s/%s): %v", id.Client, id.Version, err)
+		}
+		if !stripHybridKeyShareExtensions(spec.Extensions) {
+			t.Fatalf("%s/%s: expected X25519MLKEM768 to be stripped", id.Client, id.Version)
+		}
+		uConn := utls.UClient(realityStubConn{}, &utls.Config{
+			ServerName:             "www.microsoft.com",
+			InsecureSkipVerify:     true,
+			SessionTicketsDisabled: true,
+		}, utls.HelloCustom)
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			t.Fatalf("ApplyPreset: %v", err)
+		}
+		if err := uConn.BuildHandshakeState(); err != nil {
+			t.Fatalf("BuildHandshakeState: %v", err)
+		}
+		raw := uConn.HandshakeState.Hello.Raw
+		if hasUint16(keyShareGroups(t, raw), uint16(utls.X25519MLKEM768)) {
+			t.Fatalf("%s/%s: key_share still advertises X25519MLKEM768", id.Client, id.Version)
+		}
+		if hasUint16(supportedGroups(t, raw), uint16(utls.X25519MLKEM768)) {
+			t.Fatalf("%s/%s: supported_groups still advertises X25519MLKEM768", id.Client, id.Version)
+		}
+		if !hasUint16(keyShareGroups(t, raw), uint16(utls.X25519)) {
+			t.Fatalf("%s/%s: X25519 key share missing", id.Client, id.Version)
+		}
+		if ks := uConn.HandshakeState.State13.KeyShareKeys; ks == nil || ks.Ecdhe == nil || ks.Mlkem != nil {
+			t.Fatalf("%s/%s: unexpected KeyShareKeys=%+v", id.Client, id.Version, ks)
+		}
+	}
+}

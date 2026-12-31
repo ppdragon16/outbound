@@ -113,9 +113,9 @@ func realitySealAuth(hello *utls.PubClientHelloMsg, authKey []byte) error {
 // key shares against the advertised groups reject the hello with
 // "tls: illegal parameter". Removing both yields the pre-PQ Chrome hello shape
 // that Xray's pinned uTLS fingerprints produce.
-func dropHybridKeyShare(uConn *utls.UConn) {
+func stripHybridKeyShareExtensions(exts []utls.TLSExtension) bool {
 	changed := false
-	for _, ext := range uConn.Extensions {
+	for _, ext := range exts {
 		switch e := ext.(type) {
 		case *utls.KeyShareExtension:
 			kept := e.KeyShares[:0]
@@ -139,7 +139,11 @@ func dropHybridKeyShare(uConn *utls.UConn) {
 			e.Curves = kept
 		}
 	}
-	if !changed {
+	return changed
+}
+
+func dropHybridKeyShare(uConn *utls.UConn) {
+	if !stripHybridKeyShareExtensions(uConn.Extensions) {
 		return
 	}
 	if err := uConn.BuildHandshakeState(); err != nil {
@@ -317,9 +321,10 @@ type Reality struct {
 	serverName  string
 	fingerprint *utls.ClientHelloID
 	shortId     [8]byte
-	publicKey   *ecdh.PublicKey
-	spiderX     string
-	spiderY     []int64
+	publicKey         *ecdh.PublicKey
+	spiderX           string
+	spiderY           []int64
+	hasHybridKeyShare bool
 
 	// pqHybrid remembers whether this server authenticated with the
 	// fingerprint's original ClientHello, which keeps the post-quantum
@@ -381,6 +386,9 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	x.fingerprint, err = nameToUtlsClientHelloID(_fingerprint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get fingerprint: %w", err)
+	}
+	if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
+		x.hasHybridKeyShare = stripHybridKeyShareExtensions(spec.Extensions)
 	}
 
 	if x.spiderX == "" {
@@ -445,7 +453,21 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 		// this transport (a coalescer produced giant writes no browser emits,
 		// and production filters blackholed exactly those flows).
 		// (Revert of koutbound e3596a5, matching koutbound 131419a.)
-		uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, *x.fingerprint)
+		preStripped := false
+		if !hybridHello && x.hasHybridKeyShare {
+			if spec, specErr := utls.UTLSIdToSpec(*x.fingerprint); specErr == nil {
+				stripHybridKeyShareExtensions(spec.Extensions)
+				uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, utls.HelloCustom)
+				if err = uConn.ApplyPreset(&spec); err != nil {
+					_ = uConn.Close()
+					return nil, err
+				}
+				preStripped = true
+			}
+		}
+		if !preStripped {
+			uConn.UConn = utls.UClient(&uConn.wrap, &uConn.utlsConfig, *x.fingerprint)
+		}
 		{
 			err = uConn.BuildHandshakeState()
 			if err != nil {
@@ -453,7 +475,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c net.
 				return nil, err
 			}
 			hello := uConn.HandshakeState.Hello
-			if !hybridHello {
+			if !hybridHello && !preStripped {
 				dropHybridKeyShare(uConn.UConn)
 				hello = uConn.HandshakeState.Hello
 			}
