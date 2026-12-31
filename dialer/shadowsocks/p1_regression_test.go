@@ -28,4 +28,13 @@ func TestParseSSURLLegacySpecialCharsInPassword(t *testing.T) {
 			t.Fatalf("got (%q, %q, %d), want (%q, 1.2.3.4, 8388)", got.Password, got.Server, got.Port, pw)
 		}
 	}
+	// Query string containing @host:port must not hijack the server address.
+	withPlugin := "ss://" + base64.RawStdEncoding.EncodeToString([]byte("aes-256-gcm:pw@1.2.3.4:8388/?plugin=obfs-local;obfs=http;obfs-host=foo@bar:80")) + "#p"
+	got, err := ParseSSURL(withPlugin)
+	if err != nil {
+		t.Fatalf("ParseSSURL(plugin with @host:port): %v", err)
+	}
+	if got.Server != "1.2.3.4" || got.Port != 8388 || got.Password != "pw" || got.Plugin.Name != "simple-obfs" {
+		t.Fatalf("plugin with @host:port misparsed: %+v", got)
+	}
 }

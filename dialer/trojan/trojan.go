@@ -73,6 +73,9 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	echOpts := dialer.ResolveECH(s.ECH, option)
 	proxyAddr := net.JoinHostPort(s.Server, strconv.Itoa(s.Port))
 	typ := strings.ToLower(s.Type)
+	if typ == "websocket" {
+		typ = "ws"
+	}
 	var err error
 	isReality := strings.EqualFold(s.Security, "reality")
 	isNone := strings.EqualFold(s.Security, "none")
@@ -138,7 +141,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	// "tls,ws,ss,trojanc"
 	switch typ {
 	case "", "tcp", "original":
-	case "ws", "websocket":
+	case "ws":
 		host := s.Host
 		if host == "" {
 			host = s.Server

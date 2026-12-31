@@ -745,6 +745,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 			reqCancel()
 			_ = pr.Close()
 			_ = pw.Close()
+			_ = wrc.Close()
 			closeAfterWG(&wg, uploadRT)
 			return nil, ctx.Err()
 		}

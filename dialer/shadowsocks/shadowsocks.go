@@ -282,10 +282,21 @@ func ParseSSURL(ssurl string) (data *Shadowsocks, err error) {
 		}
 		// Re-encode raw userinfo before passing to url.Parse so passwords
 		// containing '/', '?', '#', '%', or '@' (common in base64 SS-2022 PSKs)
-		// are not truncated or percent-decoded.
+		// are not truncated or percent-decoded. If a trailing "/?..." query
+		// exists after a valid "@host:port", restrict the scan before "/?" so
+		// query values containing "@host:port" are not mistaken for the server.
+		searchArea := l
+		if qIdx := strings.LastIndex(l, "/?"); qIdx > 0 {
+			prefix := l[:qIdx]
+			if pa := strings.LastIndexByte(prefix, '@'); pa > 0 {
+				if cu, cerr := url.Parse("ss://x@" + prefix[pa+1:]); cerr == nil && cu.Hostname() != "" && cu.Port() != "" {
+					searchArea = prefix
+				}
+			}
+		}
 		at := -1
-		for i := len(l) - 1; i > 0; i-- {
-			if l[i] != '@' {
+		for i := len(searchArea) - 1; i > 0; i-- {
+			if searchArea[i] != '@' {
 				continue
 			}
 			if cu, cerr := url.Parse("ss://x@" + l[i+1:]); cerr == nil && cu.Hostname() != "" && cu.Port() != "" {

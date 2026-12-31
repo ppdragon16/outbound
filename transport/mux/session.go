@@ -163,12 +163,10 @@ func (s *session) run() {
 			}
 
 		case SessionStatusEnd:
-			var st *stream
-			var ok bool
+			s.streamsMu.RLock()
+			st, ok := s.streams[sid]
+			s.streamsMu.RUnlock()
 			if opts&OptionData != 0 {
-				s.streamsMu.RLock()
-				st, ok = s.streams[sid]
-				s.streamsMu.RUnlock()
 				if ok {
 					if err := st.readData(br); err != nil {
 						return
@@ -179,11 +177,8 @@ func (s *session) run() {
 					}
 				}
 			}
-			s.streamsMu.RLock()
-			cur, exists := s.streams[sid]
-			s.streamsMu.RUnlock()
-			if exists {
-				cur.closeRemote()
+			if ok {
+				st.closeRemote()
 			}
 		default:
 			return
