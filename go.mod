@@ -26,10 +26,10 @@ require (
 	github.com/ebfe/rc2 v0.0.0-20131011165748-24b9757f5521 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
-	github.com/google/pprof v0.0.0-20261228195408-5a52a5d4ca5e // indirect
+	github.com/google/pprof v0.0.0-20261230204839-d7239a2d8d7f // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
-	github.com/onsi/ginkgo/v2 v2.41.0 // indirect
+	github.com/onsi/ginkgo/v2 v2.41.1 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	go.uber.org/mock v0.6.0 // indirect
 	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001 // indirect
@@ -39,6 +39,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261221170044-6871568f69e5 // indirect
 )
 
-replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.3
+replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.4
 
-replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.3-ppdn
+replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.4-ppdn
