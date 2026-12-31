@@ -255,7 +255,7 @@ func TestVlessXHTTPDownloadSettingsIsolationAndRealityALPN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialContext plain download: %v", err)
 	}
-	_ = conn.Close()
+	defer conn.Close()
 	select {
 	case gotHost := <-hostCh:
 		if gotHost == "primary-only.example" || gotHost == "up.internal" {
@@ -263,5 +263,74 @@ func TestVlessXHTTPDownloadSettingsIsolationAndRealityALPN(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("download H2C server did not receive request")
+	}
+}
+
+func TestV2RayStep4Regressions(t *testing.T) {
+	// 1. xhttp ExportToURL preserves alpn and fp even when security=none.
+	vNone := &V2Ray{
+		Protocol:    "vless",
+		Add:         "example.com",
+		Port:        "80",
+		ID:          "11111111-1111-1111-1111-111111111111",
+		Net:         "xhttp",
+		TLS:         "none",
+		Alpn:        "h2",
+		Fingerprint: "chrome",
+	}
+	exported := vNone.ExportToURL()
+	u, err := url.Parse(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Query().Get("alpn") != "h2" || u.Query().Get("fp") != "chrome" {
+		t.Fatalf("xhttp security=none export dropped alpn/fp: %q", exported)
+	}
+
+	// 2. httpupgrade falls back serverName to Host when SNI is empty.
+	vHU := &V2Ray{
+		Protocol: "vless",
+		Add:      "127.0.0.1",
+		Port:     "443",
+		ID:       "11111111-1111-1111-1111-111111111111",
+		Net:      "httpupgrade",
+		TLS:      "tls",
+		Host:     "cdn.example.com",
+		Path:     "/up",
+	}
+	if _, err := vHU.Dialer(&dialer.ExtraOption{}, direct.Direct); err != nil {
+		t.Fatalf("httpupgrade dialer with empty SNI failed: %v", err)
+	}
+
+	// 3. XHTTP downloadSettings.tlsSettings.echConfigList parses query values ("auto", domain+DoH, and rejects invalid).
+	for _, tc := range []struct {
+		name    string
+		echVal  string
+		wantErr bool
+	}{
+		{"enabled", "1", false},
+		{"doh", "cloudflare-ech.com+https://1.1.1.1/dns-query", false},
+		{"invalid", "cloudflare-ech.com+not-a-dns-url", true},
+	} {
+		t.Run("download_ech_"+tc.name, func(t *testing.T) {
+			extra := `{"downloadSettings":{"address":"127.0.0.1","port":8443,"security":"tls","tlsSettings":{"serverName":"dl.example.com","echConfigList":"` + tc.echVal + `"}}}`
+			v := &V2Ray{
+				Protocol: "vless",
+				Add:      "127.0.0.1",
+				Port:     "443",
+				ID:       "11111111-1111-1111-1111-111111111111",
+				Net:      "xhttp",
+				TLS:      "tls",
+				SNI:      "up.example.com",
+				Extra:    extra,
+			}
+			_, err := v.Dialer(&dialer.ExtraOption{}, direct.Direct)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for echConfigList=%q", tc.echVal)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for echConfigList=%q: %v", tc.echVal, err)
+			}
+		})
 	}
 }

@@ -83,6 +83,20 @@ func parseNonNegativeIntQuery(q url.Values, keys ...string) (int, error) {
 	return n, nil
 }
 
+// ParseExplicitBoolQuery reports whether the first non-empty key among keys
+// parses to true, and whether it explicitly parsed to false.
+func ParseExplicitBoolQuery(q url.Values, keys ...string) (val bool, explicitFalse bool) {
+	v := FirstNonEmptyQuery(q, keys...)
+	if v == "" {
+		return false, false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, false
+	}
+	return b, !b
+}
+
 // ParseSmux extracts sing-mux parameters from URL query values.
 func ParseSmux(q url.Values, allowMultiplexAlias bool) (SmuxOptions, error) {
 	var opts SmuxOptions
@@ -136,7 +150,8 @@ func ParseSmux(q url.Values, allowMultiplexAlias bool) (SmuxOptions, error) {
 		return SmuxOptions{}, err
 	}
 
-	opts.Brutal = ParseBoolQuery(q, "smux_brutal", "mux_brutal")
+	var brutalExplicitFalse bool
+	opts.Brutal, brutalExplicitFalse = ParseExplicitBoolQuery(q, "smux_brutal", "mux_brutal")
 	opts.BrutalUp = strings.TrimSpace(FirstNonEmptyQuery(q, "brutal_up", "smux_brutal_up"))
 	opts.BrutalDown = strings.TrimSpace(FirstNonEmptyQuery(q, "brutal_down", "smux_brutal_down"))
 	var upBPS, downBPS uint64
@@ -150,10 +165,11 @@ func ParseSmux(q url.Values, allowMultiplexAlias bool) (SmuxOptions, error) {
 			return SmuxOptions{}, err
 		}
 	}
-	if opts.BrutalUp != "" && opts.BrutalDown != "" && !smuxExplicitFalse {
+	if opts.BrutalUp != "" && opts.BrutalDown != "" && !smuxExplicitFalse && !brutalExplicitFalse {
 		opts.Brutal = true
 	}
 	if opts.Brutal && !smuxExplicitFalse {
+		opts.Enabled = true
 		if upBPS < BrutalMinSpeedBPS || downBPS < BrutalMinSpeedBPS {
 			return SmuxOptions{}, fmt.Errorf("%w: smux brutal up/down bandwidth must be >= %d bytes/s", InvalidParameterErr, BrutalMinSpeedBPS)
 		}

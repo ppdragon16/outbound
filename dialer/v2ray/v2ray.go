@@ -345,11 +345,15 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 	case "httpupgrade":
 		scheme := "http"
 		var upgradeOpt *dialer.ExtraOption
+		sni := s.SNI
+		if sni == "" {
+			sni = s.Host
+		}
 		q := url.Values{
 			"host":          []string{s.Host},
 			"path":          []string{s.Path},
 			"allowInsecure": []string{common.BoolToString(bool(s.AllowInsecure) || option.AllowInsecure)},
-			"serverName":    []string{s.SNI},
+			"serverName":    []string{sni},
 		}
 		upgradeFP := effectiveFP(s.Fingerprint, option)
 		switch security {
@@ -766,6 +770,9 @@ func (s *V2Ray) ExportToURL() string {
 				common.SetValue(&query, "allowInsecure", "1")
 			}
 			dialer.ExportECH(&query, s.ECH)
+		} else if strings.EqualFold(s.Net, "xhttp") || strings.EqualFold(s.Net, "splithttp") {
+			common.SetValue(&query, "alpn", s.Alpn)
+			common.SetValue(&query, "fp", s.Fingerprint)
 		}
 		if s.Mux && !s.Smux {
 			common.SetValue(&query, "mux", "1")
@@ -988,7 +995,11 @@ func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOpt
 				dlEP.AllowInsecure = true
 			}
 			if ts.ECHConfigList != "" {
-				dlEP.ECH = dialer.ResolveECH(ech.Options{Enabled: true, Config: ts.ECHConfigList}, option)
+				parsedECH, err := ech.ParseQueryValue(ts.ECHConfigList)
+				if err != nil {
+					return nil, fmt.Errorf("xhttp downloadSettings.tlsSettings.echConfigList: %w", err)
+				}
+				dlEP.ECH = dialer.ResolveECH(parsedECH, option)
 			}
 		}
 		if rs := ds.RealitySettings; rs != nil {

@@ -756,3 +756,13 @@ func TestSmuxExportRoundTripNewFromLinkAndEmptyPacketAddr(t *testing.T) {
 		t.Fatal("expected read timeout even after clearing write deadline")
 	}
 }
+
+func TestSmuxLinkBrutalExplicitFalse(t *testing.T) {
+	lc, err := ParseURL("smux://?brutal=0&up=100&down=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lc.Options.Brutal {
+		t.Fatalf("expected Brutal=false when brutal=0 explicitly set, got %+v", lc.Options)
+	}
+}

@@ -141,7 +141,8 @@ func ParseURL(link string) (*LinkConfig, error) {
 		}
 		opts.MaxDialing = n
 	}
-	opts.Brutal = dialer.ParseBoolQuery(q, "brutal", "smux_brutal", "mux_brutal")
+	var brutalExplicitFalse bool
+	opts.Brutal, brutalExplicitFalse = dialer.ParseExplicitBoolQuery(q, "brutal", "smux_brutal", "mux_brutal")
 	opts.BrutalUp = strings.TrimSpace(dialer.FirstNonEmptyQuery(q, "up", "brutal_up", "smux_brutal_up"))
 	opts.BrutalDown = strings.TrimSpace(dialer.FirstNonEmptyQuery(q, "down", "brutal_down", "smux_brutal_down"))
 	var upBPS, downBPS uint64
@@ -155,7 +156,7 @@ func ParseURL(link string) (*LinkConfig, error) {
 			return nil, err
 		}
 	}
-	if opts.BrutalUp != "" && opts.BrutalDown != "" {
+	if opts.BrutalUp != "" && opts.BrutalDown != "" && !brutalExplicitFalse {
 		opts.Brutal = true
 	}
 	if opts.Brutal {

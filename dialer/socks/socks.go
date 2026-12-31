@@ -57,8 +57,7 @@ func (s *Socks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer)
 			if d, err = smux.New(d, s.Smux); err != nil {
 				return nil, err
 			}
-		}
-		if s.UoT {
+		} else if s.UoT {
 			return uot.WrapDialer(d), nil
 		}
 		return d, nil

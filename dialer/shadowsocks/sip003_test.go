@@ -6,10 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/protocol/shadowsocks"
 	_ "github.com/daeuniverse/outbound/protocol/shadowsocks_2022"
 	"github.com/daeuniverse/outbound/protocol/uot"
 	"github.com/daeuniverse/outbound/transport/mux"
+	"github.com/daeuniverse/outbound/transport/smux"
 )
 
 // TestParseSip003OptsPath pins the leading-slash rule: a plugin path without
@@ -141,5 +143,47 @@ func TestExportToURLUsesRawBase64(t *testing.T) {
 	}
 	if strings.HasSuffix(link, "=") {
 		t.Fatalf("exported link ends with padding: %q", link)
+	}
+}
+
+func TestSip003EscapingAllowInsecureAndSmuxPrecedence(t *testing.T) {
+	// Escaped ';', '=', and '\\' round-trip cleanly through ParseSip003 / String.
+	raw := `shadow-tls;host=cdn.example.com;password=a\;b\=c\\d;version=3`
+	parsed := ParseSip003(raw)
+	if parsed.Opts.Password != `a;b=c\d` || parsed.Opts.Version != "3" || parsed.Opts.Host != "cdn.example.com" {
+		t.Fatalf("unexpected escaped parse: %+v", parsed)
+	}
+	roundTrip := ParseSip003(parsed.String())
+	if roundTrip.Opts != parsed.Opts {
+		t.Fatalf("escaped round-trip mismatch: got %+v want %+v (str=%q)", roundTrip.Opts, parsed.Opts, parsed.String())
+	}
+
+	// Non-shadow-tls (v2ray-plugin) preserves allowInsecure=1 on String() and propagates it to Dialer.
+	vp := ParseSip003("v2ray-plugin;mode=websocket;host=example.com;path=/ws;tls;allowInsecure=1")
+	if !vp.Opts.AllowInsecure {
+		t.Fatal("expected AllowInsecure=true on v2ray-plugin")
+	}
+	if !strings.Contains(vp.String(), "allowInsecure=1") {
+		t.Fatalf("v2ray-plugin String() dropped allowInsecure=1: %q", vp.String())
+	}
+	if reparsed := ParseSip003(vp.String()); !reparsed.Opts.AllowInsecure {
+		t.Fatal("v2ray-plugin allowInsecure lost on round trip")
+	}
+
+	// When both smux and uot are set, smux takes precedence (not wrapped in uot.Dialer).
+	ss := &Shadowsocks{
+		Server:   "example.com",
+		Port:     8388,
+		Cipher:   "aes-128-gcm",
+		Password: "pw",
+		Smux:     dialer.SmuxOptions{Enabled: true},
+		UoT:      true,
+	}
+	d, err := ss.Dialer(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.(*smux.Smux); !ok {
+		t.Fatalf("expected *smux.Smux when both smux and uot are set, got %T", d)
 	}
 }

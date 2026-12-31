@@ -91,7 +91,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 					Host:           net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 					Sni:            s.Plugin.Opts.Host,
 					Alpn:           "http/1.1",
-					AllowInsecure:  option.AllowInsecure,
+					AllowInsecure:  s.Plugin.Opts.AllowInsecure || option.AllowInsecure,
 					PassthroughUdp: true,
 					ECH:            dialer.ResolveECH(s.ECH, option),
 				}
@@ -203,8 +203,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 		if dialer, err = smux.New(dialer, opts); err != nil {
 			return nil, err
 		}
-	}
-	if s.UoT {
+	} else if s.UoT {
 		dialer = uot.WrapDialer(dialer)
 	}
 	return dialer, nil
@@ -345,11 +344,82 @@ func parseSip003Bool(v string, hasEq bool) bool {
 	return b
 }
 
+func splitSip003(s string) []string {
+	var parts []string
+	start := 0
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == ';' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func unescapeSip003(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func splitSip003KV(field string) (k, v string, hasEq bool) {
+	escaped := false
+	for i := 0; i < len(field); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if field[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if field[i] == '=' {
+			return unescapeSip003(field[:i]), unescapeSip003(field[i+1:]), true
+		}
+	}
+	return unescapeSip003(field), "", false
+}
+
+func escapeSip003(s string) string {
+	if !strings.ContainsAny(s, `\;=` ) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', ';', '=':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func ParseSip003Opts(opts string) Sip003Opts {
 	var sip003Opts Sip003Opts
-	fields := strings.Split(opts, ";")
+	fields := splitSip003(opts)
 	for i := range fields {
-		k, v, hasEq := strings.Cut(fields[i], "=")
+		k, v, hasEq := splitSip003KV(fields[i])
 		switch k {
 		case "tls":
 			sip003Opts.Tls = "tls"
@@ -389,38 +459,60 @@ func ParseSip003Opts(opts string) Sip003Opts {
 }
 func ParseSip003(plugin string) Sip003 {
 	var sip003 Sip003
-	fields := strings.SplitN(plugin, ";", 2)
-	switch strings.ToLower(fields[0]) {
+	var name, opts string
+	escaped := false
+	sep := -1
+	for i := 0; i < len(plugin); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if plugin[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if plugin[i] == ';' {
+			sep = i
+			break
+		}
+	}
+	if sep >= 0 {
+		name = unescapeSip003(plugin[:sep])
+		opts = plugin[sep+1:]
+	} else {
+		name = unescapeSip003(plugin)
+	}
+	switch strings.ToLower(name) {
 	case "obfs-local", "simpleobfs", "obfs":
 		sip003.Name = "simple-obfs"
 	case "shadow-tls", "shadowtls":
 		sip003.Name = "shadow-tls"
 	default:
-		sip003.Name = fields[0]
+		sip003.Name = name
 	}
-	if len(fields) > 1 {
-		sip003.Opts = ParseSip003Opts(fields[1])
+	if sep >= 0 {
+		sip003.Opts = ParseSip003Opts(opts)
 	}
 	return sip003
 }
 
 func (s *Sip003) String() string {
 	if s.Name == "shadow-tls" {
-		list := []string{s.Name}
+		list := []string{escapeSip003(s.Name)}
 		if s.Opts.Host != "" {
-			list = append(list, "host="+s.Opts.Host)
+			list = append(list, "host="+escapeSip003(s.Opts.Host))
 		}
 		if s.Opts.Password != "" {
-			list = append(list, "password="+s.Opts.Password)
+			list = append(list, "password="+escapeSip003(s.Opts.Password))
 		}
 		if s.Opts.Version != "" {
-			list = append(list, "version="+s.Opts.Version)
+			list = append(list, "version="+escapeSip003(s.Opts.Version))
 		}
 		if s.Opts.Fingerprint != "" {
-			list = append(list, "fp="+s.Opts.Fingerprint)
+			list = append(list, "fp="+escapeSip003(s.Opts.Fingerprint))
 		}
 		if s.Opts.Alpn != "" {
-			list = append(list, "alpn="+s.Opts.Alpn)
+			list = append(list, "alpn="+escapeSip003(s.Opts.Alpn))
 		}
 		if s.Opts.Strict {
 			list = append(list, "strict=1")
@@ -430,20 +522,23 @@ func (s *Sip003) String() string {
 		}
 		return strings.Join(list, ";")
 	}
-	list := []string{s.Name}
+	list := []string{escapeSip003(s.Name)}
 	if s.Opts.Obfs != "" {
-		list = append(list, "obfs="+s.Opts.Obfs)
+		list = append(list, "obfs="+escapeSip003(s.Opts.Obfs))
 	}
 	if s.Opts.Host != "" {
-		list = append(list, "obfs-host="+s.Opts.Host)
+		list = append(list, "obfs-host="+escapeSip003(s.Opts.Host))
 	}
 	if s.Opts.Path != "" {
-		list = append(list, "obfs-uri="+s.Opts.Path)
+		list = append(list, "obfs-uri="+escapeSip003(s.Opts.Path))
 	}
 	if s.Opts.Tls != "" {
 		// Parsed as "tls" (a bare option); without this the round trip through
 		// String() dropped it and the exported link lost TLS.
 		list = append(list, "tls")
+	}
+	if s.Opts.AllowInsecure {
+		list = append(list, "allowInsecure=1")
 	}
 	if s.Opts.NoMux {
 		list = append(list, "mux=0")
