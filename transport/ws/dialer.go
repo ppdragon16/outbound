@@ -18,11 +18,8 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	transportTls "github.com/daeuniverse/outbound/transport/tls"
-	"github.com/gorilla/websocket"
 	utls "github.com/refraction-networking/utls"
 )
-
-var wsWriteBufferPool = &sync.Pool{}
 
 func init() {
 	dialer.FromLinkRegister("ws", NewWs)
@@ -33,27 +30,28 @@ func init() {
 type Ws struct {
 	protocol.StatelessDialer
 	wsAddr          string
+	dialAddr        string
+	wsHost          string
+	reqURI          string
 	header          http.Header
 	tlsClientConfig *tls.Config
 	passthroughUdp  bool
 	fragment        transportTls.FragmentConfig
 
 	wssScheme bool
-	// utls fingerprint impersonation for the wss TLS layer. gorilla's own
-	// TLS is Go-stdlib-fingerprinted, which CDN-fronted endpoints (CF JA3
-	// scoring) single out; when utlsEnabled the wss dial is taken over via
-	// NetDialTLSContext and impersonates the chosen browser.
+	// utls fingerprint impersonation for the wss TLS layer. Go stdlib TLS
+	// fingerprints are singled out by CDN-fronted endpoints (CF JA3 scoring);
+	// when utlsEnabled the wss dial impersonates the chosen browser.
 	utlsEnabled bool
 	utlsID      utls.ClientHelloID
 	// alpn forced to http/1.1 unless the link overrides it: browser
-	// fingerprints advertise h2, and a server picking h2 breaks gorilla's
-	// HTTP/1.1 upgrade.
+	// fingerprints advertise h2, and a server picking h2 breaks HTTP/1.1
+	// WebSocket Upgrade.
 	alpn                []string
 	maxEarlyData        int
 	earlyDataHeaderName string
 	ech                 *ech.State
 	echServerName       string
-	wsDialer            *websocket.Dialer
 }
 
 type wsECHCtxKey struct{}
@@ -195,6 +193,9 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		},
 		wssScheme:           s.Scheme == "wss",
 		wsAddr:              wsUrl.String(),
+		dialAddr:            wsDialAddr(&wsUrl),
+		wsHost:              wsUrl.Host,
+		reqURI:              wsUrl.RequestURI(),
 		passthroughUdp:      s.PassthroughUdp,
 		maxEarlyData:        maxED,
 		earlyDataHeaderName: edHeader,
@@ -224,9 +225,9 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	} else {
 		ua.ApplyTo(ws.header, nil)
 	}
-	// Force HTTP/1.1-compatible ALPN: gorilla/websocket only speaks HTTP/1.1
+	// Force HTTP/1.1-compatible ALPN: RFC 6455 WebSocket only speaks HTTP/1.1
 	// Upgrade, so advertising h2/h3 lets H2-preferring servers negotiate HTTP/2
-	// and fail every handshake with "malformed HTTP response".
+	// and fail every handshake.
 	ws.alpn = []string{"http/1.1"}
 	if len(s.Alpn) > 0 {
 		var filtered []string
@@ -253,23 +254,6 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		ws.echServerName = s.Sni
 		if ws.echServerName == "" {
 			ws.echServerName = wsUrl.Hostname()
-		}
-	}
-	ws.wsDialer = &websocket.Dialer{
-		NetDialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return ws.rawDial(ctx, addr)
-		},
-		TLSClientConfig: ws.tlsClientConfig,
-		WriteBufferSize: 32 << 10,
-		WriteBufferPool: wsWriteBufferPool,
-	}
-	// Take the wss TLS layer over when uTLS or ECH is enabled: NetDialTLSContext
-	// replaces gorilla's stdlib-TLS dial once at construction time, reading any
-	// per-attempt ECHConfigList from ctx to avoid per-dial Dialer copies/closures.
-	if ws.wssScheme && (ws.utlsEnabled || ws.ech != nil) {
-		ws.wsDialer.NetDialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-			echList, _ := ctx.Value(wsECHCtxKey{}).([]byte)
-			return ws.dialTLSConn(ctx, addr, echList)
 		}
 	}
 	return ws, nil
@@ -325,30 +309,53 @@ func (s *Ws) dialTLSConn(ctx context.Context, addr string, echList []byte) (net.
 	return tConn, nil
 }
 
-func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header) (*websocket.Conn, error) {
+func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header) (*conn, error) {
 	slot := &wsConnSlot{}
 	attemptCtx := context.WithValue(ctx, wsConnSlotKey{}, slot)
 	var stop func() bool
 	if ctx.Done() != nil {
 		stop = context.AfterFunc(ctx, slot.abort)
 	}
-	rc, _, err := s.wsDialer.DialContext(attemptCtx, s.wsAddr, hdr)
-	if stop != nil && !stop() {
-		if rc != nil {
-			_ = rc.Close()
+	var raw net.Conn
+	var err error
+	if s.wssScheme {
+		echList, _ := ctx.Value(wsECHCtxKey{}).([]byte)
+		raw, err = s.dialTLSConn(attemptCtx, s.dialAddr, echList)
+	} else {
+		raw, err = s.rawDial(attemptCtx, s.dialAddr)
+	}
+	if err != nil {
+		if stop != nil && !stop() {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 		}
+		return nil, err
+	}
+	wc, err := handshake(attemptCtx, raw, s.reqURI, s.wsHost, hdr)
+	if err != nil {
+		_ = raw.Close()
+		if stop != nil && !stop() {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
+		return nil, err
+	}
+	if stop != nil && !stop() {
+		_ = wc.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 	}
-	return rc, err
+	return wc, nil
 }
 
-func (s *Ws) dialWS(ctx context.Context, hdr http.Header) (*websocket.Conn, error) {
+func (s *Ws) dialWS(ctx context.Context, hdr http.Header) (*conn, error) {
 	if s.ech == nil {
 		return s.dialWithAbort(ctx, hdr)
 	}
-	return ech.DialRetry(ctx, s.ech, s.echServerName, func(retryCtx context.Context, echList []byte) (*websocket.Conn, error) {
+	return ech.DialRetry(ctx, s.ech, s.echServerName, func(retryCtx context.Context, echList []byte) (*conn, error) {
 		dialCtx := context.WithValue(retryCtx, wsECHCtxKey{}, echList)
 		return s.dialWithAbort(dialCtx, hdr)
 	})
@@ -382,11 +389,11 @@ func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn,
 			}
 			return newEarlyDataConn(s, timeout), nil
 		}
-		rc, err := s.dialWS(ctx, s.header)
+		wc, err := s.dialWS(ctx, s.header)
 		if err != nil {
 			return nil, fmt.Errorf("[Ws]: dial to %s: %w", s.wsAddr, err)
 		}
-		return newConn(rc), nil
+		return wc, nil
 	case "udp":
 		if s.passthroughUdp {
 			return s.ParentDialer.DialContext(ctx, network, addr)

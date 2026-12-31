@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/dialer"
-	"github.com/gorilla/websocket"
+	"github.com/daeuniverse/outbound/internal/wstest"
 )
 
 type stdTCPDialer struct{}
@@ -45,7 +45,6 @@ func TestEarlyDataHeaderSplitAndCancelledDialContext(t *testing.T) {
 			gotED := make(chan []byte, 1)
 			gotRest := make(chan []byte, 1)
 
-			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gotPath <- r.URL.Path
 				gotQuery <- r.URL.RawQuery
@@ -56,7 +55,7 @@ func TestEarlyDataHeaderSplitAndCancelledDialContext(t *testing.T) {
 					return
 				}
 				gotED <- ed
-				c, err := upgrader.Upgrade(w, r, nil)
+				c, err := wstest.Upgrade(w, r)
 				if err != nil {
 					t.Errorf("upgrade: %v", err)
 					return
@@ -68,7 +67,7 @@ func TestEarlyDataHeaderSplitAndCancelledDialContext(t *testing.T) {
 					return
 				}
 				gotRest <- msg
-				_ = c.WriteMessage(websocket.BinaryMessage, []byte("ack"))
+				_ = c.WriteMessage(wstest.OpBinary, []byte("ack"))
 			}))
 			defer srv.Close()
 

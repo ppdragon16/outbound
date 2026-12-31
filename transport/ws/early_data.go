@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/protocol"
-	"github.com/gorilla/websocket"
 )
 
 const defaultEarlyDataDialTimeout = 15 * time.Second
@@ -98,7 +97,7 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 		deadline = wdl
 	}
 	dctx, dcancel := context.WithDeadline(c.ctx, deadline)
-	rc, err := c.ws.dialWS(dctx, hdr)
+	wc, err := c.ws.dialWS(dctx, hdr)
 	dcancel()
 	if err != nil {
 		werr := fmt.Errorf("[Ws]: dial to %s: %w", c.ws.wsAddr, err)
@@ -110,9 +109,8 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 		return nil, 0, werr
 	}
 
-	wc := newConn(rc)
 	if c.closed.Load() {
-		_ = rc.Close()
+		_ = wc.Close()
 		c.finishDialLocked(nil, net.ErrClosed)
 		c.dialMu.Unlock()
 		return nil, 0, net.ErrClosed
@@ -120,16 +118,16 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 	c.dlMu.Lock()
 	if c.closed.Load() {
 		c.dlMu.Unlock()
-		_ = rc.Close()
+		_ = wc.Close()
 		c.finishDialLocked(nil, net.ErrClosed)
 		c.dialMu.Unlock()
 		return nil, 0, net.ErrClosed
 	}
 	if !c.rawReadDeadline.IsZero() {
-		_ = wc.Conn.SetReadDeadline(c.rawReadDeadline)
+		_ = wc.SetReadDeadline(c.rawReadDeadline)
 	}
 	if !c.writeDeadline.IsZero() {
-		_ = wc.Conn.SetWriteDeadline(c.writeDeadline)
+		_ = wc.SetWriteDeadline(c.writeDeadline)
 	}
 	needRemainder := edLen < len(earlyData)
 	if needRemainder {
@@ -147,10 +145,10 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 	// immediately close c.conn while wc.writeMu preserves frame ordering.
 	c.dialMu.Unlock()
 	if needRemainder {
-		werr := wc.Conn.WriteMessage(websocket.BinaryMessage, earlyData[edLen:])
+		n, werr := wc.writeBinaryLocked(earlyData[edLen:])
 		wc.writeMu.Unlock()
 		if werr != nil {
-			return wc, edLen, werr
+			return wc, edLen + n, werr
 		}
 		return wc, len(earlyData), nil
 	}

@@ -18,9 +18,9 @@ import (
 
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/internal/realitytest"
+	"github.com/daeuniverse/outbound/internal/wstest"
 	proto "github.com/daeuniverse/outbound/pkg/gun_proto"
 	"github.com/daeuniverse/outbound/protocol/direct"
-	"github.com/gorilla/websocket"
 	"golang.org/x/net/http2"
 	ggrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -147,9 +147,8 @@ func TestVlessAndVmessRealityAcrossTransports(t *testing.T) {
 		}
 		defer ln.Close()
 		var wsHit atomic.Int32
-		upgrader := websocket.Upgrader{}
 		httpSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			c, err := upgrader.Upgrade(w, r, nil)
+			c, err := wstest.Upgrade(w, r)
 			if err != nil {
 				return
 			}

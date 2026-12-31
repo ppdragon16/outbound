@@ -22,7 +22,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
-	"github.com/gorilla/websocket"
+	"github.com/daeuniverse/outbound/internal/wstest"
 )
 
 func makeWSECH(t *testing.T, configID byte, publicName string) (tls.EncryptedClientHelloKey, []byte) {
@@ -92,7 +92,6 @@ func TestWSSECHAndRetryWithEarlyData(t *testing.T) {
 	activeKey, _ := makeWSECH(t, 2, outerSNI)
 
 	var echAccepted atomic.Int32
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.TLS == nil || !r.TLS.ECHAccepted || r.TLS.ServerName != innerSNI {
@@ -110,13 +109,13 @@ func TestWSSECHAndRetryWithEarlyData(t *testing.T) {
 					return
 				}
 			}
-			c, err := upgrader.Upgrade(w, r, nil)
+			c, err := wstest.Upgrade(w, r)
 			if err != nil {
 				return
 			}
 			defer c.Close()
 			if len(edBytes) > 0 {
-				_ = c.WriteMessage(websocket.BinaryMessage, edBytes)
+				_ = c.WriteMessage(wstest.OpBinary, edBytes)
 			}
 			for {
 				mt, msg, err := c.ReadMessage()
