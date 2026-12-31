@@ -154,9 +154,6 @@ func (s *Stream) processFlags(flags uint16) {
 }
 
 func (s *Stream) forceClose() {
-	s.recvMu.Lock()
-	s.recvEOF = true
-	s.recvMu.Unlock()
 	s.sendMu.Lock()
 	s.sessionDead = true
 	s.sendMu.Unlock()
@@ -262,6 +259,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 			}
 			if eof {
 				return 0, io.EOF
+			}
+			s.sendMu.Lock()
+			dead := s.sessionDead
+			s.sendMu.Unlock()
+			if dead {
+				return 0, ErrSessionShutdown
 			}
 			return 0, ErrStreamClosed
 		case <-s.session.die:
@@ -377,34 +380,66 @@ func (s *Stream) enqueueData(df dataFrame) error {
 	s.enqueueMu.Lock()
 	defer s.enqueueMu.Unlock()
 
-	s.sendMu.Lock()
-	closed := s.localClosed || s.streamClosed.Load()
-	s.sendMu.Unlock()
-	if closed {
-		return ErrStreamClosed
-	}
+	for {
+		s.sendMu.Lock()
+		closed := s.localClosed || s.streamClosed.Load()
+		reset := s.remoteReset
+		dead := s.sessionDead || s.session.IsClosed()
+		s.sendMu.Unlock()
+		if closed {
+			return ErrStreamClosed
+		}
+		if reset {
+			return ErrStreamReset
+		}
+		if dead {
+			return ErrSessionShutdown
+		}
 
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if dl := s.writeDeadline.Load(); dl != nil && !dl.IsZero() {
-		wait := time.Until(*dl)
-		if wait <= 0 {
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if dl := s.writeDeadline.Load(); dl != nil && !dl.IsZero() {
+			wait := time.Until(*dl)
+			if wait <= 0 {
+				return ErrTimeout
+			}
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+
+		ok, qClosed := s.session.tryEnqueueData(df)
+		if ok {
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil
+		}
+		if qClosed {
+			if timer != nil {
+				timer.Stop()
+			}
+			return ErrSessionShutdown
+		}
+
+		select {
+		case <-s.session.dataSpace:
+		case <-s.sendNotify:
+		case <-s.streamDie:
+			if timer != nil {
+				timer.Stop()
+			}
+			return ErrStreamClosed
+		case <-s.session.die:
+			if timer != nil {
+				timer.Stop()
+			}
+			return ErrSessionShutdown
+		case <-timerCh:
 			return ErrTimeout
 		}
-		timer = time.NewTimer(wait)
-		timerCh = timer.C
-		defer timer.Stop()
-	}
-
-	select {
-	case s.session.dataCh <- df:
-		return nil
-	case <-s.streamDie:
-		return ErrStreamClosed
-	case <-s.session.die:
-		return ErrSessionShutdown
-	case <-timerCh:
-		return ErrTimeout
+		if timer != nil {
+			timer.Stop()
+		}
 	}
 }
 
@@ -419,27 +454,32 @@ func (s *Stream) CloseWrite() error {
 	s.localClosed = true
 	shouldSend := !s.remoteReset && !s.sessionDead && !s.session.IsClosed()
 	s.sendMu.Unlock()
+	// Wake any blocked enqueueData before taking enqueueMu.
+	s.signalSend()
 
 	if shouldSend {
 		var flags uint16 = flagFIN
 		if s.needACK.CompareAndSwap(true, false) {
 			flags |= flagACK
 		}
-		// Hold enqueueMu so any in-flight Write finishes enqueuing DATA before FIN.
+		// Always enqueue FIN in the same FIFO queue as DATA so FIN can never
+		// overtake queued DATA frames on slow links.
 		df := dataFrame{hdr: makeHeader(typeWindowUpdate, flags, s.id, 0)}
 		s.enqueueMu.Lock()
-		t := time.NewTimer(50 * time.Millisecond)
-		select {
-		case s.session.dataCh <- df:
-			t.Stop()
-		case <-s.session.die:
-			t.Stop()
-		case <-t.C:
-			s.session.enqueueCtrl(df.hdr)
+		for {
+			ok, qClosed := s.session.tryEnqueueData(df)
+			if ok || qClosed {
+				break
+			}
+			select {
+			case <-s.session.dataSpace:
+			case <-s.session.die:
+				goto done
+			}
 		}
+	done:
 		s.enqueueMu.Unlock()
 	}
-	s.signalSend()
 	s.removeIfBothClosed()
 	return nil
 }

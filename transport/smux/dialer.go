@@ -76,6 +76,7 @@ type Smux struct {
 	// and getSession callers drop their work instead of re-populating the pool
 	// after shutdown.
 	closed       atomic.Bool
+	epoch        uint64
 	replenishing atomic.Bool
 
 	// ctx/cancel bound background replenish dials to the dialer's lifetime;
@@ -112,6 +113,7 @@ func (s *Smux) Connect() (err error) {
 		s.cancel()
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.epoch++
 	s.closed.Store(false)
 	s.mu.Unlock()
 	// Pre-warm spare sessions in the background.
@@ -123,6 +125,7 @@ func (s *Smux) Disconnect() error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
+	s.epoch++
 	s.closed.Store(true)
 	if s.cancel != nil {
 		s.cancel()
@@ -204,6 +207,9 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 			}
 			alive = append(alive, ps)
 			if chosen == nil && (s.Brutal.Enabled || s.Concurrency <= 0 || ps.NumStreams()+ps.reserved < s.Concurrency) {
+				if h2, ok := ps.muxSession.(*h2MuxClientSession); ok && !h2.CanAcceptStream() {
+					continue
+				}
 				chosen = ps
 			}
 		}
@@ -223,6 +229,7 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 		// No reusable session — dial a new one outside s.mu.
 		if s.dialing < s.maxDialing() {
 			s.dialing++
+			epoch := s.epoch
 			s.mu.Unlock()
 			for _, ps := range toClose {
 				_ = ps.Close()
@@ -233,9 +240,8 @@ func (s *Smux) getSession(ctx context.Context) (*pooledSession, error) {
 			s.mu.Lock()
 			s.dialing--
 			if err == nil {
-				if s.closed.Load() {
-					// Dialer closed during the dial — drop the session instead
-					// of re-populating the pool after shutdown.
+				if s.closed.Load() || s.epoch != epoch {
+					// Dialer closed or reconnected during the dial — drop the stale session.
 					s.mu.Unlock()
 					ps.Close()
 					return nil, net.ErrClosed
@@ -326,6 +332,9 @@ func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.Dialer == nil {
+		return nil, net.ErrClosed
+	}
 	dialCtx, cancel := netproxy.NewDialTimeoutContextFrom(ctx)
 	defer cancel()
 	conn, err := s.Dialer.DialContext(dialCtx, "tcp", muxDestination)
@@ -347,7 +356,17 @@ func (s *Smux) dialSession(ctx context.Context) (*pooledSession, error) {
 	if s.Padding {
 		conn = newPaddingConn(conn)
 	}
-	session, err := newClientSession(conn, proto)
+	var session muxSession
+	if proto == ProtocolH2Mux {
+		stop := context.AfterFunc(dialCtx, func() {
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+		})
+		session, err = newClientSession(conn, proto)
+		stop()
+	} else {
+		session, err = newClientSession(conn, proto)
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -374,6 +393,11 @@ func (s *Smux) brutalExchange(ctx context.Context, rawConn net.Conn, session mux
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.SetDeadline(time.Now())
+		_ = c.Close()
+	})
+	defer stop()
 	defer func() { _ = c.Close() }()
 	if err := writeBrutalRequest(c, s.Brutal.ReceiveBPS); err != nil {
 		return err
@@ -382,9 +406,15 @@ func (s *Smux) brutalExchange(ctx context.Context, rawConn net.Conn, session mux
 	if err != nil {
 		return err
 	}
+	if serverReceiveBPS == 0 {
+		return fmt.Errorf("smux brutal: server returned zero receive bandwidth")
+	}
 	sendBPS := s.Brutal.SendBPS
 	if serverReceiveBPS < sendBPS {
 		sendBPS = serverReceiveBPS
+	}
+	if sendBPS < BrutalMinSpeedBPS {
+		sendBPS = BrutalMinSpeedBPS
 	}
 	// Tolerate missing client-side tcp-brutal kernel module (matches sing-mux).
 	_ = SetBrutalOptions(rawConn, sendBPS)
@@ -468,7 +498,7 @@ func (s *Smux) handleIdle(ps *pooledSession) {
 func (s *Smux) countSpareLocked() int {
 	n := 0
 	for _, ps := range s.sessions {
-		if ps.spare && !ps.IsClosed() {
+		if ps.spare && !ps.IsClosed() && !ps.IsStreamIDFull() {
 			n++
 		}
 	}
@@ -490,7 +520,7 @@ func (s *Smux) findSession(ps *pooledSession) int {
 // maybeReplenish spawns a background replenish loop when the spare pool is below
 // target. It is single-flighted so concurrent callers share one replenisher.
 func (s *Smux) maybeReplenish() {
-	if s.MinSpare <= 0 {
+	if s.MinSpare <= 0 || s.Brutal.Enabled {
 		return
 	}
 	s.mu.Lock()
@@ -506,7 +536,7 @@ func (s *Smux) maybeReplenish() {
 func (s *Smux) replenish() {
 	defer s.replenishing.Store(false)
 	for {
-		if s.closed.Load() {
+		if s.closed.Load() || s.Brutal.Enabled {
 			return
 		}
 		s.mu.Lock()
@@ -514,6 +544,7 @@ func (s *Smux) replenish() {
 			s.mu.Unlock()
 			return
 		}
+		epoch := s.epoch
 		parentCtx := s.dialerContextLocked()
 		s.mu.Unlock()
 
@@ -525,8 +556,8 @@ func (s *Smux) replenish() {
 		}
 
 		s.mu.Lock()
-		if s.closed.Load() {
-			// Dialer closed during the dial — drop the session.
+		if s.closed.Load() || s.epoch != epoch {
+			// Dialer closed or reconnected during the dial — drop the stale session.
 			s.mu.Unlock()
 			ps.Close()
 			return
@@ -555,7 +586,13 @@ func (s *Smux) releaseReservation(ps *pooledSession) {
 	if ps.reserved > 0 {
 		ps.reserved--
 	}
+	// If OnIdle already ran while reserved>0, re-trigger handleIdle so evicted
+	// or idle sessions are never stranded without closing or arming IdleTimeout.
+	idle := ps.reserved == 0 && ps.NumStreams() == 0 && !ps.IsClosed()
 	s.mu.Unlock()
+	if idle {
+		go s.handleIdle(ps)
+	}
 }
 
 // removeSessionLocked removes a session from the pool. Caller must hold s.mu.

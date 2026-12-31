@@ -296,3 +296,49 @@ func TestYamuxOversizedFrameAndConcurrentCloseWriteRace(t *testing.T) {
 		t.Fatalf("sendWindow wrapped to %d, want MaxUint32", gotWin)
 	}
 }
+
+func TestYamuxForceCloseReturnsShutdownAndWriteDeadlineUnblocksEnqueue(t *testing.T) {
+	// 1. Abrupt session close must return ErrSessionShutdown, not clean io.EOF.
+	c1, c2 := startTCPPair(t)
+	cli := Client(c1)
+	defer cli.Close()
+	st, err := cli.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = c2.Close()
+	}()
+	var buf [8]byte
+	if _, err := st.Read(buf[:]); !errors.Is(err, ErrSessionShutdown) {
+		t.Fatalf("Read after abrupt session close = %v, want ErrSessionShutdown", err)
+	}
+
+	// 2. enqueueData respects SetWriteDeadline when the data queue is saturated.
+	q1, q2 := net.Pipe()
+	defer q1.Close()
+	defer q2.Close()
+	qs := Client(q1)
+	defer qs.Close()
+	qst, err := qs.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qst.Close()
+	// Block sendLoop on net.Pipe so dataQueue stays saturated for the full deadline.
+	qs.dataMu.Lock()
+	for range dataQueueSize {
+		qs.dataQueue = append(qs.dataQueue, dataFrame{})
+	}
+	qs.dataMu.Unlock()
+	_ = qst.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
+	if err := qst.enqueueData(dataFrame{}); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("enqueueData with saturated queue = %v, want ErrTimeout", err)
+	}
+	qs.dataMu.Lock()
+	qs.dataQueue = qs.dataQueue[:0]
+	qs.dataHead = 0
+	qs.dataMu.Unlock()
+}

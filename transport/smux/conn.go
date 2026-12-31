@@ -155,7 +155,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		if c.packetAddr {
 			flags |= flagAddr
 		}
-		addrInfo, aerr := socks5.AddressFromString(c.addr)
+		dest := c.addr
+		if c.packetAddr && dest == "" {
+			dest = muxDestination
+		}
+		addrInfo, aerr := socks5.AddressFromString(dest)
 		if aerr != nil {
 			return 0, aerr
 		}

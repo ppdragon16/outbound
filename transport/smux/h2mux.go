@@ -17,7 +17,6 @@ import (
 
 const (
 	h2MuxIdleTimeout  = 30 * time.Second
-	h2MuxOpenTimeout  = 5 * time.Second
 	h2MuxMaxFrameSize = 32 * 1024
 )
 
@@ -34,7 +33,8 @@ func (h2TimeoutError) Temporary() bool { return true }
 
 type h2MuxClientSession struct {
 	transport     *http2.Transport
-	clientConn    *http2.ClientConn
+	clientConn    atomic.Pointer[http2.ClientConn]
+	markedDead    atomic.Bool
 	activeStreams atomic.Int32
 
 	onIdleMu sync.Mutex
@@ -51,8 +51,9 @@ func newH2MuxClient(conn net.Conn) (*h2MuxClientSession, error) {
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 				return conn, nil
 			},
-			ReadIdleTimeout:  h2MuxIdleTimeout,
-			MaxReadFrameSize: h2MuxMaxFrameSize,
+			ReadIdleTimeout:            h2MuxIdleTimeout,
+			MaxReadFrameSize:           h2MuxMaxFrameSize,
+			StrictMaxConcurrentStreams: true,
 		},
 	}
 	s.transport.ConnPool = s
@@ -60,16 +61,30 @@ func newH2MuxClient(conn net.Conn) (*h2MuxClientSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.clientConn = cc
+	s.clientConn.Store(cc)
+	if s.markedDead.Load() && s.activeStreams.Load() == 0 {
+		_ = s.Close()
+	}
 	return s, nil
 }
 
 func (s *h2MuxClientSession) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
-	return s.clientConn, nil
+	cc := s.clientConn.Load()
+	if cc == nil || s.IsClosed() {
+		return nil, net.ErrClosed
+	}
+	return cc, nil
 }
 
 func (s *h2MuxClientSession) MarkDead(conn *http2.ClientConn) {
-	_ = s.Close()
+	// Mark dead without force-closing active streams so graceful GOAWAY
+	// allows in-flight streams to finish.
+	s.markedDead.Store(true)
+	if s.activeStreams.Load() == 0 {
+		if cc := s.clientConn.Load(); cc != nil {
+			_ = s.Close()
+		}
+	}
 }
 
 func (s *h2MuxClientSession) SetOnIdle(fn func()) {
@@ -90,7 +105,8 @@ func (s *h2MuxClientSession) notifyStreamClosed() {
 }
 
 func (s *h2MuxClientSession) OpenStream() (net.Conn, error) {
-	if s.IsClosed() {
+	cc := s.clientConn.Load()
+	if cc == nil || s.IsClosed() {
 		return nil, net.ErrClosed
 	}
 	pipeReader, pipeWriter := io.Pipe()
@@ -111,17 +127,23 @@ func (s *h2MuxClientSession) OpenStream() (net.Conn, error) {
 		ready:   make(chan struct{}),
 	}
 
-	openTimer := time.AfterFunc(h2MuxOpenTimeout, reqCancel)
+	// Call cc.RoundTrip directly (avoiding http2.Transport pool retry backoff)
+	// and do not attach an unconditional open timeout: sing-box h2mux servers
+	// buffer WriteHeader(200) until the target's first reply byte.
 	go func() {
-		resp, err := s.transport.RoundTrip(req)
-		openTimer.Stop()
+		resp, err := cc.RoundTrip(req)
 		if err != nil {
+			reqCancel()
+			_ = pipeReader.CloseWithError(err)
 			sc.setup(nil, err)
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
-			sc.setup(nil, fmt.Errorf("h2mux: unexpected status %d %s", resp.StatusCode, resp.Status))
+			statusErr := fmt.Errorf("h2mux: unexpected status %d %s", resp.StatusCode, resp.Status)
+			reqCancel()
+			_ = pipeReader.CloseWithError(statusErr)
+			sc.setup(nil, statusErr)
 			return
 		}
 		sc.setup(resp.Body, nil)
@@ -134,21 +156,35 @@ func (s *h2MuxClientSession) NumStreams() int {
 }
 
 func (s *h2MuxClientSession) IsClosed() bool {
-	if s.closed.Load() {
+	if s.closed.Load() || s.markedDead.Load() {
 		return true
 	}
-	state := s.clientConn.State()
+	cc := s.clientConn.Load()
+	if cc == nil {
+		return true
+	}
+	state := cc.State()
 	return state.Closed || state.Closing
 }
 
 func (s *h2MuxClientSession) IsStreamIDFull() bool {
-	return !s.clientConn.CanTakeNewRequest()
+	return s.IsClosed()
+}
+
+func (s *h2MuxClientSession) CanAcceptStream() bool {
+	cc := s.clientConn.Load()
+	if cc == nil || s.IsClosed() {
+		return false
+	}
+	return cc.CanTakeNewRequest()
 }
 
 func (s *h2MuxClientSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.closeErr = s.clientConn.Close()
+		if cc := s.clientConn.Load(); cc != nil {
+			s.closeErr = cc.Close()
+		}
 	})
 	return s.closeErr
 }
@@ -164,9 +200,14 @@ type h2StreamConn struct {
 	readErr   error
 
 	deadlineMu       sync.Mutex
-	deadlineTimer    *time.Timer
-	deadlineGen      uint64
+	readTimer        *time.Timer
+	writeTimer       *time.Timer
+	readGen          uint64
+	writeGen         uint64
+	readExceeded     atomic.Bool
+	writeExceeded    atomic.Bool
 	deadlineExceeded atomic.Bool
+	aborting         bool
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -187,30 +228,30 @@ func (c *h2StreamConn) setup(rc io.ReadCloser, err error) {
 }
 
 func (c *h2StreamConn) Read(p []byte) (int, error) {
-	if c.deadlineExceeded.Load() {
+	if c.readExceeded.Load() {
 		return 0, errH2Timeout
 	}
 	<-c.ready
 	if c.reader == nil {
-		if c.deadlineExceeded.Load() {
+		if c.readExceeded.Load() {
 			return 0, errH2Timeout
 		}
 		return 0, c.readErr
 	}
 	n, err := c.reader.Read(p)
-	if err != nil && c.deadlineExceeded.Load() {
+	if err != nil && c.readExceeded.Load() {
 		return n, errH2Timeout
 	}
 	return n, err
 }
 
 func (c *h2StreamConn) Write(p []byte) (int, error) {
-	if c.deadlineExceeded.Load() {
+	if c.writeExceeded.Load() {
 		return 0, errH2Timeout
 	}
 	n, err := c.writer.Write(p)
 	if err != nil {
-		if c.deadlineExceeded.Load() {
+		if c.writeExceeded.Load() {
 			return n, errH2Timeout
 		}
 		// Surface RoundTrip errors (e.g., non-200 HTTP status) instead of bare ErrClosedPipe.
@@ -233,10 +274,15 @@ func (c *h2StreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		c.deadlineMu.Lock()
-		c.deadlineGen++
-		if c.deadlineTimer != nil {
-			c.deadlineTimer.Stop()
-			c.deadlineTimer = nil
+		c.readGen++
+		c.writeGen++
+		if c.readTimer != nil {
+			c.readTimer.Stop()
+			c.readTimer = nil
+		}
+		if c.writeTimer != nil {
+			c.writeTimer.Stop()
+			c.writeTimer = nil
 		}
 		c.deadlineMu.Unlock()
 
@@ -271,55 +317,68 @@ func (c *h2StreamConn) Close() error {
 func (c *h2StreamConn) LocalAddr() net.Addr  { return h2ZeroTCPAddr }
 func (c *h2StreamConn) RemoteAddr() net.Addr { return h2ZeroTCPAddr }
 
-func (c *h2StreamConn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
-func (c *h2StreamConn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
-
 func (c *h2StreamConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+
+func (c *h2StreamConn) SetReadDeadline(t time.Time) error {
+	return c.setDirDeadline(t, true)
+}
+
+func (c *h2StreamConn) SetWriteDeadline(t time.Time) error {
+	return c.setDirDeadline(t, false)
+}
+
+func (c *h2StreamConn) setDirDeadline(t time.Time, isRead bool) error {
 	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	if c.closed.Load() {
+	if c.closed.Load() || c.aborting {
+		c.deadlineMu.Unlock()
 		return nil
 	}
-	c.deadlineGen++
-	gen := c.deadlineGen
+	var timerPtr **time.Timer
+	var genPtr *uint64
+	var exceeded *atomic.Bool
+	if isRead {
+		timerPtr, genPtr, exceeded = &c.readTimer, &c.readGen, &c.readExceeded
+	} else {
+		timerPtr, genPtr, exceeded = &c.writeTimer, &c.writeGen, &c.writeExceeded
+	}
+	*genPtr++
+	gen := *genPtr
+	if *timerPtr != nil {
+		(*timerPtr).Stop()
+		*timerPtr = nil
+	}
 	if t.IsZero() {
-		if c.deadlineTimer != nil {
-			c.deadlineTimer.Stop()
-			c.deadlineTimer = nil
-		}
-		c.deadlineExceeded.Store(false)
+		exceeded.Store(false)
+		c.deadlineExceeded.Store(c.readExceeded.Load() || c.writeExceeded.Load())
+		c.deadlineMu.Unlock()
 		return nil
 	}
 	d := time.Until(t)
 	if d <= 0 {
-		if c.deadlineTimer != nil {
-			c.deadlineTimer.Stop()
-			c.deadlineTimer = nil
-		}
+		exceeded.Store(true)
 		c.deadlineExceeded.Store(true)
-		go func() {
-			c.deadlineMu.Lock()
-			stale := c.deadlineGen != gen || c.closed.Load()
-			c.deadlineMu.Unlock()
-			if !stale {
-				_ = c.Close()
-			}
-		}()
+		c.aborting = true
+		c.deadlineMu.Unlock()
+		go func() { _ = c.Close() }()
 		return nil
 	}
-	c.deadlineExceeded.Store(false)
-	if c.deadlineTimer != nil {
-		c.deadlineTimer.Stop()
-	}
-	c.deadlineTimer = time.AfterFunc(d, func() {
+	exceeded.Store(false)
+	c.deadlineExceeded.Store(c.readExceeded.Load() || c.writeExceeded.Load())
+	*timerPtr = time.AfterFunc(d, func() {
 		c.deadlineMu.Lock()
-		if c.deadlineGen != gen || c.closed.Load() {
+		if *genPtr != gen || c.closed.Load() || c.aborting {
 			c.deadlineMu.Unlock()
 			return
 		}
+		exceeded.Store(true)
 		c.deadlineExceeded.Store(true)
+		c.aborting = true
 		c.deadlineMu.Unlock()
 		_ = c.Close()
 	})
+	c.deadlineMu.Unlock()
 	return nil
 }

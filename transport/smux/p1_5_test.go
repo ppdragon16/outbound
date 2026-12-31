@@ -673,3 +673,86 @@ func TestSmuxStandaloneLinkParseExportAndPool(t *testing.T) {
 		t.Fatal("expected sticky writeBroken error on paddingConn")
 	}
 }
+
+func TestSmuxExportRoundTripNewFromLinkAndEmptyPacketAddr(t *testing.T) {
+	// ExportToURL must always include "://" so dialer.NewFromLink can re-parse it.
+	for _, raw := range []string{
+		"smux://",
+		"h2mux://?padding=1&concurrency=8#my-mux",
+		"yamux://?padding=1&min_spare=1",
+	} {
+		cfg, err := ParseURL(raw)
+		if err != nil {
+			t.Fatalf("ParseURL(%q): %v", raw, err)
+		}
+		exported := cfg.ExportToURL()
+		if _, _, err := dialer.NewFromLink(exported); err != nil {
+			t.Fatalf("dialer.NewFromLink(%q) failed: %v", exported, err)
+		}
+	}
+
+	// New(nil, ...) must reject nil parent dialer.
+	if _, err := New(nil, dialer.SmuxOptions{Protocol: "smux"}); err == nil {
+		t.Fatal("expected error for nil parent dialer")
+	}
+
+	// FullCone ListenPacket(ctx, "") must default destination to muxDestination on first write.
+	addr := startTestSingMuxServer(t, testSingMuxServerOpts{}, nil, nil)
+	s := &Smux{Dialer: &countingDialer{addr: addr}, Protocol: "smux"}
+	defer s.Disconnect()
+	pc, err := s.ListenPacket(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenPacket empty addr: %v", err)
+	}
+	defer pc.Close()
+	if _, err := pc.WriteTo([]byte("ping"), &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 53}); err != nil {
+		t.Fatalf("WriteTo on empty-addr PacketConn failed: %v", err)
+	}
+
+	// Brutal with MinSpare>0 must never pre-warm extra competing Brutal TCP sessions.
+	bAddr := startTestSingMuxServer(t, testSingMuxServerOpts{brutalEnabled: true, brutalRecvBPS: 12_500_000}, nil, nil)
+	bParent := &countingDialer{addr: bAddr}
+	bDialer := &Smux{
+		Dialer:   bParent,
+		Protocol: "smux",
+		MinSpare: 2,
+		Brutal:   BrutalConfig{Enabled: true, SendBPS: 12_500_000, ReceiveBPS: 12_500_000},
+	}
+	if err := bDialer.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer bDialer.Disconnect()
+	time.Sleep(50 * time.Millisecond)
+	if dc := bParent.dialCount.Load(); dc != 0 {
+		t.Fatalf("Brutal Connect pre-warmed %d spare sessions, want 0", dc)
+	}
+
+	// Brutal exchange rejecting zero serverReceiveBPS.
+	zAddr := startTestSingMuxServer(t, testSingMuxServerOpts{brutalEnabled: true, brutalRecvBPS: 0}, nil, nil)
+	zDialer := &Smux{
+		Dialer:   &countingDialer{addr: zAddr},
+		Protocol: "smux",
+		Brutal:   BrutalConfig{Enabled: true, SendBPS: 12_500_000, ReceiveBPS: 12_500_000},
+	}
+	defer zDialer.Disconnect()
+	if _, err := zDialer.DialContext(context.Background(), "tcp", "1.2.3.4:80"); err == nil {
+		t.Fatal("expected brutal exchange error on zero serverReceiveBPS")
+	}
+
+	// h2mux SetReadDeadline/SetWriteDeadline must be independent: clearing write
+	// deadline must not clear an active read deadline.
+	hAddr := startTestSingMuxServer(t, testSingMuxServerOpts{}, nil, nil)
+	hDialer := &Smux{Dialer: &countingDialer{addr: hAddr}, Protocol: "h2mux"}
+	defer hDialer.Disconnect()
+	hc, err := hDialer.DialContext(context.Background(), "tcp", "1.2.3.4:80")
+	if err != nil {
+		t.Fatalf("h2mux DialContext: %v", err)
+	}
+	defer hc.Close()
+	_ = hc.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	_ = hc.SetWriteDeadline(time.Time{})
+	var rb [4]byte
+	if _, err := hc.Read(rb[:]); err == nil {
+		t.Fatal("expected read timeout even after clearing write deadline")
+	}
+}

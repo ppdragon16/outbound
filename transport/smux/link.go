@@ -26,6 +26,9 @@ type LinkConfig struct {
 
 // New constructs a *Smux dialer wrapping parent from shared SmuxOptions.
 func New(parent netproxy.Dialer, opts dialer.SmuxOptions) (*Smux, error) {
+	if parent == nil {
+		return nil, fmt.Errorf("smux: nil parent dialer")
+	}
 	if _, err := ParseProtocol(opts.Protocol); err != nil {
 		return nil, err
 	}
@@ -198,11 +201,18 @@ func (l *LinkConfig) ExportToURL() string {
 		q.Set("down", l.Options.BrutalDown)
 	}
 	u := url.URL{
-		Scheme:   scheme,
 		RawQuery: q.Encode(),
 		Fragment: l.Name,
 	}
-	return u.String()
+	// Always include "://" so dialer.NewFromLink can split the scheme.
+	out := scheme + "://"
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	if l.Name != "" {
+		out += "#" + u.EscapedFragment()
+	}
+	return out
 }
 
 // Dialer wraps parentDialer with a configured *Smux dialer.

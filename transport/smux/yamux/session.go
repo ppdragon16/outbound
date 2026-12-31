@@ -44,8 +44,19 @@ type Session struct {
 	ctrlHead   int
 	ctrlNotify chan struct{}
 
-	dataCh   chan dataFrame
-	acceptCh chan *Stream
+	// dataMu guards dataQueue/dataHead/dataClosed so sendLoop teardown can never
+	// race against stream enqueueData (no leaked pooled buffers or false nil writes).
+	dataMu     sync.Mutex
+	dataQueue  []dataFrame
+	dataHead   int
+	dataClosed bool
+	dataReady  chan struct{}
+	dataSpace  chan struct{}
+	acceptCh   chan *Stream
+
+	acceptIncomingEnabled bool
+	keepAliveInterval     time.Duration
+	keepAliveTimeout      time.Duration
 
 	pingMu     sync.Mutex
 	nextPingID uint32
@@ -70,21 +81,120 @@ func newSession(conn net.Conn, isClient bool) *Session {
 		nextID = 1
 	}
 	s := &Session{
-		conn:         conn,
-		client:       isClient,
-		streams:      make(map[uint32]*Stream),
-		nextStreamID: nextID,
-		die:          make(chan struct{}),
-		sendDone:     make(chan struct{}),
-		ctrlNotify:   make(chan struct{}, 1),
-		dataCh:       make(chan dataFrame, dataQueueSize),
-		acceptCh:     make(chan *Stream, acceptBacklog),
-		pings:        make(map[uint32]chan struct{}),
+		conn:                  conn,
+		client:                isClient,
+		acceptIncomingEnabled: !isClient,
+		streams:               make(map[uint32]*Stream),
+		nextStreamID:          nextID,
+		die:                   make(chan struct{}),
+		sendDone:              make(chan struct{}),
+		ctrlNotify:            make(chan struct{}, 1),
+		dataReady:             make(chan struct{}, 1),
+		dataSpace:             make(chan struct{}, 1),
+		acceptCh:              make(chan *Stream, acceptBacklog),
+		pings:                 make(map[uint32]chan struct{}),
+	}
+	if isClient {
+		s.keepAliveInterval = 30 * time.Second
+		s.keepAliveTimeout = 10 * time.Second
+		s.wg.Add(1)
+		go s.keepAliveLoop()
 	}
 	s.wg.Add(2)
 	go s.recvLoop()
 	go s.sendLoop()
 	return s
+}
+
+func (s *Session) keepAliveLoop() {
+	defer s.wg.Done()
+	t := time.NewTimer(s.keepAliveInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.die:
+			return
+		case <-t.C:
+			if _, err := s.Ping(s.keepAliveTimeout); err != nil {
+				_ = s.Close()
+				return
+			}
+			t.Reset(s.keepAliveInterval)
+		}
+	}
+}
+
+// tryEnqueueData pushes df into the bounded FIFO data queue unless full or closed.
+func (s *Session) tryEnqueueData(df dataFrame) (ok bool, closed bool) {
+	s.dataMu.Lock()
+	if s.dataClosed {
+		s.dataMu.Unlock()
+		return false, true
+	}
+	if len(s.dataQueue)-s.dataHead >= dataQueueSize {
+		s.dataMu.Unlock()
+		return false, false
+	}
+	if s.dataHead > 0 && s.dataHead == len(s.dataQueue) {
+		s.dataQueue = s.dataQueue[:0]
+		s.dataHead = 0
+	} else if s.dataHead > 32 && s.dataHead >= len(s.dataQueue)/2 {
+		n := copy(s.dataQueue, s.dataQueue[s.dataHead:])
+		clear(s.dataQueue[n:])
+		s.dataQueue = s.dataQueue[:n]
+		s.dataHead = 0
+	}
+	s.dataQueue = append(s.dataQueue, df)
+	s.dataMu.Unlock()
+	select {
+	case s.dataReady <- struct{}{}:
+	default:
+	}
+	return true, false
+}
+
+func (s *Session) popData() (dataFrame, bool) {
+	s.dataMu.Lock()
+	if s.dataHead >= len(s.dataQueue) {
+		s.dataQueue = s.dataQueue[:0]
+		s.dataHead = 0
+		s.dataMu.Unlock()
+		return dataFrame{}, false
+	}
+	df := s.dataQueue[s.dataHead]
+	s.dataQueue[s.dataHead] = dataFrame{}
+	s.dataHead++
+	more := s.dataHead < len(s.dataQueue)
+	if !more {
+		s.dataQueue = s.dataQueue[:0]
+		s.dataHead = 0
+	}
+	s.dataMu.Unlock()
+	if more {
+		select {
+		case s.dataReady <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case s.dataSpace <- struct{}{}:
+	default:
+	}
+	return df, true
+}
+
+func (s *Session) drainDataOnExit() {
+	s.dataMu.Lock()
+	s.dataClosed = true
+	for i := s.dataHead; i < len(s.dataQueue); i++ {
+		if s.dataQueue[i].payload != nil {
+			pool.PutBuffer(s.dataQueue[i].payload)
+		}
+	}
+	clear(s.dataQueue)
+	s.dataQueue = s.dataQueue[:0]
+	s.dataHead = 0
+	s.dataMu.Unlock()
 }
 
 // SetOnIdle registers a callback invoked whenever the active stream count drops to 0.
@@ -308,17 +418,8 @@ func (s *Session) sendLoop() {
 			_, _ = s.conn.Write(hdr[:])
 			_ = s.conn.SetWriteDeadline(time.Time{})
 		}
-		// Drain any queued pooled buffers on exit.
-		for {
-			select {
-			case df := <-s.dataCh:
-				if df.payload != nil {
-					pool.PutBuffer(df.payload)
-				}
-			default:
-				return
-			}
-		}
+		// Drain any queued pooled buffers atomically with closing the queue.
+		s.drainDataOnExit()
 	}()
 
 	var bufs net.Buffers
@@ -333,12 +434,7 @@ func (s *Session) sendLoop() {
 			}
 			continue
 		}
-		select {
-		case <-s.die:
-			return
-		case <-s.ctrlNotify:
-			continue
-		case df := <-s.dataCh:
+		if df, ok := s.popData(); ok {
 			if df.payload != nil {
 				vec[0] = df.hdr[:]
 				vec[1] = df.payload
@@ -359,6 +455,13 @@ func (s *Session) sendLoop() {
 					return
 				}
 			}
+			continue
+		}
+		select {
+		case <-s.die:
+			return
+		case <-s.ctrlNotify:
+		case <-s.dataReady:
 		}
 	}
 }
@@ -414,8 +517,9 @@ func (s *Session) recvLoop() {
 }
 
 func (s *Session) acceptIncoming(id uint32) (*Stream, bool) {
-	// Reject wrong parity stream IDs (client sends odd, server sends even).
-	if (s.client && id%2 != 0) || (!s.client && id%2 == 0) || id == 0 {
+	// Reject incoming SYN when peer-initiated streams are disabled (clients)
+	// or when the stream ID parity is invalid.
+	if !s.acceptIncomingEnabled || (s.client && id%2 != 0) || (!s.client && id%2 == 0) || id == 0 {
 		s.enqueueCtrl(makeHeader(typeWindowUpdate, flagRST, id, 0))
 		return nil, false
 	}
