@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
@@ -52,8 +53,12 @@ type DialerConfig struct {
 // Dialer implements netproxy.Dialer on top of an XHTTP Client.
 type Dialer struct {
 	protocol.StatelessDialer
+	mu     sync.Mutex
+	closed atomic.Bool
 	client *Client
 	addr   string
+	cfg    DialerConfig
+	option *dialer.ExtraOption
 }
 
 var closedChan = func() chan struct{} {
@@ -247,11 +252,12 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 			Scheme: "reality",
 			Host:   ep.Address,
 			RawQuery: url.Values{
-				"sni": []string{ep.SNI},
-				"fp":  []string{fp},
-				"sid": []string{ep.ShortId},
-				"pbk": []string{ep.PublicKey},
-				"spx": []string{ep.SpiderX},
+				"sni":  []string{ep.SNI},
+				"fp":   []string{fp},
+				"sid":  []string{ep.ShortId},
+				"pbk":  []string{ep.PublicKey},
+				"spx":  []string{ep.SpiderX},
+				"alpn": []string{strings.Join(alpn, ",")},
 			}.Encode(),
 		}
 		realityDialer, err := transportTls.NewRealityWithOption(u.String(), parentDialer, baseOpt)
@@ -275,40 +281,34 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 	}
 }
 
-// NewDialer constructs an XHTTP netproxy.Dialer layered on parentDialer.
-func NewDialer(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.ExtraOption) (*Dialer, error) {
-	if parentDialer == nil {
-		parentDialer = direct.Direct
+func endpointHost(ep EndpointConfig) string {
+	if ep.Host != "" {
+		return ep.Host
 	}
-	if option == nil {
-		option = &dialer.ExtraOption{}
+	if ep.SNI != "" {
+		return formatHost(ep.SNI)
 	}
+	if host, _, serr := net.SplitHostPort(ep.Address); serr == nil {
+		return formatHost(host)
+	}
+	return formatHost(ep.Address)
+}
+
+func buildXHTTPClient(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.ExtraOption) (*Client, error) {
 	if cfg.Config == nil {
 		cfg.Config = &Config{}
 	}
-
 	primaryMaker, hasReality, err := buildEndpointTransportMaker(parentDialer, cfg.Primary, option)
 	if err != nil {
 		return nil, err
 	}
-
-	primarySec := normalizeSecurity(cfg.Primary.Security)
-	if primarySec == "none" {
+	if normalizeSecurity(cfg.Primary.Security) == "none" {
 		cfg.Config.Scheme = "http"
 	} else {
 		cfg.Config.Scheme = "https"
 	}
 	if cfg.Config.Host == "" {
-		cfg.Config.Host = cfg.Primary.Host
-		if cfg.Config.Host == "" {
-			if cfg.Primary.SNI != "" {
-				cfg.Config.Host = formatHost(cfg.Primary.SNI)
-			} else if host, _, serr := net.SplitHostPort(cfg.Primary.Address); serr == nil {
-				cfg.Config.Host = formatHost(host)
-			} else {
-				cfg.Config.Host = formatHost(cfg.Primary.Address)
-			}
-		}
+		cfg.Config.Host = endpointHost(cfg.Primary)
 	}
 	if cfg.Config.Path == "" {
 		cfg.Config.Path = cfg.Primary.Path
@@ -328,23 +328,48 @@ func NewDialer(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.Ex
 			return nil, fmt.Errorf("xhttp download endpoint: %w", dlErr)
 		}
 		downloadMaker = dlMaker
-		if cfg.Config.DownloadConfig != nil {
-			if normalizeSecurity(cfg.Download.Security) == "none" {
-				cfg.Config.DownloadConfig.Scheme = "http"
-			} else {
-				cfg.Config.DownloadConfig.Scheme = "https"
+		if cfg.Config.DownloadConfig == nil {
+			dlCfg := *cfg.Config
+			dlCfg.DownloadConfig = nil
+			dlCfg.ReuseConfig = nil
+			dlCfg.Host = ""
+			dlCfg.Path = ""
+			dlCfg.DefaultHeaders = nil
+			dlCfg.prepared = false
+			cfg.Config.DownloadConfig = &dlCfg
+		}
+		if normalizeSecurity(cfg.Download.Security) == "none" {
+			cfg.Config.DownloadConfig.Scheme = "http"
+		} else {
+			cfg.Config.DownloadConfig.Scheme = "https"
+		}
+		if cfg.Config.DownloadConfig.Host == "" {
+			cfg.Config.DownloadConfig.Host = endpointHost(*cfg.Download)
+		}
+		if cfg.Config.DownloadConfig.Path == "" {
+			cfg.Config.DownloadConfig.Path = cfg.Download.Path
+		}
+		if cfg.Config.DownloadConfig.DefaultHeaders == nil {
+			fp := cfg.Download.Fingerprint
+			if fp == "" {
+				fp = option.UtlsImitate
 			}
-			if cfg.Config.DownloadConfig.DefaultHeaders == nil {
-				fp := cfg.Download.Fingerprint
-				if fp == "" {
-					fp = option.UtlsImitate
-				}
-				cfg.Config.DownloadConfig.DefaultHeaders = deriveDefaultHeaders(fp)
-			}
+			cfg.Config.DownloadConfig.DefaultHeaders = deriveDefaultHeaders(fp)
 		}
 	}
 
-	client, err := NewClient(cfg.Config, primaryMaker, downloadMaker, hasReality)
+	return NewClient(cfg.Config, primaryMaker, downloadMaker, hasReality)
+}
+
+// NewDialer constructs an XHTTP netproxy.Dialer layered on parentDialer.
+func NewDialer(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.ExtraOption) (*Dialer, error) {
+	if parentDialer == nil {
+		parentDialer = direct.Direct
+	}
+	if option == nil {
+		option = &dialer.ExtraOption{}
+	}
+	client, err := buildXHTTPClient(parentDialer, cfg, option)
 	if err != nil {
 		return nil, err
 	}
@@ -352,14 +377,46 @@ func NewDialer(parentDialer netproxy.Dialer, cfg DialerConfig, option *dialer.Ex
 		StatelessDialer: protocol.StatelessDialer{ParentDialer: parentDialer},
 		client:          client,
 		addr:            cfg.Primary.Address,
+		cfg:             cfg,
+		option:          option,
 	}, nil
+}
+
+func (d *Dialer) Connect() error {
+	if d.ParentDialer != nil {
+		if err := d.StatelessDialer.Connect(); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.client == nil {
+		client, err := buildXHTTPClient(d.ParentDialer, d.cfg, d.option)
+		if err != nil {
+			return err
+		}
+		d.client = client
+	}
+	d.closed.Store(false)
+	return nil
+}
+
+func (d *Dialer) Alive() bool {
+	return !d.closed.Load() && d.ParentDialer != nil && d.ParentDialer.Alive()
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
+		d.mu.Lock()
+		client := d.client
+		closed := d.closed.Load()
+		d.mu.Unlock()
+		if closed || client == nil {
+			return nil, net.ErrClosed
+		}
 		hsStart := time.Now()
-		conn, err := d.client.Dial(ctx)
+		conn, err := client.Dial(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("[XHTTP]: dial to %s: %w", d.addr, err)
 		}
@@ -377,8 +434,13 @@ func (d *Dialer) ListenPacket(ctx context.Context, addr string) (net.PacketConn,
 }
 
 func (d *Dialer) Disconnect() error {
-	if d.client != nil {
-		_ = d.client.Close()
+	d.closed.Store(true)
+	d.mu.Lock()
+	client := d.client
+	d.client = nil
+	d.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
 	}
 	if d.ParentDialer != nil {
 		return d.StatelessDialer.Disconnect()

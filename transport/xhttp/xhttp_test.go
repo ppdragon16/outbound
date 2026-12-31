@@ -1047,3 +1047,173 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+func TestXHTTPAuditRegressions(t *testing.T) {
+	t.Run("range_and_config_validation", func(t *testing.T) {
+		// Range.Rand must not panic on max int span.
+		_ = (Range{Min: 0, Max: int(^uint(0) >> 1)}).Rand()
+
+		// ScMaxEachPostBytes starting at 0 must be rejected to prevent livelock.
+		cfg := &Config{Host: "example.com", Path: "/x", ScMaxEachPostBytes: "0-1000"}
+		if err := cfg.prepare(); err == nil {
+			t.Fatal("expected error for ScMaxEachPostBytes starting at 0")
+		}
+
+		// PlacementAuto normalizes to default placements instead of dropping metadata.
+		autoCfg := &Config{
+			Host:             "example.com",
+			Path:             "/x",
+			SessionPlacement: PlacementAuto,
+			SeqPlacement:     PlacementAuto,
+		}
+		if err := autoCfg.prepare(); err != nil {
+			t.Fatalf("prepare PlacementAuto: %v", err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, autoCfg.requestBaseURL(), nil)
+		autoCfg.ApplyMetaToRequest(req, "sid", "1")
+		if !strings.HasSuffix(req.URL.Path, "/sid/1") {
+			t.Fatalf("PlacementAuto dropped meta, path=%q", req.URL.Path)
+		}
+
+		// Reject duplicate-padded weak table, unsafe chars, and huge sessionIDLength.
+		badTables := []*Config{
+			{SessionTable: "aaaaaaaaaaaaaaaa", SessionLength: "1-2"},
+			{SessionTable: "abcd/efghijklmno\r\n", SessionLength: "16-20"},
+			{SessionTable: "hex", SessionLength: "1-1000"},
+		}
+		for i, bc := range badTables {
+			if _, err := bc.GetGenerateSessionID(); err == nil {
+				t.Fatalf("badTable[%d] unexpectedly accepted", i)
+			}
+		}
+
+		// IPv6 host keeps brackets on prepared formattedHost.
+		v6 := &Config{Host: "::1", Path: "/x"}
+		if err := v6.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		if v6.formattedHost != "[::1]" {
+			t.Fatalf("formattedHost = %q, want [::1]", v6.formattedHost)
+		}
+	})
+
+	t.Run("reuse_manager_concurrent_get_release_and_max_reuse_zero", func(t *testing.T) {
+		var closes atomic.Int32
+		rm, err := NewReuseManager(&ReuseConfig{
+			MaxConcurrency:   "2",
+			MaxConnections:   "1",
+			CMaxReuseTimes:   "0",
+			HMaxRequestTimes: "2",
+		}, func() http.RoundTripper {
+			return &h3TestRT{onClose: func() { closes.Add(1) }}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					rt := rm.GetTransport()
+					_, _ = rt.RoundTrip(&http.Request{})
+					_ = rt.(io.Closer).Close()
+				}
+			}()
+		}
+		wg.Wait()
+		_ = rm.Close()
+		if closes.Load() == 0 {
+			t.Fatal("expected transports to be closed")
+		}
+		if _, err := rm.GetTransport().RoundTrip(&http.Request{}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("GetTransport after Close = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("packet_up_writer_close_waits_for_in_flight_flush", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var completed atomic.Bool
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			<-release
+			completed.Store(true)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		})
+		cfg := &Config{Host: "example.com", Path: "/p", Mode: ModePacketUp}
+		if err := cfg.prepare(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{Min: 1, Max: 1}, "sid", rt, false)
+		w.buf = []byte("data")
+		go func() {
+			w.mu.Lock()
+			w.flushLocked()
+			w.mu.Unlock()
+		}()
+		<-started
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			close(release)
+		}()
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !completed.Load() {
+			t.Fatal("PacketUpWriter.Close aborted in-flight POST with empty buffer")
+		}
+	})
+
+	t.Run("dialer_disconnect_alive_connect_and_stream_one_download_reject", func(t *testing.T) {
+		d, err := NewDialer(nil, DialerConfig{
+			Primary: EndpointConfig{Address: "127.0.0.1:80", Security: "none"},
+			Config:  &Config{Mode: ModeStreamOne},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.Alive() {
+			t.Fatal("expected new xhttp Dialer Alive()")
+		}
+		_ = d.Disconnect()
+		if d.Alive() {
+			t.Fatal("expected xhttp Dialer not Alive() after Disconnect()")
+		}
+		if err := d.Connect(); err != nil {
+			t.Fatal(err)
+		}
+		if !d.Alive() {
+			t.Fatal("expected xhttp Dialer Alive() after Connect()")
+		}
+		_ = d.Disconnect()
+
+		// StreamOne with makeDownloadTransport must be rejected.
+		cfg := &Config{Host: "example.com", Path: "/x", Mode: ModeStreamOne}
+		maker := func() http.RoundTripper { return roundTripFunc(nil) }
+		if _, err := NewClient(cfg, maker, maker, false); err == nil {
+			t.Fatal("expected NewClient error for ModeStreamOne with makeDownloadTransport")
+		}
+	})
+}
+
+type h3TestRT struct {
+	onClose func()
+}
+
+func (h *h3TestRT) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+func (h *h3TestRT) Close() error {
+	if h.onClose != nil {
+		h.onClose()
+	}
+	return nil
+}

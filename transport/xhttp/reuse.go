@@ -2,6 +2,8 @@ package xhttp
 
 import (
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,12 @@ import (
 // onlyRoundTripper prevents Close calls from closing a shared RoundTripper.
 type onlyRoundTripper struct {
 	http.RoundTripper
+}
+
+type closedRoundTripper struct{}
+
+func (closedRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, net.ErrClosed
 }
 
 func closeTransport(rt http.RoundTripper) {
@@ -30,43 +38,44 @@ func closeTransport(rt http.RoundTripper) {
 }
 
 type reuseEntry struct {
+	mgr       *ReuseManager
 	transport http.RoundTripper
 
-	openUsage     atomic.Int32
-	leftRequests  atomic.Int32
-	reuseCount    atomic.Int32
-	maxReuseTimes int32
+	openUsage     int32
+	leftRequests  int32
+	reuseCount    int32
+	maxReuseTimes int32 // -1 means unlimited; 0 means no reuse
 	unreusableAt  time.Time
-
-	closed atomic.Bool
+	closed        bool
 }
 
-func (e *reuseEntry) isClosed() bool {
-	return e.closed.Load()
-}
-
-func (e *reuseEntry) close() {
-	if !e.closed.CompareAndSwap(false, true) {
-		return
-	}
-	closeTransport(e.transport)
+func (e *reuseEntry) shouldCloseLocked(now time.Time) bool {
+	return e.leftRequests <= 0 ||
+		(e.maxReuseTimes >= 0 && e.reuseCount >= e.maxReuseTimes) ||
+		(!e.unreusableAt.IsZero() && now.After(e.unreusableAt))
 }
 
 func (e *reuseEntry) release() {
-	if e == nil {
+	if e == nil || e.mgr == nil {
 		return
 	}
-	remaining := e.openUsage.Add(-1)
-	if remaining < 0 {
-		e.openUsage.Store(0)
-		remaining = 0
+	m := e.mgr
+	now := time.Now()
+	var toClose http.RoundTripper
+	m.mu.Lock()
+	if e.openUsage > 0 {
+		e.openUsage--
 	}
-	if remaining == 0 {
-		if e.leftRequests.Load() <= 0 ||
-			(e.maxReuseTimes > 0 && e.reuseCount.Load() >= e.maxReuseTimes) ||
-			(!e.unreusableAt.IsZero() && time.Now().After(e.unreusableAt)) {
-			e.close()
-		}
+	if !e.closed && e.openUsage == 0 && e.shouldCloseLocked(now) {
+		e.closed = true
+		toClose = e.transport
+		m.removeClosedLocked(now)
+	} else if !e.closed && e.openUsage == 0 && !e.unreusableAt.IsZero() {
+		m.scheduleSweepLocked(now)
+	}
+	m.mu.Unlock()
+	if toClose != nil {
+		closeTransport(toClose)
 	}
 }
 
@@ -103,8 +112,11 @@ type ReuseManager struct {
 	hMaxReusableSecs Range
 	maker            TransportMaker
 
-	mu      sync.Mutex
-	entries []*reuseEntry
+	mu         sync.Mutex
+	closed     bool
+	entries    []*reuseEntry
+	sweepTimer *time.Timer
+	sweepAt    time.Time
 }
 
 // NewReuseManager constructs a ReuseManager from cfg and makeTransport.
@@ -136,55 +148,122 @@ func (m *ReuseManager) Close() error {
 		return nil
 	}
 	m.mu.Lock()
+	m.closed = true
+	if m.sweepTimer != nil {
+		m.sweepTimer.Stop()
+		m.sweepTimer = nil
+		m.sweepAt = time.Time{}
+	}
 	entries := m.entries
 	m.entries = nil
-	m.mu.Unlock()
+	var toClose []http.RoundTripper
 	for _, entry := range entries {
-		entry.close()
+		if !entry.closed {
+			entry.closed = true
+			toClose = append(toClose, entry.transport)
+		}
+	}
+	m.mu.Unlock()
+	for _, rt := range toClose {
+		closeTransport(rt)
 	}
 	return nil
 }
 
-func (m *ReuseManager) cleanupLocked(now time.Time) {
+func (m *ReuseManager) removeClosedLocked(now time.Time) {
 	kept := m.entries[:0]
 	for _, entry := range m.entries {
-		if entry.isClosed() {
+		if entry.closed {
 			continue
-		}
-		if entry.openUsage.Load() == 0 {
-			if entry.leftRequests.Load() <= 0 ||
-				(entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes) ||
-				(!entry.unreusableAt.IsZero() && now.After(entry.unreusableAt)) {
-				entry.close()
-				continue
-			}
 		}
 		kept = append(kept, entry)
 	}
 	clear(m.entries[len(kept):])
 	m.entries = kept
+	m.scheduleSweepLocked(now)
+}
+
+func (m *ReuseManager) cleanupLocked(now time.Time) []http.RoundTripper {
+	var toClose []http.RoundTripper
+	kept := m.entries[:0]
+	for _, entry := range m.entries {
+		if entry.closed {
+			continue
+		}
+		if entry.openUsage == 0 && entry.shouldCloseLocked(now) {
+			entry.closed = true
+			toClose = append(toClose, entry.transport)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	clear(m.entries[len(kept):])
+	m.entries = kept
+	m.scheduleSweepLocked(now)
+	return toClose
+}
+
+func (m *ReuseManager) scheduleSweepLocked(now time.Time) {
+	if m.closed {
+		return
+	}
+	var earliest time.Time
+	for _, entry := range m.entries {
+		if entry.closed || entry.openUsage > 0 || entry.unreusableAt.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || entry.unreusableAt.Before(earliest) {
+			earliest = entry.unreusableAt
+		}
+	}
+	if earliest.IsZero() {
+		if m.sweepTimer != nil {
+			m.sweepTimer.Stop()
+			m.sweepTimer = nil
+			m.sweepAt = time.Time{}
+		}
+		return
+	}
+	if m.sweepTimer != nil && !m.sweepAt.IsZero() && !earliest.Before(m.sweepAt) {
+		return
+	}
+	wait := time.Until(earliest)
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	m.sweepAt = earliest
+	if m.sweepTimer != nil {
+		m.sweepTimer.Stop()
+	}
+	m.sweepTimer = time.AfterFunc(wait, func() {
+		m.mu.Lock()
+		m.sweepTimer = nil
+		m.sweepAt = time.Time{}
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
+		toClose := m.cleanupLocked(time.Now())
+		m.mu.Unlock()
+		for _, rt := range toClose {
+			closeTransport(rt)
+		}
+	})
 }
 
 func (m *ReuseManager) pickLocked(now time.Time) *reuseEntry {
 	var best *reuseEntry
 	var bestUsage int32
 	for _, entry := range m.entries {
-		if entry.isClosed() || entry.leftRequests.Load() <= 0 {
+		if entry.closed || entry.shouldCloseLocked(now) {
 			continue
 		}
-		if entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes {
+		if m.maxConcurrency > 0 && int(entry.openUsage) >= m.maxConcurrency {
 			continue
 		}
-		if !entry.unreusableAt.IsZero() && now.After(entry.unreusableAt) {
-			continue
-		}
-		usage := entry.openUsage.Load()
-		if m.maxConcurrency > 0 && int(usage) >= m.maxConcurrency {
-			continue
-		}
-		if best == nil || usage < bestUsage {
+		if best == nil || entry.openUsage < bestUsage {
 			best = entry
-			bestUsage = usage
+			bestUsage = entry.openUsage
 		}
 	}
 	return best
@@ -200,29 +279,52 @@ func (m *ReuseManager) shouldCreateLocked() bool {
 	return false
 }
 
+func clampInt32(v int) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < 0 {
+		return 0
+	}
+	return int32(v)
+}
+
 func (m *ReuseManager) newEntryLocked(rt http.RoundTripper, now time.Time) *reuseEntry {
-	entry := &reuseEntry{transport: rt}
+	entry := &reuseEntry{
+		mgr:           m,
+		transport:     rt,
+		maxReuseTimes: -1,
+	}
 	if m.hMaxRequestTimes.Max > 0 {
-		entry.leftRequests.Store(int32(m.hMaxRequestTimes.Rand()))
+		entry.leftRequests = clampInt32(m.hMaxRequestTimes.Rand())
 	} else {
-		entry.leftRequests.Store(1<<30 - 1)
+		entry.leftRequests = math.MaxInt32
 	}
 	if m.hMaxReusableSecs.Max > 0 {
-		entry.unreusableAt = now.Add(time.Duration(m.hMaxReusableSecs.Rand()) * time.Second)
+		secs := m.hMaxReusableSecs.Rand()
+		const maxSecs = int64(math.MaxInt64 / time.Second)
+		if int64(secs) > maxSecs {
+			secs = int(maxSecs)
+		}
+		if secs > 0 {
+			entry.unreusableAt = now.Add(time.Duration(secs) * time.Second)
+		}
 	}
 	if m.cMaxReuseTimes.Max > 0 {
-		entry.maxReuseTimes = int32(m.cMaxReuseTimes.Rand())
+		entry.maxReuseTimes = clampInt32(m.cMaxReuseTimes.Rand())
 	}
 	m.entries = append(m.entries, entry)
 	return entry
 }
 
 func (m *ReuseManager) GetTransport() http.RoundTripper {
-	now := time.Now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.cleanupLocked(now)
+	if m.closed {
+		m.mu.Unlock()
+		return closedRoundTripper{}
+	}
+	now := time.Now()
+	toClose := m.cleanupLocked(now)
 
 	var entry *reuseEntry
 	if !m.shouldCreateLocked() {
@@ -233,11 +335,17 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
 		entry = m.newEntryLocked(m.maker(), now)
 	}
 	if reused {
-		entry.reuseCount.Add(1)
+		if entry.reuseCount < math.MaxInt32 {
+			entry.reuseCount++
+		}
 	}
-	entry.openUsage.Add(1)
-	if entry.leftRequests.Add(-1) < 0 {
-		entry.leftRequests.Store(0)
+	entry.openUsage++
+	if entry.leftRequests > 0 {
+		entry.leftRequests--
+	}
+	m.mu.Unlock()
+	for _, rt := range toClose {
+		closeTransport(rt)
 	}
 	return &ReuseTransport{entry: entry}
 }

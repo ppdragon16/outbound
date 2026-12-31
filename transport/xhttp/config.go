@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	randv2 "math/rand/v2"
 	"net"
@@ -51,7 +52,11 @@ func (r Range) Rand() int {
 	if r.Min >= r.Max {
 		return r.Min
 	}
-	return r.Min + randv2.IntN(r.Max-r.Min+1)
+	span := uint64(r.Max) - uint64(r.Min)
+	if span == math.MaxUint64 {
+		return r.Min + int(randv2.Uint64())
+	}
+	return r.Min + int(randv2.Uint64N(span+1))
 }
 
 // ParseRange parses s as "N" or "min-max", falling back to fallback when s is blank.
@@ -326,6 +331,7 @@ type Config struct {
 	// range-string parsing or path normalization.
 	prepared           bool
 	baseURL            string
+	formattedHost      string
 	normPath           string
 	baseHeaders        http.Header
 	method             string
@@ -401,14 +407,14 @@ func (c *Config) GetNormalizedUplinkHTTPMethod() string {
 }
 
 func (c *Config) GetNormalizedSessionPlacement() string {
-	if c.SessionPlacement == "" {
+	if c.SessionPlacement == "" || c.SessionPlacement == PlacementAuto {
 		return PlacementPath
 	}
 	return c.SessionPlacement
 }
 
 func (c *Config) GetNormalizedSeqPlacement() string {
-	if c.SeqPlacement == "" {
+	if c.SeqPlacement == "" || c.SeqPlacement == PlacementAuto {
 		return PlacementPath
 	}
 	return c.SeqPlacement
@@ -476,7 +482,7 @@ func (c *Config) GetNormalizedScMaxEachPostBytes() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("xhttp: invalid sc-max-each-post-bytes: %w", err)
 	}
-	if r.Max == 0 {
+	if r.Min <= 0 || r.Max <= 0 {
 		return Range{}, errors.New("xhttp: sc-max-each-post-bytes must be greater than zero")
 	}
 	return r, nil
@@ -544,14 +550,37 @@ func (c *Config) prepare() error {
 	c.method = c.GetNormalizedUplinkHTTPMethod()
 	c.sessionPlacement = c.GetNormalizedSessionPlacement()
 	c.seqPlacement = c.GetNormalizedSeqPlacement()
+	switch c.sessionPlacement {
+	case PlacementPath, PlacementQuery, PlacementHeader, PlacementCookie:
+	default:
+		return fmt.Errorf("xhttp: unsupported sessionPlacement %q", c.sessionPlacement)
+	}
+	switch c.seqPlacement {
+	case PlacementPath, PlacementQuery, PlacementHeader, PlacementCookie:
+	default:
+		return fmt.Errorf("xhttp: unsupported seqPlacement %q", c.seqPlacement)
+	}
 	c.sessionKey = c.GetNormalizedSessionKey()
 	c.seqKey = c.GetNormalizedSeqKey()
 	c.uplinkPlacement = c.GetNormalizedUplinkDataPlacement()
+	switch c.uplinkPlacement {
+	case PlacementBody, PlacementAuto, PlacementHeader, PlacementCookie:
+	default:
+		return fmt.Errorf("xhttp: unsupported uplinkDataPlacement %q", c.uplinkPlacement)
+	}
+	if c.XPaddingObfsMode && c.XPaddingPlacement != "" && c.XPaddingPlacement != PlacementAuto {
+		switch c.XPaddingPlacement {
+		case PlacementHeader, PlacementQueryInHeader, PlacementCookie, PlacementQuery:
+		default:
+			return fmt.Errorf("xhttp: unsupported xPaddingPlacement %q", c.XPaddingPlacement)
+		}
+	}
 	c.uplinkDataKey = c.GetNormalizedUplinkDataKey()
+	c.formattedHost = formatHost(c.Host)
 	c.normPath = c.computeNormalizedPath()
 	u := url.URL{
 		Scheme: c.NormalizedScheme(),
-		Host:   formatHost(c.Host),
+		Host:   c.formattedHost,
 		Path:   c.normPath,
 	}
 	c.baseURL = u.String()
@@ -728,7 +757,7 @@ func (c *Config) paddingConfig(rawURL string, length int) XPaddingConfig {
 	cfg := XPaddingConfig{Length: length}
 	if c.XPaddingObfsMode {
 		placement := c.XPaddingPlacement
-		if placement == "" {
+		if placement == "" || placement == PlacementAuto {
 			placement = PlacementQueryInHeader
 		}
 		key := c.XPaddingKey
@@ -832,15 +861,31 @@ func (c *Config) FillPacketRequest(req *http.Request, sessionID, seqStr string, 
 	return nil
 }
 
-func roomSize(tableSize, minLen, maxLen int) *big.Int {
+const (
+	maxSessionIDLength = 256
+	minSessionKeyspace = 2 << 30
+)
+
+func roomSizeAtLeast(tableSize, minLen, maxLen int, limit int64) bool {
 	base := big.NewInt(int64(tableSize))
 	sum := new(big.Int)
 	term := new(big.Int)
+	limitBig := big.NewInt(limit)
 	for k := minLen; k <= maxLen; k++ {
 		term.Exp(base, big.NewInt(int64(k)), nil)
 		sum.Add(sum, term)
+		if sum.Cmp(limitBig) >= 0 {
+			return true
+		}
 	}
-	return sum
+	return false
+}
+
+func isSafeSessionIDChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '-' || b == '.' || b == '_' || b == '~'
 }
 
 var predefinedSessionTables = map[string]string{
@@ -875,19 +920,27 @@ func (c *Config) GetGenerateSessionID() (func() string, error) {
 		if len(table) == 0 {
 			return nil, errors.New("xhttp: empty session table")
 		}
+		var seen [128]bool
+		dedup := make([]byte, 0, len(table))
 		for i := range len(table) {
-			if table[i] >= 0x80 {
-				return nil, errors.New("xhttp: session table must contain only ASCII characters")
+			ch := table[i]
+			if !isSafeSessionIDChar(ch) {
+				return nil, errors.New("xhttp: session table must contain only unreserved ASCII characters (A-Za-z0-9-._~)")
+			}
+			if !seen[ch] {
+				seen[ch] = true
+				dedup = append(dedup, ch)
 			}
 		}
+		table = string(dedup)
 		lengthRange, err := ParseRange(c.SessionLength, "16-32")
 		if err != nil {
 			return nil, fmt.Errorf("xhttp: invalid session length: %w", err)
 		}
-		if lengthRange.Min <= 0 {
-			return nil, errors.New("xhttp: session length must be greater than 0")
+		if lengthRange.Min <= 0 || lengthRange.Max > maxSessionIDLength {
+			return nil, fmt.Errorf("xhttp: session length must be within 1-%d", maxSessionIDLength)
 		}
-		if roomSize(len(table), lengthRange.Min, lengthRange.Max).Cmp(big.NewInt(2<<30)) < 0 {
+		if !roomSizeAtLeast(len(table), lengthRange.Min, lengthRange.Max, minSessionKeyspace) {
 			return nil, errors.New("xhttp: session table or length keyspace is too small")
 		}
 		return func() string {
