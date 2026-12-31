@@ -47,6 +47,7 @@ type streamWrapper struct {
 	serverRandom []byte
 	readHMAC     hash.Hash
 	readHMACKey  []byte
+	isTLS13      bool
 	authorized   bool
 	detached     bool
 }
@@ -96,11 +97,14 @@ func (c *streamWrapper) SetWriteDeadline(t time.Time) error {
 	return c.Conn.SetWriteDeadline(t)
 }
 
-func (c *streamWrapper) Authorized() (bool, []byte, hash.Hash) {
-	return c.authorized, c.serverRandom, c.readHMAC
+func (c *streamWrapper) Authorized() (isTLS13 bool, authorized bool, serverRandom []byte, readHMAC hash.Hash) {
+	return c.isTLS13, c.authorized, c.serverRandom, c.readHMAC
 }
 
 func (c *streamWrapper) Read(p []byte) (int, error) {
+	if c.detached {
+		return 0, io.EOF
+	}
 	if len(c.pending) > 0 {
 		return c.readPending(p), nil
 	}
@@ -117,7 +121,8 @@ func (c *streamWrapper) Read(p []byte) (int, error) {
 			c.readHMAC = hmac.New(sha1.New, []byte(c.password))
 			_, _ = c.readHMAC.Write(c.serverRandom)
 			c.readHMACKey = kdf(c.password, c.serverRandom)
-			c.authorized = !isServerHelloSupportTLS13(frame)
+			c.isTLS13 = isServerHelloSupportTLS13(frame)
+			c.authorized = !c.isTLS13
 		}
 	case applicationData:
 		c.authorized = false

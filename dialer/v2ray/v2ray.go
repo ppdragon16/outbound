@@ -55,6 +55,7 @@ type V2Ray struct {
 	Stls                string         `json:"stls,omitempty"`
 	StlsPass            string         `json:"stlspass,omitempty"`
 	StlsSni             string         `json:"stlsni,omitempty"`
+	StlsStrict          FlexibleBool   `json:"stlsstrict,omitempty"`
 	Alpn                string         `json:"alpn,omitempty"`
 	AllowInsecure       FlexibleBool   `json:"allowInsecure"`
 	Fingerprint         string         `json:"fp,omitempty"`
@@ -122,7 +123,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 
 	security := strings.ToLower(strings.TrimSpace(s.TLS))
 
-	// ShadowTLS v3 is a middle layer: it wraps the raw tcp dialer so the
+	// ShadowTLS v2/v3 is a middle layer: it wraps the raw tcp dialer so the
 	// whole transport stack (tls/ws/grpc/...) and the protocol ride inside
 	// its authenticated stream.
 	if s.Stls != "" {
@@ -137,16 +138,28 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if sni == "" {
 			sni = s.SNI
 		}
+		if sni == "" {
+			sni = s.Add
+		}
+		frag, err := tls.ParseFragmentConfig(true, option)
+		if err != nil {
+			return nil, err
+		}
 		d, err = shadowtls.NewDialer(d, net.JoinHostPort(s.Add, string(s.Port)), shadowtls.Config{
 			Password:      s.StlsPass,
 			Version:       version,
 			Sni:           sni,
-			Fingerprint:   s.Fingerprint,
+			Fingerprint:   effectiveFP(s.Fingerprint, option),
 			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
+			StrictMode:    bool(s.StlsStrict),
+			Fragment:      frag,
 		})
 		if err != nil {
 			return nil, err
 		}
+		optNoFrag := *option
+		optNoFrag.TlsFragment = false
+		option = &optNoFrag
 	}
 
 	echOpts := dialer.ResolveECH(s.ECH, option)
@@ -479,6 +492,7 @@ func ParseVlessURL(vless string) (data *V2Ray, err error) {
 		Stls:                q.Get("stls"),
 		StlsPass:            q.Get("stlspass"),
 		StlsSni:             q.Get("stlsni"),
+		StlsStrict:          FlexibleBool(dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict")),
 		Alpn:                q.Get("alpn"),
 		AllowInsecure:       FlexibleBool(dialer.ParseAllowInsecure(q)),
 		Fingerprint:         q.Get("fp"),
@@ -600,6 +614,10 @@ func ParseVmessURL(vmess string) (data *V2Ray, err error) {
 			Mode:                q.Get("mode"),
 			Extra:               q.Get("extra"),
 			Fingerprint:         q.Get("fp"),
+			Stls:                q.Get("stls"),
+			StlsPass:            q.Get("stlspass"),
+			StlsSni:             q.Get("stlsni"),
+			StlsStrict:          FlexibleBool(dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict")),
 		}
 		if isReality {
 			info.PublicKey = q.Get("pbk")
@@ -684,6 +702,9 @@ func (s *V2Ray) ExportToURL() string {
 			}
 			if s.StlsSni != "" && s.StlsSni != s.SNI {
 				common.SetValue(&query, "stlsni", s.StlsSni)
+			}
+			if s.StlsStrict {
+				common.SetValue(&query, "stlsstrict", "1")
 			}
 			if s.TLS == "none" {
 				common.SetValue(&query, "sni", s.SNI)

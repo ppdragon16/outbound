@@ -220,11 +220,22 @@ func readFull(t *testing.T, conn net.Conn, b []byte) {
 }
 
 func TestNewConnValidation(t *testing.T) {
-	if _, err := NewConn(context.Background(), nil, Config{Version: 2, Password: "x"}); err == nil {
-		t.Fatal("version 2 must be rejected")
+	for _, v := range []int{0, 1, 4} {
+		if _, err := NewConn(context.Background(), nil, Config{Version: v, Password: "x"}); err == nil {
+			t.Fatalf("version %d must be rejected", v)
+		}
 	}
 	if _, err := NewConn(context.Background(), nil, Config{Version: 3, Password: ""}); err == nil {
 		t.Fatal("empty password must be rejected")
+	}
+	if _, err := NewConn(context.Background(), nil, Config{Version: 2, Password: ""}); err == nil {
+		t.Fatal("empty password for v2 must be rejected")
+	}
+	if _, err := NewConn(context.Background(), nil, Config{Version: 2, Password: "x"}); err == nil {
+		t.Fatal("nil conn must be rejected")
+	}
+	if _, err := NewConn(context.Background(), nil, Config{Version: 3, Password: "x"}); err == nil {
+		t.Fatal("nil conn for v3 must be rejected")
 	}
 }
 

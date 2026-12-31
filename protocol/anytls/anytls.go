@@ -29,6 +29,9 @@ type Feature1 struct {
 	SessionAsConn bool
 	// TlsOption carries optional uTLS and ClientHello fragmentation settings.
 	TlsOption *dialer.ExtraOption
+	// SkipTLS bypasses AnyTLS's own TLS handshake when running inside an outer
+	// encrypted/obfuscated transport such as ShadowTLS (security=none).
+	SkipTLS bool
 }
 
 const ( // cmds

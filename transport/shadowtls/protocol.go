@@ -1,4 +1,4 @@
-// Package shadowtls implements the ShadowTLS v3 client protocol.
+// Package shadowtls implements the ShadowTLS v2 and v3 client protocols.
 //
 // Ported from mihomo/transport/shadowtls (MIT, upstream project:
 // github.com/ihciah/shadow-tls), adapted to this codebase's dependency
@@ -27,6 +27,7 @@ const (
 	sessionIDLengthIndex = tlsHeaderSize + 1 + 3 + 2 + tlsRandomSize
 	tlsHMACHeaderSize    = tlsHeaderSize + hmacSize
 	hmacSize             = 4
+	v2HMACSize           = 8
 	maxTLSPlaintext      = 16384
 )
 

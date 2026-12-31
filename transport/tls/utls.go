@@ -107,15 +107,9 @@ func FingerprintUserAgent(name string) string {
 	return ua.UserAgent(id)
 }
 
-// ensureECHExtension guarantees exts contains an EncryptedClientHelloExtension
-// slot so uTLS can replace it with the real outer ECH extension during
-// MarshalClientHello even on older presets that omit GREASE ECH.
-func ensureECHExtension(exts []utls.TLSExtension) []utls.TLSExtension {
-	for _, ext := range exts {
-		if _, ok := ext.(utls.EncryptedClientHelloExtension); ok {
-			return exts
-		}
-	}
+// insertBeforeTrailingExtensions inserts ext before any trailing PSK, padding,
+// or GREASE extension so uTLS preserves valid ClientHello extension ordering.
+func insertBeforeTrailingExtensions(exts []utls.TLSExtension, ext utls.TLSExtension) []utls.TLSExtension {
 	insertAt := len(exts)
 	for insertAt > 0 {
 		switch exts[insertAt-1].(type) {
@@ -128,8 +122,33 @@ func ensureECHExtension(exts []utls.TLSExtension) []utls.TLSExtension {
 insert:
 	exts = append(exts, nil)
 	copy(exts[insertAt+1:], exts[insertAt:])
-	exts[insertAt] = utls.BoringGREASEECH()
+	exts[insertAt] = ext
 	return exts
+}
+
+// ensureECHExtension guarantees exts contains an EncryptedClientHelloExtension
+// slot so uTLS can replace it with the real outer ECH extension during
+// MarshalClientHello even on older presets that omit GREASE ECH.
+func ensureECHExtension(exts []utls.TLSExtension) []utls.TLSExtension {
+	for _, ext := range exts {
+		if _, ok := ext.(utls.EncryptedClientHelloExtension); ok {
+			return exts
+		}
+	}
+	return insertBeforeTrailingExtensions(exts, utls.BoringGREASEECH())
+}
+
+// EnsureALPNExtension updates an existing ALPNExtension in exts or inserts one
+// before trailing PSK/padding/GREASE extensions when the preset omits it.
+func EnsureALPNExtension(exts []utls.TLSExtension, protos []string) []utls.TLSExtension {
+	cp := append([]string(nil), protos...)
+	for _, ext := range exts {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = cp
+			return exts
+		}
+	}
+	return insertBeforeTrailingExtensions(exts, &utls.ALPNExtension{AlpnProtocols: cp})
 }
 
 // NewUClient wraps conn in a uTLS client impersonating id, rewriting any preset
@@ -157,11 +176,7 @@ func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.U
 	}
 	if spec, specErr := utls.UTLSIdToSpec(id); specErr == nil {
 		if needALPN {
-			for _, ext := range spec.Extensions {
-				if alpn, ok := ext.(*utls.ALPNExtension); ok {
-					alpn.AlpnProtocols = cfg.NextProtos
-				}
-			}
+			spec.Extensions = EnsureALPNExtension(spec.Extensions, cfg.NextProtos)
 		}
 		if needECH {
 			spec.Extensions = ensureECHExtension(spec.Extensions)
@@ -191,11 +206,7 @@ func NewUClient(conn net.Conn, cfg *utls.Config, id utls.ClientHelloID) (*utls.U
 		return nil, err
 	}
 	if needALPN {
-		for _, ext := range uConn.Extensions {
-			if alpn, ok := ext.(*utls.ALPNExtension); ok {
-				alpn.AlpnProtocols = cfg.NextProtos
-			}
-		}
+		uConn.Extensions = EnsureALPNExtension(uConn.Extensions, cfg.NextProtos)
 	}
 	if needECH {
 		cfg.EncryptedClientHelloConfigList = savedECH

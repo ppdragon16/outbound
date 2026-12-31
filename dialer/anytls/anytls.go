@@ -1,6 +1,8 @@
 package anytls
 
 import (
+	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -14,6 +16,8 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	anytlsprotocol "github.com/daeuniverse/outbound/protocol/anytls"
+	"github.com/daeuniverse/outbound/transport/shadowtls"
+	tlsx "github.com/daeuniverse/outbound/transport/tls"
 )
 
 func init() {
@@ -39,6 +43,11 @@ type Anytls struct {
 	// classic stream path.
 	SessionAsConn bool
 	Fingerprint   string
+	Security      string
+	Stls          string
+	StlsPass      string
+	StlsSni       string
+	StlsStrict    bool
 	ECH           ech.Options
 }
 
@@ -128,6 +137,11 @@ func parseAnytlsURL(link string) (*Anytls, error) {
 		MinIdleSession:           minIdleSession,
 		SessionAsConn:            sessionAsConn,
 		Fingerprint:              q.Get("fp"),
+		Security:                 q.Get("security"),
+		Stls:                     q.Get("stls"),
+		StlsPass:                 q.Get("stlspass"),
+		StlsSni:                  q.Get("stlsni"),
+		StlsStrict:               dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict"),
 		ECH:                      echOpts,
 	}
 
@@ -143,6 +157,40 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		tlsOpt.TlsImplementation = "utls"
 		tlsOpt.UtlsImitate = s.Fingerprint
 	}
+	if s.Stls != "" {
+		version, err := strconv.Atoi(s.Stls)
+		if err != nil {
+			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
+		}
+		stlsSni := s.StlsSni
+		if stlsSni == "" {
+			if s.Sni != "" && s.Sni != "127.0.0.1" {
+				stlsSni = s.Sni
+			} else if host, _, serr := net.SplitHostPort(s.Host); serr == nil {
+				stlsSni = host
+			}
+		}
+		fp := s.Fingerprint
+		if fp == "" {
+			fp = tlsOpt.UtlsImitate
+		}
+		frag, err := tlsx.ParseFragmentConfig(true, &tlsOpt)
+		if err != nil {
+			return nil, err
+		}
+		if parentDialer, err = shadowtls.NewDialer(parentDialer, s.Host, shadowtls.Config{
+			Password:      s.StlsPass,
+			Version:       version,
+			Sni:           stlsSni,
+			Fingerprint:   fp,
+			AllowInsecure: s.Insecure || tlsOpt.AllowInsecure,
+			StrictMode:    s.StlsStrict,
+			Fragment:      frag,
+		}); err != nil {
+			return nil, err
+		}
+		tlsOpt.TlsFragment = false
+	}
 	return protocol.NewDialer(
 		"anytls",
 		parentDialer,
@@ -155,6 +203,7 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				MinIdleSession:           s.MinIdleSession,
 				SessionAsConn:            s.SessionAsConn,
 				TlsOption:                &tlsOpt,
+				SkipTLS:                  strings.EqualFold(s.Security, "none"),
 			},
 			TlsConfig: &utls.Config{
 				ServerName:         s.Sni,

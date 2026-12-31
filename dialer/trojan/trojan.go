@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/transport/grpc"
 	"github.com/daeuniverse/outbound/transport/httpupgrade"
+	"github.com/daeuniverse/outbound/transport/shadowtls"
 	"github.com/daeuniverse/outbound/transport/ws"
 )
 
@@ -43,6 +44,10 @@ type Trojan struct {
 	PublicKey     string      `json:"pbk,omitempty"`
 	ShortId       string      `json:"sid,omitempty"`
 	SpiderX       string      `json:"spx,omitempty"`
+	Stls          string      `json:"stls,omitempty"`
+	StlsPass      string      `json:"stlspass,omitempty"`
+	StlsSni       string      `json:"stlsni,omitempty"`
+	StlsStrict    bool        `json:"stlsstrict,omitempty"`
 	ECH           ech.Options `json:"ech,omitzero"`
 }
 
@@ -66,9 +71,38 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	echOpts := dialer.ResolveECH(s.ECH, option)
 	var err error
 	isReality := strings.EqualFold(s.Security, "reality")
+	isNone := strings.EqualFold(s.Security, "none")
 	fp := s.Fingerprint
 	if fp == "" {
 		fp = option.UtlsImitate
+	}
+	if s.Stls != "" {
+		version, err := strconv.Atoi(s.Stls)
+		if err != nil {
+			return nil, fmt.Errorf("parse shadow-tls version: %w", err)
+		}
+		stlsSni := s.StlsSni
+		if stlsSni == "" {
+			stlsSni = s.Sni
+		}
+		frag, err := tls.ParseFragmentConfig(true, option)
+		if err != nil {
+			return nil, err
+		}
+		if parentDialer, err = shadowtls.NewDialer(parentDialer, net.JoinHostPort(s.Server, strconv.Itoa(s.Port)), shadowtls.Config{
+			Password:      s.StlsPass,
+			Version:       version,
+			Sni:           stlsSni,
+			Fingerprint:   fp,
+			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
+			StrictMode:    s.StlsStrict,
+			Fragment:      frag,
+		}); err != nil {
+			return nil, err
+		}
+		optNoFrag := *option
+		optNoFrag.TlsFragment = false
+		option = &optNoFrag
 	}
 	if isReality {
 		if fp == "" {
@@ -96,7 +130,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if parentDialer, err = tls.NewRealityWithOption(u.String(), parentDialer, option); err != nil {
 			return nil, err
 		}
-	} else {
+	} else if !isNone {
 		alpn := s.Alpn
 		if s.Type == "ws" || s.Type == "httpupgrade" {
 			alpn = "http/1.1"
@@ -232,6 +266,10 @@ func ParseTrojanURL(u string) (data *Trojan, err error) {
 		PublicKey:     q.Get("pbk"),
 		ShortId:       q.Get("sid"),
 		SpiderX:       q.Get("spx"),
+		Stls:          q.Get("stls"),
+		StlsPass:      q.Get("stlspass"),
+		StlsSni:       q.Get("stlsni"),
+		StlsStrict:    dialer.ParseBoolQuery(q, "stlsstrict", "stls_strict"),
 		ECH:           echOpts,
 	}
 	if q.Get("type") != "" {
@@ -271,6 +309,16 @@ func (t *Trojan) ExportToURL() string {
 	common.SetValue(&q, "pbk", t.PublicKey)
 	common.SetValue(&q, "sid", t.ShortId)
 	common.SetValue(&q, "spx", t.SpiderX)
+	if t.Stls != "" {
+		common.SetValue(&q, "stls", t.Stls)
+		common.SetValue(&q, "stlspass", t.StlsPass)
+		if t.StlsSni != "" && t.StlsSni != t.Sni {
+			common.SetValue(&q, "stlsni", t.StlsSni)
+		}
+		if t.StlsStrict {
+			q.Set("stlsstrict", "1")
+		}
+	}
 	dialer.ExportECH(&q, t.ECH)
 
 	if t.Protocol == "trojan-go" {

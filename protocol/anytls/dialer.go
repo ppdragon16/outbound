@@ -36,6 +36,7 @@ type Dialer struct {
 	utlsID       *utls.ClientHelloID
 	fragment     transportTls.FragmentConfig
 	ech          *ech.State
+	skipTLS      bool
 
 	sessionCounter atomic.Uint64
 
@@ -83,6 +84,7 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	idleTimeout := defaultIdleSessionTimeout
 	minIdle := defaultMinIdleSession
 	sessionAsConn := false
+	skipTLS := false
 	var tlsOpt *dialer.ExtraOption
 	if f, ok := header.Feature1.(*Feature1); ok && f != nil {
 		if f.IdleSessionCheckInterval > 0 {
@@ -102,23 +104,35 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		}
 		sessionAsConn = f.SessionAsConn
 		tlsOpt = f.TlsOption
+		skipTLS = f.SkipTLS
 	}
 
-	fragment, err := transportTls.ParseFragmentConfig(true, tlsOpt)
-	if err != nil {
-		return nil, err
-	}
-	var utlsID *utls.ClientHelloID
-	if tlsOpt != nil {
-		switch tlsOpt.TlsImplementation {
-		case "", "tls":
-		case "utls":
-			utlsID, err = transportTls.NameToUtlsClientHelloID(tlsOpt.UtlsImitate)
-			if err != nil {
-				return nil, err
+	var (
+		fragment transportTls.FragmentConfig
+		utlsID   *utls.ClientHelloID
+		echState *ech.State
+		err      error
+	)
+	if !skipTLS {
+		fragment, err = transportTls.ParseFragmentConfig(true, tlsOpt)
+		if err != nil {
+			return nil, err
+		}
+		if tlsOpt != nil {
+			switch tlsOpt.TlsImplementation {
+			case "", "tls":
+			case "utls":
+				utlsID, err = transportTls.NameToUtlsClientHelloID(tlsOpt.UtlsImitate)
+				if err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("unknown tls implementation: %v", tlsOpt.TlsImplementation)
 			}
-		default:
-			return nil, fmt.Errorf("unknown tls implementation: %v", tlsOpt.TlsImplementation)
+		}
+		echState, err = ech.NewState(header.ECH)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -131,11 +145,6 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	if header.TlsConfig != nil {
 		serverName = header.TlsConfig.ServerName
 		insecureSkipVerify = header.TlsConfig.InsecureSkipVerify
-	}
-
-	echState, err := ech.NewState(header.ECH)
-	if err != nil {
-		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -152,7 +161,7 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	}
 	// Only attach a session cache for standard TLS mode; uTLS presets carry
 	// static extensions that conflict with PSK resumption entries.
-	if utlsID == nil {
+	if !skipTLS && utlsID == nil {
 		tlsCfg.ClientSessionCache = utls.NewLRUClientSessionCache(32)
 	}
 
@@ -163,6 +172,7 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		proxyAddress:             header.ProxyAddress,
 		key:                      sum[:],
 		ech:                      echState,
+		skipTLS:                  skipTLS,
 		utlsID:                   utlsID,
 		fragment:                 fragment,
 		tlsConfig:                tlsCfg,
@@ -388,48 +398,61 @@ func (d *Dialer) dialNewSession(ctx context.Context) (*session, error) {
 		tlsConn net.Conn
 		co      *coalesce.Conn
 	}
-	res, err := ech.DialRetry(ctx, d.ech, d.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (tlsCoalesce, error) {
+	var (
+		tlsConn net.Conn
+		co      *coalesce.Conn
+	)
+	if d.skipTLS {
 		conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
 		if err != nil {
-			return tlsCoalesce{}, err
+			return nil, err
 		}
-		// Keep FragmentConn below coalesce.Conn so ClientHello fragments are
-		// never re-coalesced, while post-handshake AppData records still batch
-		// into one socket write.
-		co := coalesce.New(d.fragment.Wrap(conn))
-		if d.utlsID != nil {
-			cfg := d.tlsConfig.Clone()
+		co = coalesce.New(conn)
+		tlsConn = co
+	} else {
+		res, err := ech.DialRetry(ctx, d.ech, d.tlsConfig.ServerName, func(ctx context.Context, echList []byte) (tlsCoalesce, error) {
+			conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
+			if err != nil {
+				return tlsCoalesce{}, err
+			}
+			// Keep FragmentConn below coalesce.Conn so ClientHello fragments are
+			// never re-coalesced, while post-handshake AppData records still batch
+			// into one socket write.
+			co := coalesce.New(d.fragment.Wrap(conn))
+			if d.utlsID != nil {
+				cfg := d.tlsConfig.Clone()
+				if len(echList) > 0 {
+					ech.ApplyUTLS(cfg, echList)
+				}
+				uConn, err := transportTls.NewUClient(co, cfg, *d.utlsID)
+				if err != nil {
+					_ = co.Close()
+					return tlsCoalesce{}, err
+				}
+				if err := uConn.HandshakeContext(ctx); err != nil {
+					_ = uConn.Close()
+					return tlsCoalesce{}, err
+				}
+				return tlsCoalesce{tlsConn: uConn, co: co}, nil
+			}
+			cfg := d.tlsConfig
 			if len(echList) > 0 {
+				cfg = cfg.Clone()
+				cfg.ClientSessionCache = nil
 				ech.ApplyUTLS(cfg, echList)
 			}
-			uConn, err := transportTls.NewUClient(co, cfg, *d.utlsID)
-			if err != nil {
-				_ = co.Close()
+			tlsConn := utls.Client(co, cfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = tlsConn.Close()
 				return tlsCoalesce{}, err
 			}
-			if err := uConn.HandshakeContext(ctx); err != nil {
-				_ = uConn.Close()
-				return tlsCoalesce{}, err
-			}
-			return tlsCoalesce{tlsConn: uConn, co: co}, nil
+			return tlsCoalesce{tlsConn: tlsConn, co: co}, nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		cfg := d.tlsConfig
-		if len(echList) > 0 {
-			cfg = cfg.Clone()
-			cfg.ClientSessionCache = nil
-			ech.ApplyUTLS(cfg, echList)
-		}
-		tlsConn := utls.Client(co, cfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = tlsConn.Close()
-			return tlsCoalesce{}, err
-		}
-		return tlsCoalesce{tlsConn: tlsConn, co: co}, nil
-	})
-	if err != nil {
-		return nil, err
+		tlsConn, co = res.tlsConn, res.co
 	}
-	tlsConn, co := res.tlsConn, res.co
 
 	if dl, ok := ctx.Deadline(); ok {
 		_ = tlsConn.SetWriteDeadline(dl)

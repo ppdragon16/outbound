@@ -16,6 +16,7 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/uot"
 	"github.com/daeuniverse/outbound/transport/mux"
+	"github.com/daeuniverse/outbound/transport/shadowtls"
 	"github.com/daeuniverse/outbound/transport/simpleobfs"
 	"github.com/daeuniverse/outbound/transport/smux"
 	"github.com/daeuniverse/outbound/transport/tls"
@@ -122,6 +123,49 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			}
 		default:
 			return nil, fmt.Errorf("unsupported mode %v of plugin %v", s.Plugin.Opts.Obfs, s.Plugin.Name)
+		}
+	case "shadow-tls":
+		version := 2
+		if s.Plugin.Opts.Version != "" {
+			v, err := strconv.Atoi(s.Plugin.Opts.Version)
+			if err != nil {
+				return nil, fmt.Errorf("parse shadow-tls version: %w", err)
+			}
+			version = v
+		}
+		sni := s.Plugin.Opts.Host
+		if sni == "" {
+			sni = s.Server
+		}
+		fp := s.Plugin.Opts.Fingerprint
+		if fp == "" {
+			fp = option.UtlsImitate
+		}
+		var alpn []string
+		if s.Plugin.Opts.Alpn != "" {
+			for _, part := range strings.Split(s.Plugin.Opts.Alpn, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					alpn = append(alpn, p)
+				}
+			}
+		}
+		frag, err := tls.ParseFragmentConfig(true, option)
+		if err != nil {
+			return nil, err
+		}
+		parentDialer, err = shadowtls.NewDialer(parentDialer, net.JoinHostPort(s.Server, strconv.Itoa(s.Port)), shadowtls.Config{
+			Password:       s.Plugin.Opts.Password,
+			Version:        version,
+			Sni:            sni,
+			Fingerprint:    fp,
+			ALPN:           alpn,
+			AllowInsecure:  s.Plugin.Opts.AllowInsecure || option.AllowInsecure,
+			StrictMode:     s.Plugin.Opts.Strict,
+			PassthroughUdp: true,
+			Fragment:       frag,
+		})
+		if err != nil {
+			return nil, err
 		}
 	case "":
 	default:
@@ -269,18 +313,32 @@ type Sip003 struct {
 	Opts Sip003Opts `json:"opts"`
 }
 type Sip003Opts struct {
-	Tls   string `json:"tls"`  // for v2ray-plugin
-	Obfs  string `json:"obfs"` // mode for v2ray-plugin
-	Host  string `json:"host"`
-	Path  string `json:"uri"`
-	NoMux bool   `json:"no_mux,omitempty"` // mux=0 for v2ray-plugin
+	Tls           string `json:"tls"`  // for v2ray-plugin
+	Obfs          string `json:"obfs"` // mode for v2ray-plugin
+	Host          string `json:"host"`
+	Path          string `json:"uri"`
+	NoMux         bool   `json:"no_mux,omitempty"`        // mux=0 for v2ray-plugin
+	Password      string `json:"password,omitempty"`      // for shadow-tls
+	Version       string `json:"version,omitempty"`       // for shadow-tls ("2" or "3")
+	Fingerprint   string `json:"fp,omitempty"`            // for shadow-tls
+	Alpn          string `json:"alpn,omitempty"`          // for shadow-tls (comma-separated)
+	Strict        bool   `json:"strict,omitempty"`        // for shadow-tls v3 strict mode
+	AllowInsecure bool   `json:"allowInsecure,omitempty"` // for shadow-tls
+}
+
+func parseSip003Bool(v string, hasEq bool) bool {
+	if !hasEq {
+		return true
+	}
+	b, _ := strconv.ParseBool(v)
+	return b
 }
 
 func ParseSip003Opts(opts string) Sip003Opts {
 	var sip003Opts Sip003Opts
 	fields := strings.Split(opts, ";")
 	for i := range fields {
-		k, v, _ := strings.Cut(fields[i], "=")
+		k, v, hasEq := strings.Cut(fields[i], "=")
 		switch k {
 		case "tls":
 			sip003Opts.Tls = "tls"
@@ -294,8 +352,20 @@ func ParseSip003Opts(opts string) Sip003Opts {
 				v = "/" + v
 			}
 			sip003Opts.Path = v
-		case "obfs-host", "host":
+		case "obfs-host", "host", "sni":
 			sip003Opts.Host = v
+		case "password", "pass":
+			sip003Opts.Password = v
+		case "version", "v":
+			sip003Opts.Version = v
+		case "fp", "fingerprint", "client-fingerprint":
+			sip003Opts.Fingerprint = v
+		case "alpn":
+			sip003Opts.Alpn = v
+		case "strict", "strict-mode", "strict_mode":
+			sip003Opts.Strict = parseSip003Bool(v, hasEq)
+		case "allowInsecure", "allow_insecure", "allowinsecure", "insecure", "skip-cert-verify":
+			sip003Opts.AllowInsecure = parseSip003Bool(v, hasEq)
 		case "mux":
 			if b, err := strconv.ParseBool(v); err == nil {
 				sip003Opts.NoMux = !b
@@ -309,9 +379,11 @@ func ParseSip003Opts(opts string) Sip003Opts {
 func ParseSip003(plugin string) Sip003 {
 	var sip003 Sip003
 	fields := strings.SplitN(plugin, ";", 2)
-	switch fields[0] {
+	switch strings.ToLower(fields[0]) {
 	case "obfs-local", "simpleobfs", "obfs":
 		sip003.Name = "simple-obfs"
+	case "shadow-tls", "shadowtls":
+		sip003.Name = "shadow-tls"
 	default:
 		sip003.Name = fields[0]
 	}
@@ -322,6 +394,31 @@ func ParseSip003(plugin string) Sip003 {
 }
 
 func (s *Sip003) String() string {
+	if s.Name == "shadow-tls" {
+		list := []string{s.Name}
+		if s.Opts.Host != "" {
+			list = append(list, "host="+s.Opts.Host)
+		}
+		if s.Opts.Password != "" {
+			list = append(list, "password="+s.Opts.Password)
+		}
+		if s.Opts.Version != "" {
+			list = append(list, "version="+s.Opts.Version)
+		}
+		if s.Opts.Fingerprint != "" {
+			list = append(list, "fp="+s.Opts.Fingerprint)
+		}
+		if s.Opts.Alpn != "" {
+			list = append(list, "alpn="+s.Opts.Alpn)
+		}
+		if s.Opts.Strict {
+			list = append(list, "strict=1")
+		}
+		if s.Opts.AllowInsecure {
+			list = append(list, "allowInsecure=1")
+		}
+		return strings.Join(list, ";")
+	}
 	list := []string{s.Name}
 	if s.Opts.Obfs != "" {
 		list = append(list, "obfs="+s.Opts.Obfs)

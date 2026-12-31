@@ -9,9 +9,9 @@ import (
 	"github.com/daeuniverse/outbound/protocol"
 )
 
-// Dialer composes a ShadowTLS v3 stream on top of the parent dialer.
-// Any net.Conn-speaking outbound (vless, vmess, trojan, ...) can run inside
-// it, hence "middle-layer" combinator.
+// Dialer composes a ShadowTLS v2/v3 stream on top of the parent dialer.
+// Any net.Conn-speaking outbound (shadowsocks, vless, vmess, trojan, anytls, ...)
+// can run inside it, hence "middle-layer" combinator.
 type Dialer struct {
 	protocol.StatelessDialer
 	addr string
@@ -20,11 +20,11 @@ type Dialer struct {
 
 // NewDialer returns a ShadowTLS dialer wrapping parent.
 func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error) {
-	if cfg.Version != 3 {
-		return nil, fmt.Errorf("shadow-tls: only protocol version 3 is supported, got %d", cfg.Version)
+	if _, err := validateConfig(cfg); err != nil {
+		return nil, err
 	}
-	if cfg.Password == "" {
-		return nil, fmt.Errorf("shadow-tls: password is required")
+	if len(cfg.ALPN) > 0 {
+		cfg.ALPN = append([]string(nil), cfg.ALPN...)
 	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{
@@ -35,22 +35,36 @@ func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error)
 	}, nil
 }
 
-func (s *Dialer) DialContext(ctx context.Context, network, _ string) (net.Conn, error) {
-	if network != "tcp" {
+func (s *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	switch network {
+	case "tcp":
+		target := s.addr
+		if target == "" {
+			target = addr
+		}
+		conn, err := s.ParentDialer.DialContext(ctx, "tcp", target)
+		if err != nil {
+			return nil, fmt.Errorf("dial proxy: %w", err)
+		}
+		stream, err := NewConn(ctx, conn, s.cfg)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return stream, nil
+	case "udp":
+		if s.cfg.PassthroughUdp {
+			return s.ParentDialer.DialContext(ctx, network, addr)
+		}
+		return nil, fmt.Errorf("%w: shadow-tls+%v", netproxy.UnsupportedTunnelTypeError, network)
+	default:
 		return nil, fmt.Errorf("%w: shadow-tls+%v", netproxy.UnsupportedTunnelTypeError, network)
 	}
-	conn, err := s.ParentDialer.DialContext(ctx, "tcp", s.addr)
-	if err != nil {
-		return nil, fmt.Errorf("dial proxy: %w", err)
-	}
-	stream, err := NewConn(ctx, conn, s.cfg)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return stream, nil
 }
 
 func (s *Dialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
+	if s.cfg.PassthroughUdp {
+		return s.ParentDialer.ListenPacket(ctx, address)
+	}
 	return nil, fmt.Errorf("%w: shadow-tls+udp", netproxy.UnsupportedTunnelTypeError)
 }
