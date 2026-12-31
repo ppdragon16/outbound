@@ -191,3 +191,60 @@ func TestEarlyDataExpiredWriteDeadlineDoesNotPoisonConn(t *testing.T) {
 		t.Fatal("expired pre-dial writeDeadline must not poison earlyDataConn")
 	}
 }
+
+func TestEarlyDataCloseAbortsStalledUpgradeAndRejectsBadUTLS(t *testing.T) {
+	// 1. Invalid UtlsImitate with TlsImplementation="utls" must fail closed.
+	badCfg := &WsConfig{Scheme: "wss", Host: "example.com:443", Path: "/ws"}
+	if _, err := badCfg.Dialer(&dialer.ExtraOption{TlsImplementation: "utls", UtlsImitate: "no_such_fp"}, stdTCPDialer{}); err == nil {
+		t.Fatal("expected error for invalid UtlsImitate with TlsImplementation=utls")
+	}
+
+	// 2. Close() during stalled HTTP Upgrade must abort promptly instead of waiting 15s.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		close(accepted)
+		buf := make([]byte, 1024)
+		for {
+			if _, err := c.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	cfg := &WsConfig{
+		Scheme:       "ws",
+		Host:         ln.Addr().String(),
+		Path:         "/ws",
+		MaxEarlyData: 64,
+	}
+	d, err := cfg.Dialer(&dialer.ExtraOption{}, stdTCPDialer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("hello"))
+		writeDone <- err
+	}()
+	<-accepted
+	start := time.Now()
+	_ = conn.Close()
+	<-writeDone
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close took %v during stalled HTTP upgrade, expected prompt abort", elapsed)
+	}
+}

@@ -180,3 +180,27 @@ func TestHTTPUpgradeUTLSFragmentAndECHRetry(t *testing.T) {
 		t.Fatalf("underlying write reached %d bytes (> %d)", got, maxUpgradeTLSWriteBound)
 	}
 }
+
+func TestUseFingerprintNameConcurrentWithUpgradeRequestBytes(t *testing.T) {
+	d, err := NewDialer("http://127.0.0.1:80/up?host=example.com&path=/up", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 20 {
+			if i%2 == 0 {
+				d.UseFingerprintName("chrome_133")
+			} else {
+				d.UseFingerprintName("firefox_120")
+			}
+		}
+	}()
+	for range 20 {
+		if _, err := d.upgradeRequestBytes(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}

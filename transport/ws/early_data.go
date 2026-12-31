@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/gorilla/websocket"
 )
 
 const defaultEarlyDataDialTimeout = 15 * time.Second
@@ -58,6 +59,7 @@ func (c *earlyDataConn) finishDialLocked(wc *conn, err error) {
 	c.conn = wc
 	c.dialErr = err
 	c.dialed.Store(true)
+	c.readDeadline.Close()
 	c.dlMu.Unlock()
 	close(c.dialDone)
 }
@@ -111,17 +113,38 @@ func (c *earlyDataConn) dialWithEarlyData(earlyData []byte) (*conn, int, error) 
 		return nil, 0, net.ErrClosed
 	}
 	c.dlMu.Lock()
+	if c.closed.Load() {
+		c.dlMu.Unlock()
+		_ = rc.Close()
+		c.finishDialLocked(nil, net.ErrClosed)
+		return nil, 0, net.ErrClosed
+	}
 	if !c.rawReadDeadline.IsZero() {
 		_ = wc.Conn.SetReadDeadline(c.rawReadDeadline)
 	}
 	if !c.writeDeadline.IsZero() {
 		_ = wc.Conn.SetWriteDeadline(c.writeDeadline)
 	}
+	needRemainder := edLen < len(earlyData)
+	if needRemainder {
+		// Hold wc.writeMu before publishing dialed=true so concurrent Writes
+		// cannot interleave between earlyData[:edLen] and earlyData[edLen:].
+		wc.writeMu.Lock()
+	}
 	c.conn = wc
 	c.dialErr = nil
 	c.dialed.Store(true)
+	c.readDeadline.Close()
 	c.dlMu.Unlock()
 	close(c.dialDone)
+	if needRemainder {
+		werr := wc.Conn.WriteMessage(websocket.BinaryMessage, earlyData[edLen:])
+		wc.writeMu.Unlock()
+		if werr != nil {
+			return wc, edLen, werr
+		}
+		return wc, len(earlyData), nil
+	}
 	return wc, edLen, nil
 }
 
@@ -158,7 +181,7 @@ func (c *earlyDataConn) Write(b []byte) (int, error) {
 	}
 	wc, consumed, err := c.dialWithEarlyData(b)
 	if err != nil {
-		return 0, err
+		return consumed, err
 	}
 	if consumed < len(b) {
 		n, werr := wc.Write(b[consumed:])

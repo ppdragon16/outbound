@@ -57,6 +57,39 @@ type Ws struct {
 }
 
 type wsECHCtxKey struct{}
+type wsConnSlotKey struct{}
+
+type wsConnSlot struct {
+	mu      sync.Mutex
+	c       net.Conn
+	aborted bool
+}
+
+func (s *wsConnSlot) set(c net.Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	s.mu.Lock()
+	s.c = c
+	aborted := s.aborted
+	s.mu.Unlock()
+	if aborted {
+		_ = c.Close()
+	}
+}
+
+func (s *wsConnSlot) abort() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.aborted = true
+	c := s.c
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
 
 type WsConfig struct {
 	Scheme              string
@@ -176,8 +209,12 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 	// fingerprint: a Chrome ClientHello paired with the Go default UA is
 	// linkable across layers. Respect explicit tls_implementation="tls" so
 	// callers opting into stdlib TLS are not silently switched to uTLS.
-	if option.TlsImplementation != "tls" {
-		if id, err := transportTls.NameToUtlsClientHelloID(option.UtlsImitate); err == nil && id != nil {
+	if option.TlsImplementation != "tls" && option.UtlsImitate != "" {
+		id, err := transportTls.NameToUtlsClientHelloID(option.UtlsImitate)
+		if err != nil {
+			return nil, err
+		}
+		if id != nil {
 			ua.ApplyTo(ws.header, id)
 			ws.utlsEnabled = true
 			ws.utlsID = *id
@@ -288,15 +325,32 @@ func (s *Ws) dialTLSConn(ctx context.Context, addr string, echList []byte) (net.
 	return tConn, nil
 }
 
+func (s *Ws) dialWithAbort(ctx context.Context, hdr http.Header) (*websocket.Conn, error) {
+	slot := &wsConnSlot{}
+	attemptCtx := context.WithValue(ctx, wsConnSlotKey{}, slot)
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, slot.abort)
+	}
+	rc, _, err := s.wsDialer.DialContext(attemptCtx, s.wsAddr, hdr)
+	if stop != nil && !stop() {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
+	return rc, err
+}
+
 func (s *Ws) dialWS(ctx context.Context, hdr http.Header) (*websocket.Conn, error) {
 	if s.ech == nil {
-		rc, _, err := s.wsDialer.DialContext(ctx, s.wsAddr, hdr)
-		return rc, err
+		return s.dialWithAbort(ctx, hdr)
 	}
-	return ech.DialRetry(ctx, s.ech, s.echServerName, func(ctx context.Context, echList []byte) (*websocket.Conn, error) {
-		dialCtx := context.WithValue(ctx, wsECHCtxKey{}, echList)
-		rc, _, err := s.wsDialer.DialContext(dialCtx, s.wsAddr, hdr)
-		return rc, err
+	return ech.DialRetry(ctx, s.ech, s.echServerName, func(retryCtx context.Context, echList []byte) (*websocket.Conn, error) {
+		dialCtx := context.WithValue(retryCtx, wsECHCtxKey{}, echList)
+		return s.dialWithAbort(dialCtx, hdr)
 	})
 }
 
@@ -305,7 +359,11 @@ func (s *Ws) rawDial(ctx context.Context, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.fragment.Wrap(c), nil
+	c = s.fragment.Wrap(c)
+	if slot, ok := ctx.Value(wsConnSlotKey{}).(*wsConnSlot); ok {
+		slot.set(c)
+	}
+	return c, nil
 }
 
 func (s *Ws) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {

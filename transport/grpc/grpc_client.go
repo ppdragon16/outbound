@@ -17,7 +17,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 )
 
@@ -373,7 +373,9 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 
 	meta := &clientConnMeta{}
 	opts := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Keep SecurityProtocol="tls" so grpc-go emits HTTP/2 :scheme: https even
+		// though the TLS handshake already ran inside WithContextDialer.
+		grpc.WithTransportCredentials(tlsPassthroughCreds{serverName: serverName}),
 		grpc.WithContextDialer(func(ctxGrpc context.Context, s string) (net.Conn, error) {
 			return transportDialer.DialContext(ctxGrpc, "tcp", s)
 		}), grpc.WithConnectParams(grpc.ConnectParams{
@@ -418,3 +420,33 @@ func getGrpcClientConnForOwner(ctx context.Context, owner *Dialer, ownerGen uint
 	globalCCAccess.Unlock()
 	return meta, nil, key, true, nil
 }
+
+type tlsPassthroughAuthInfo struct {
+	credentials.CommonAuthInfo
+}
+
+func (tlsPassthroughAuthInfo) AuthType() string { return "tls" }
+
+// tlsPassthroughCreds marks an already-TLS-handshaked WithContextDialer
+// connection as TLS so grpc-go sends HTTP/2 :scheme: https.
+type tlsPassthroughCreds struct {
+	serverName string
+}
+
+func (c tlsPassthroughCreds) ClientHandshake(_ context.Context, _ string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return rawConn, tlsPassthroughAuthInfo{CommonAuthInfo: credentials.CommonAuthInfo{SecurityLevel: credentials.PrivacyAndIntegrity}}, nil
+}
+
+func (c tlsPassthroughCreds) ServerHandshake(net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return nil, nil, fmt.Errorf("grpc tlsPassthroughCreds: server handshake unsupported")
+}
+
+func (c tlsPassthroughCreds) Info() credentials.ProtocolInfo {
+	return credentials.ProtocolInfo{SecurityProtocol: "tls", ServerName: c.serverName}
+}
+
+func (c tlsPassthroughCreds) Clone() credentials.TransportCredentials { return c }
+
+func (c tlsPassthroughCreds) OverrideServerName(name string) error { return nil }
+
+func (c tlsPassthroughCreds) ValidateAuthority(string) error { return nil }

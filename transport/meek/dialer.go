@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -43,11 +44,33 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 
 	alpn := []string{"h2", "http/1.1"}
 	if qAlpn := query.Get("alpn"); qAlpn != "" {
-		alpn = strings.Split(qAlpn, ",")
+		var filtered []string
+		for _, tok := range strings.Split(qAlpn, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				filtered = append(filtered, tok)
+			}
+		}
+		if len(filtered) > 0 {
+			alpn = filtered
+		}
 	}
 	serverName := query.Get("serverName")
 	if serverName == "" {
-		serverName = u.Hostname()
+		uHost := u.Hostname()
+		mHost := meekUrl.Hostname()
+		if uHost != "" {
+			if _, err := netip.ParseAddr(uHost); err == nil && mHost != "" {
+				if _, merr := netip.ParseAddr(mHost); merr != nil {
+					serverName = mHost
+				} else {
+					serverName = uHost
+				}
+			} else {
+				serverName = uHost
+			}
+		} else {
+			serverName = mHost
+		}
 	}
 
 	echOpts, err := dialer.ParseECH(query)
@@ -88,6 +111,11 @@ func NewDialer(s string, d netproxy.Dialer) (*Dialer, error) {
 					return nil, fmt.Errorf("[Meek]: dial to %s: %w", addr, err)
 				}
 				cfg := tlsCfg.Clone()
+				if cfg.ServerName == "" {
+					if host, _, serr := net.SplitHostPort(addr); serr == nil {
+						cfg.ServerName = host
+					}
+				}
 				ech.ApplyStdTLS(cfg, echList)
 				tc := tls.Client(rc, cfg)
 				hsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

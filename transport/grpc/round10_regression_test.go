@@ -103,3 +103,20 @@ func TestGrpcDialerReusesWithUncomparableParentWithoutPanic(t *testing.T) {
 	d.ParentDialer = uncompErrDialer{fn: func() {}}
 	_, _ = d.DialContext(ctx, "tcp", "127.0.0.1:443")
 }
+
+func TestGrpcTLSPassthroughCredsReportsHTTPS(t *testing.T) {
+	creds := tlsPassthroughCreds{serverName: "example.com"}
+	if info := creds.Info(); info.SecurityProtocol != "tls" || info.ServerName != "example.com" {
+		t.Fatalf("unexpected ProtocolInfo: %+v", info)
+	}
+	if err := creds.ValidateAuthority("override.example.com"); err != nil {
+		t.Fatalf("ValidateAuthority: %v", err)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	gotConn, ai, err := creds.ClientHandshake(context.Background(), "example.com:443", c1)
+	if err != nil || gotConn != c1 || ai.AuthType() != "tls" {
+		t.Fatalf("ClientHandshake: conn=%v ai=%v err=%v", gotConn, ai, err)
+	}
+}

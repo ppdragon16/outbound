@@ -77,8 +77,8 @@ func (t *Dialer) upgradeRequestBytes() ([]byte, error) {
 // browser with the same fingerprint would send ("chrome_auto", "firefox_120",
 // ...). Unknown names fall back to default browser headers.
 func (t *Dialer) UseFingerprintName(name string) *Dialer {
-	t.headers = transportTls.FingerprintHeaders(name)
 	t.reqMu.Lock()
+	t.headers = transportTls.FingerprintHeaders(name)
 	_, _ = t.buildUpgradeReqLocked()
 	t.reqMu.Unlock()
 	return t
