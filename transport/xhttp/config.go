@@ -5,6 +5,7 @@ package xhttp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	randv2 "math/rand/v2"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -331,6 +333,7 @@ type Config struct {
 	// range-string parsing or path normalization.
 	prepared           bool
 	baseURL            string
+	baseURLObj         url.URL
 	formattedHost      string
 	normPath           string
 	baseHeaders        http.Header
@@ -338,9 +341,17 @@ type Config struct {
 	sessionPlacement   string
 	seqPlacement       string
 	sessionKey         string
+	sessionKeyEsc      string
 	seqKey             string
+	seqKeyEsc          string
 	uplinkPlacement    string
 	uplinkDataKey      string
+	paddingPlacement   string
+	paddingKey         string
+	paddingKeyEsc      string
+	paddingHeader      string
+	paddingMethod      PaddingMethod
+	paddingQueryPrefix string
 	xPaddingBytes      Range
 	scMaxEachPostBytes Range
 	scMinPostsInterval Range
@@ -562,6 +573,16 @@ func (c *Config) prepare() error {
 	}
 	c.sessionKey = c.GetNormalizedSessionKey()
 	c.seqKey = c.GetNormalizedSeqKey()
+	if c.sessionPlacement == PlacementHeader {
+		c.sessionKey = textproto.CanonicalMIMEHeaderKey(c.sessionKey)
+	} else if c.sessionPlacement == PlacementQuery {
+		c.sessionKeyEsc = url.QueryEscape(c.sessionKey)
+	}
+	if c.seqPlacement == PlacementHeader {
+		c.seqKey = textproto.CanonicalMIMEHeaderKey(c.seqKey)
+	} else if c.seqPlacement == PlacementQuery {
+		c.seqKeyEsc = url.QueryEscape(c.seqKey)
+	}
 	c.uplinkPlacement = c.GetNormalizedUplinkDataPlacement()
 	switch c.uplinkPlacement {
 	case PlacementBody, PlacementAuto, PlacementHeader, PlacementCookie:
@@ -576,17 +597,61 @@ func (c *Config) prepare() error {
 		}
 	}
 	c.uplinkDataKey = c.GetNormalizedUplinkDataKey()
+	if c.uplinkPlacement == PlacementHeader {
+		c.uplinkDataKey = textproto.CanonicalMIMEHeaderKey(c.uplinkDataKey)
+	}
 	c.formattedHost = formatHost(c.Host)
 	c.normPath = c.computeNormalizedPath()
-	u := url.URL{
+	c.baseURLObj = url.URL{
 		Scheme: c.NormalizedScheme(),
 		Host:   c.formattedHost,
 		Path:   c.normPath,
 	}
-	c.baseURL = u.String()
+	c.baseURL = c.baseURLObj.String()
+	pCfg := c.resolvePaddingConfig(c.baseURL, 0)
+	c.paddingPlacement = pCfg.Placement.Placement
+	c.paddingKey = pCfg.Placement.Key
+	c.paddingKeyEsc = url.QueryEscape(c.paddingKey)
+	c.paddingHeader = pCfg.Placement.Header
+	if c.paddingHeader != "" {
+		c.paddingHeader = textproto.CanonicalMIMEHeaderKey(c.paddingHeader)
+	}
+	c.paddingMethod = pCfg.Method
+	if c.paddingPlacement == PlacementQueryInHeader && c.paddingKey != "" {
+		c.paddingQueryPrefix = c.baseURL + "?" + c.paddingKey + "="
+	}
 	c.baseHeaders = c.buildBaseHeaders()
 	c.prepared = true
 	return nil
+}
+
+func (c *Config) newRequest(ctx context.Context, method string, body io.Reader) (*http.Request, error) {
+	var u url.URL
+	if c.prepared {
+		u = c.baseURLObj
+	} else {
+		u = url.URL{
+			Scheme: c.NormalizedScheme(),
+			Host:   formatHost(c.Host),
+			Path:   c.computeNormalizedPath(),
+		}
+	}
+	req := &http.Request{
+		Method:     method,
+		URL:        &u,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Host:       u.Host,
+	}
+	if body != nil {
+		if rc, ok := body.(io.ReadCloser); ok {
+			req.Body = rc
+		} else {
+			req.Body = io.NopCloser(body)
+		}
+	}
+	return req.WithContext(ctx), nil
 }
 
 func formatHost(host string) string {
@@ -706,18 +771,30 @@ func appendToPath(path, value string) string {
 	return path + "/" + value
 }
 
+func appendQueryParam(rawQuery, escapedKey, val string) string {
+	escVal := url.QueryEscape(val)
+	if rawQuery == "" {
+		return escapedKey + "=" + escVal
+	}
+	return rawQuery + "&" + escapedKey + "=" + escVal
+}
+
 // ApplyMetaToRequest attaches sessionID and seqStr to req according to the
 // configured placements.
 func (c *Config) ApplyMetaToRequest(req *http.Request, sessionID, seqStr string) {
 	sessionPlacement := c.sessionPlacement
 	seqPlacement := c.seqPlacement
 	sessionKey := c.sessionKey
+	sessionKeyEsc := c.sessionKeyEsc
 	seqKey := c.seqKey
+	seqKeyEsc := c.seqKeyEsc
 	if !c.prepared {
 		sessionPlacement = c.GetNormalizedSessionPlacement()
 		seqPlacement = c.GetNormalizedSeqPlacement()
 		sessionKey = c.GetNormalizedSessionKey()
+		sessionKeyEsc = url.QueryEscape(sessionKey)
 		seqKey = c.GetNormalizedSeqKey()
+		seqKeyEsc = url.QueryEscape(seqKey)
 	}
 
 	if sessionID != "" {
@@ -725,9 +802,7 @@ func (c *Config) ApplyMetaToRequest(req *http.Request, sessionID, seqStr string)
 		case PlacementPath:
 			req.URL.Path = appendToPath(req.URL.Path, sessionID)
 		case PlacementQuery:
-			q := req.URL.Query()
-			q.Set(sessionKey, sessionID)
-			req.URL.RawQuery = q.Encode()
+			req.URL.RawQuery = appendQueryParam(req.URL.RawQuery, sessionKeyEsc, sessionID)
 		case PlacementHeader:
 			req.Header.Set(sessionKey, sessionID)
 		case PlacementCookie:
@@ -740,9 +815,7 @@ func (c *Config) ApplyMetaToRequest(req *http.Request, sessionID, seqStr string)
 		case PlacementPath:
 			req.URL.Path = appendToPath(req.URL.Path, seqStr)
 		case PlacementQuery:
-			q := req.URL.Query()
-			q.Set(seqKey, seqStr)
-			req.URL.RawQuery = q.Encode()
+			req.URL.RawQuery = appendQueryParam(req.URL.RawQuery, seqKeyEsc, seqStr)
 		case PlacementHeader:
 			req.Header.Set(seqKey, seqStr)
 		case PlacementCookie:
@@ -754,6 +827,22 @@ func (c *Config) ApplyMetaToRequest(req *http.Request, sessionID, seqStr string)
 var grpcContentType = []string{"application/grpc"}
 
 func (c *Config) paddingConfig(rawURL string, length int) XPaddingConfig {
+	if c.prepared {
+		return XPaddingConfig{
+			Length: length,
+			Placement: XPaddingPlacement{
+				Placement: c.paddingPlacement,
+				Key:       c.paddingKey,
+				Header:    c.paddingHeader,
+				RawURL:    rawURL,
+			},
+			Method: c.paddingMethod,
+		}
+	}
+	return c.resolvePaddingConfig(rawURL, length)
+}
+
+func (c *Config) resolvePaddingConfig(rawURL string, length int) XPaddingConfig {
 	cfg := XPaddingConfig{Length: length}
 	if c.XPaddingObfsMode {
 		placement := c.XPaddingPlacement

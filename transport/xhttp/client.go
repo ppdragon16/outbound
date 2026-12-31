@@ -48,14 +48,6 @@ type TransportOptions struct {
 	DialQUIC        DialQUICFunc
 }
 
-type h3TransportCloser struct {
-	*http3.Transport
-}
-
-func (h *h3TransportCloser) Close() error {
-	return h.Transport.Close()
-}
-
 type trackedConn struct {
 	net.Conn
 	onClose func()
@@ -139,16 +131,14 @@ func NewTransport(opts TransportOptions) http.RoundTripper {
 		} else if ka < 0 {
 			ka = 0
 		}
-		return &h3TransportCloser{
-			Transport: &http3.Transport{
-				QUICConfig: &quic.Config{
-					MaxIncomingStreams: -1,
-					KeepAlivePeriod:    ka,
-					MaxIdleTimeout:     ConnIdleTimeout,
-				},
-				Dial: func(ctx context.Context, _ string, _ *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
-					return opts.DialQUIC(ctx, cfg)
-				},
+		return &http3.Transport{
+			QUICConfig: &quic.Config{
+				MaxIncomingStreams: -1,
+				KeepAlivePeriod:    ka,
+				MaxIdleTimeout:     ConnIdleTimeout,
+			},
+			Dial: func(ctx context.Context, _ string, _ *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
+				return opts.DialQUIC(ctx, cfg)
 			},
 		}
 	}
@@ -207,25 +197,30 @@ type PacketUpWriter struct {
 	scMaxEachPostBytes int
 	scMinPostsInterval Range
 	sessionID          string
-	transport         http.RoundTripper
-	closeTransportOwn bool
-	sharedWG          *sync.WaitGroup
+	transport          http.RoundTripper
 
-	mu       sync.Mutex
-	cond     sync.Cond
-	sendMu   sync.Mutex
-	buf      []byte
-	sendBuf  []byte
-	timer    *time.Timer
-	timerGen uint64
-	lastPost time.Time
-	seq      uint64
-	flushing bool
-	closed   bool
-	flushErr error
+	needBodyTrace bool
+	tracedCtx     context.Context
+	wroteReq      atomic.Bool
+	staleInFlight bool
+	inflightWG    sync.WaitGroup
+
+	mu          sync.Mutex
+	cond        sync.Cond
+	sendMu      sync.Mutex
+	buf         []byte
+	sendBuf     []byte
+	timer       *time.Timer
+	timerArmed  bool
+	timerTarget time.Time
+	lastPost    time.Time
+	seq         uint64
+	flushing    bool
+	closed      bool
+	flushErr    error
 }
 
-func newPacketUpWriter(ctx context.Context, cancel context.CancelFunc, cfg *Config, maxPost int, interval Range, sessionID string, rt http.RoundTripper, ownTransport bool) *PacketUpWriter {
+func newPacketUpWriter(ctx context.Context, cancel context.CancelFunc, cfg *Config, maxPost int, interval Range, sessionID string, rt http.RoundTripper) *PacketUpWriter {
 	if maxPost < 1 {
 		maxPost = 1
 	}
@@ -237,9 +232,21 @@ func newPacketUpWriter(ctx context.Context, cancel context.CancelFunc, cfg *Conf
 		scMinPostsInterval: interval,
 		sessionID:          sessionID,
 		transport:          rt,
-		closeTransportOwn:  ownTransport,
 	}
 	w.cond.L = &w.mu
+	dp := cfg.uplinkPlacement
+	if !cfg.prepared {
+		dp = cfg.GetNormalizedUplinkDataPlacement()
+	}
+	if dp == PlacementBody || dp == PlacementAuto || dp == "" {
+		w.needBodyTrace = true
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) {
+				w.wroteReq.Store(true)
+			},
+		}
+		w.tracedCtx = httptrace.WithClientTrace(ctx, trace)
+	}
 	return w
 }
 
@@ -292,7 +299,7 @@ func (w *PacketUpWriter) Write(p []byte) (int, error) {
 					return len(p) - len(remaining), w.flushErr
 				}
 			}
-		} else if w.timer == nil {
+		} else if !w.timerArmed {
 			w.scheduleTimerLocked(w.nextPostDelayLocked(false))
 		}
 	}
@@ -315,27 +322,33 @@ func (w *PacketUpWriter) nextPostDelayLocked(full bool) time.Duration {
 }
 
 func (w *PacketUpWriter) scheduleTimerLocked(d time.Duration) {
-	if w.timer != nil {
+	if w.timerArmed {
 		return
 	}
 	if d < 0 {
 		d = 0
 	}
-	w.timerGen++
-	gen := w.timerGen
-	w.timer = time.AfterFunc(d, func() {
-		w.flushWithGen(gen)
-	})
+	w.timerTarget = time.Now().Add(d)
+	w.timerArmed = true
+	if w.timer == nil {
+		w.timer = time.AfterFunc(d, w.onFlushTimer)
+	} else {
+		w.timer.Reset(d)
+	}
 }
 
-func (w *PacketUpWriter) flushWithGen(gen uint64) {
+func (w *PacketUpWriter) onFlushTimer() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if gen != w.timerGen {
+	if !w.timerArmed || w.closed {
 		return
 	}
-	w.timer = nil
-	if w.flushErr != nil || w.closed || len(w.buf) == 0 || w.flushing {
+	if rem := time.Until(w.timerTarget); rem > 0 {
+		w.timer.Reset(rem)
+		return
+	}
+	w.timerArmed = false
+	if w.flushErr != nil || len(w.buf) == 0 || w.flushing {
 		w.cond.Broadcast()
 		return
 	}
@@ -345,10 +358,9 @@ func (w *PacketUpWriter) flushWithGen(gen uint64) {
 // flushLocked swaps buf with sendBuf, releases w.mu during RoundTrip, then
 // re-acquires w.mu and broadcasts to waiting Writers.
 func (w *PacketUpWriter) flushLocked() {
-	w.timerGen++
+	w.timerArmed = false
 	if w.timer != nil {
 		w.timer.Stop()
-		w.timer = nil
 	}
 	if len(w.buf) == 0 || w.flushErr != nil {
 		w.cond.Broadcast()
@@ -361,9 +373,11 @@ func (w *PacketUpWriter) flushLocked() {
 	w.seq++
 	w.flushing = true
 	w.lastPost = time.Now()
+	w.inflightWG.Add(1)
 	w.mu.Unlock()
 
-	recyclable, err := w.sendPacket(seq, payload)
+	recyclable, err := w.sendPacket(w.ctx, seq, payload)
+	w.inflightWG.Done()
 
 	w.mu.Lock()
 	if recyclable {
@@ -373,24 +387,42 @@ func (w *PacketUpWriter) flushLocked() {
 	if err != nil && w.flushErr == nil {
 		w.flushErr = err
 	}
-	if len(w.buf) > 0 && w.flushErr == nil && !w.closed && w.timer == nil {
+	if len(w.buf) > 0 && w.flushErr == nil && !w.closed && !w.timerArmed {
 		w.scheduleTimerLocked(w.nextPostDelayLocked(len(w.buf) >= w.scMaxEachPostBytes))
 	}
 	w.cond.Broadcast()
 }
 
-func (w *PacketUpWriter) sendPacket(seq uint64, data []byte) (bool, error) {
+func (w *PacketUpWriter) sendPacket(ctx context.Context, seq uint64, data []byte) (bool, error) {
 	w.sendMu.Lock()
 	defer w.sendMu.Unlock()
 
-	var wroteReq atomic.Bool
-	trace := &httptrace.ClientTrace{
-		WroteRequest: func(httptrace.WroteRequestInfo) {
-			wroteReq.Store(true)
-		},
+	reqCtx := ctx
+	var checkWrote func() bool
+	if w.needBodyTrace && ctx == w.ctx && !w.staleInFlight {
+		w.wroteReq.Store(false)
+		reqCtx = w.tracedCtx
+		checkWrote = func() bool {
+			ok := w.wroteReq.Load()
+			if !ok {
+				w.staleInFlight = true
+			}
+			return ok
+		}
+	} else if w.needBodyTrace {
+		var wroteReq atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) {
+				wroteReq.Store(true)
+			},
+		}
+		reqCtx = httptrace.WithClientTrace(ctx, trace)
+		checkWrote = wroteReq.Load
+	} else {
+		checkWrote = func() bool { return true }
 	}
-	reqCtx := httptrace.WithClientTrace(w.ctx, trace)
-	req, err := http.NewRequestWithContext(reqCtx, w.cfg.method, w.cfg.requestBaseURL(), nil)
+
+	req, err := w.cfg.newRequest(reqCtx, w.cfg.method, nil)
 	if err != nil {
 		return true, err
 	}
@@ -403,14 +435,14 @@ func (w *PacketUpWriter) sendPacket(seq uint64, data []byte) (bool, error) {
 
 	resp, err := w.transport.RoundTrip(req)
 	if err != nil {
-		return wroteReq.Load(), err
+		return checkWrote(), err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscardRespBytes))
 	if resp.StatusCode != http.StatusOK {
-		return wroteReq.Load(), fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
+		return checkWrote(), fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
 	}
-	return wroteReq.Load(), nil
+	return checkWrote(), nil
 }
 
 func (w *PacketUpWriter) Close() error {
@@ -420,10 +452,9 @@ func (w *PacketUpWriter) Close() error {
 		return nil
 	}
 	w.closed = true
-	w.timerGen++
+	w.timerArmed = false
 	if w.timer != nil {
 		w.timer.Stop()
-		w.timer = nil
 	}
 	pending := w.buf
 	w.buf = nil
@@ -432,53 +463,43 @@ func (w *PacketUpWriter) Close() error {
 
 	if (len(pending) > 0 || w.flushing) && alreadyErr == nil && w.ctx.Err() == nil {
 		deadline := time.Now().Add(time.Second)
-		stopWait := time.AfterFunc(time.Second, func() {
-			w.mu.Lock()
-			w.cond.Broadcast()
-			w.mu.Unlock()
-		})
-		for w.flushing && time.Now().Before(deadline) {
-			w.cond.Wait()
+		if w.flushing {
+			stopWait := time.AfterFunc(time.Second, func() {
+				w.mu.Lock()
+				w.cond.Broadcast()
+				w.mu.Unlock()
+			})
+			for w.flushing && time.Now().Before(deadline) {
+				w.cond.Wait()
+			}
+			stopWait.Stop()
 		}
-		stopWait.Stop()
 		inFlight := w.flushing
 		seq := w.seq
 		if len(pending) > 0 {
 			w.seq++
 		}
 		finalErr := w.flushErr
-		w.mu.Unlock()
-
-		// Only send pending when any prior flush finished cleanly so sequence
-		// numbers stay strictly ordered on the wire.
 		if len(pending) > 0 && !inFlight && finalErr == nil && w.ctx.Err() == nil {
 			rem := time.Until(deadline)
 			if rem > 0 {
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					_, _ = w.sendPacket(seq, pending)
-				}()
-				timer := time.NewTimer(rem)
-				select {
-				case <-done:
-					timer.Stop()
-				case <-timer.C:
-				}
+				w.inflightWG.Add(1)
+				w.mu.Unlock()
+				flushCtx, flushCancel := context.WithTimeout(w.ctx, rem)
+				_, _ = w.sendPacket(flushCtx, seq, pending)
+				flushCancel()
+				w.inflightWG.Done()
+			} else {
+				w.mu.Unlock()
 			}
+		} else {
+			w.mu.Unlock()
 		}
 	} else {
 		w.mu.Unlock()
 	}
 
 	w.cancel()
-	if w.closeTransportOwn {
-		if w.sharedWG != nil {
-			closeAfterWG(w.sharedWG, w.transport)
-		} else {
-			closeTransport(w.transport)
-		}
-	}
 	return nil
 }
 
@@ -661,7 +682,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		}
 	}()
 
-	req, err := http.NewRequestWithContext(sig.trace(reqCtx), c.cfg.method, c.cfg.requestBaseURL(), pr)
+	req, err := c.cfg.newRequest(sig.trace(reqCtx), c.cfg.method, pr)
 	if err != nil {
 		reqCancel()
 		_ = pr.Close()
@@ -735,7 +756,7 @@ func (c *Client) startDownload(ctx context.Context, downloadCfg *Config, downloa
 		}
 	}()
 
-	downloadReq, err := http.NewRequestWithContext(sig.trace(reqCtx), http.MethodGet, downloadCfg.requestBaseURL(), nil)
+	downloadReq, err := downloadCfg.newRequest(sig.trace(reqCtx), http.MethodGet, nil)
 	if err != nil {
 		reqCancel()
 		return nil, nil, nil, err
@@ -796,7 +817,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 
-	uploadReq, err := http.NewRequestWithContext(reqCtx, c.cfg.method, c.cfg.requestBaseURL(), pr)
+	uploadReq, err := c.cfg.newRequest(reqCtx, c.cfg.method, pr)
 	if err != nil {
 		reqCancel()
 		_ = pr.Close()
@@ -862,7 +883,6 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	}
 
 	writerCtx, writerCancel := context.WithCancel(reqCtx)
-	separateUploadRT := c.makeDownloadTransport != nil
 	writer := newPacketUpWriter(
 		writerCtx,
 		writerCancel,
@@ -871,18 +891,20 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		c.scMinPostsInterval,
 		sessionID,
 		uploadRT,
-		separateUploadRT,
 	)
-	if !separateUploadRT {
-		writer.closeTransportOwn = true
-		writer.sharedWG = &wg
-	}
 	conn.writer = writer
 	conn.reader = wrc
 	conn.onClose = func() {
 		writerCancel()
 		reqCancel()
-		closeAfterWG(&wg, downloadRT)
+		go func() {
+			wg.Wait()
+			writer.inflightWG.Wait()
+			closeTransport(uploadRT)
+			if _, shared := downloadRT.(onlyRoundTripper); !shared && downloadRT != nil {
+				closeTransport(downloadRT)
+			}
+		}()
 	}
 	return conn, nil
 }

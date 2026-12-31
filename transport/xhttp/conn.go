@@ -82,7 +82,6 @@ type Conn struct {
 	readDeadline     time.Time
 	writeDeadline    time.Time
 	deadlineTimer    *time.Timer
-	deadlineGen      uint64
 	readExceeded     atomic.Bool
 	writeExceeded    atomic.Bool
 	deadlineExceeded atomic.Bool
@@ -157,10 +156,8 @@ func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		c.deadlineMu.Lock()
-		c.deadlineGen++
 		if c.deadlineTimer != nil {
 			c.deadlineTimer.Stop()
-			c.deadlineTimer = nil
 		}
 		c.deadlineMu.Unlock()
 
@@ -241,16 +238,13 @@ func (c *Conn) setDirDeadline(t time.Time, isRead bool) error {
 }
 
 func (c *Conn) rearmDeadlineLocked() bool {
-	c.deadlineGen++
-	gen := c.deadlineGen
-	if c.deadlineTimer != nil {
-		c.deadlineTimer.Stop()
-		c.deadlineTimer = nil
-	}
 	now := time.Now()
 	readExpired := !c.readDeadline.IsZero() && !c.readDeadline.After(now)
 	writeExpired := !c.writeDeadline.IsZero() && !c.writeDeadline.After(now)
 	if readExpired || writeExpired {
+		if c.deadlineTimer != nil {
+			c.deadlineTimer.Stop()
+		}
 		c.readExceeded.Store(readExpired)
 		c.writeExceeded.Store(writeExpired)
 		c.deadlineExceeded.Store(true)
@@ -269,24 +263,49 @@ func (c *Conn) rearmDeadlineLocked() bool {
 		earliest = c.writeDeadline
 	}
 	if earliest.IsZero() {
+		if c.deadlineTimer != nil {
+			c.deadlineTimer.Stop()
+		}
 		return false
 	}
-	c.deadlineTimer = time.AfterFunc(time.Until(earliest), func() {
-		c.deadlineMu.Lock()
-		if c.deadlineGen != gen || c.closed.Load() || c.aborting {
-			c.deadlineMu.Unlock()
-			return
-		}
-		fireRead := !c.readDeadline.IsZero() && !c.readDeadline.After(earliest)
-		fireWrite := !c.writeDeadline.IsZero() && !c.writeDeadline.After(earliest)
-		c.readExceeded.Store(fireRead)
-		c.writeExceeded.Store(fireWrite)
-		c.deadlineExceeded.Store(fireRead || fireWrite)
-		c.aborting = true
-		c.deadlineMu.Unlock()
-		_ = c.Close()
-	})
+	d := earliest.Sub(now)
+	if c.deadlineTimer == nil {
+		c.deadlineTimer = time.AfterFunc(d, c.onDeadlineTimer)
+	} else {
+		c.deadlineTimer.Reset(d)
+	}
 	return false
+}
+
+func (c *Conn) onDeadlineTimer() {
+	c.deadlineMu.Lock()
+	if c.closed.Load() || c.aborting {
+		c.deadlineMu.Unlock()
+		return
+	}
+	now := time.Now()
+	fireRead := !c.readDeadline.IsZero() && !c.readDeadline.After(now)
+	fireWrite := !c.writeDeadline.IsZero() && !c.writeDeadline.After(now)
+	if !fireRead && !fireWrite {
+		var earliest time.Time
+		if !c.readDeadline.IsZero() {
+			earliest = c.readDeadline
+		}
+		if !c.writeDeadline.IsZero() && (earliest.IsZero() || c.writeDeadline.Before(earliest)) {
+			earliest = c.writeDeadline
+		}
+		if !earliest.IsZero() && c.deadlineTimer != nil {
+			c.deadlineTimer.Reset(earliest.Sub(now))
+		}
+		c.deadlineMu.Unlock()
+		return
+	}
+	c.readExceeded.Store(fireRead)
+	c.writeExceeded.Store(fireWrite)
+	c.deadlineExceeded.Store(true)
+	c.aborting = true
+	c.deadlineMu.Unlock()
+	_ = c.Close()
 }
 
 type timeoutError struct{}

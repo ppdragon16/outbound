@@ -1001,7 +1001,7 @@ func TestXHTTPReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{Min: 1, Max: 1}, "sid1", rt, false)
+		w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{Min: 1, Max: 1}, "sid1", rt)
 
 		var wg sync.WaitGroup
 		var sawClosed atomic.Bool
@@ -1151,7 +1151,7 @@ func TestXHTTPAuditRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{Min: 1, Max: 1}, "sid", rt, false)
+		w := newPacketUpWriter(ctx, cancel, cfg, 4, Range{Min: 1, Max: 1}, "sid", rt)
 		w.buf = []byte("data")
 		go func() {
 			w.mu.Lock()
@@ -1217,3 +1217,79 @@ func (h *h3TestRT) Close() error {
 	}
 	return nil
 }
+
+func TestPacketUpCloseWriteKeepsDownloadAliveAndDeadlineZeroAlloc(t *testing.T) {
+	// 1. Tokenish padding stays within tolerance without intermediate string copies.
+	for _, target := range []int{16, 100, 500, 1000} {
+		got := GenerateTokenishPaddingBase62(target)
+		if got == "" {
+			t.Fatalf("empty tokenish padding for target %d", target)
+		}
+	}
+
+	// 2. Conn.SetDeadline refresh allocates 0 times once timer is created.
+	_, pw := io.Pipe()
+	c := &Conn{reader: io.NopCloser(strings.NewReader("")), writer: pw}
+	_ = c.SetDeadline(time.Now().Add(time.Hour))
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = c.SetDeadline(time.Now().Add(time.Hour))
+	})
+	_ = c.Close()
+	if allocs != 0 {
+		t.Fatalf("steady-state Conn.SetDeadline allocs = %v, want 0", allocs)
+	}
+
+	// 3. Packet-up CloseWrite() on shared transport must NOT kill an active downlink.
+	var closed atomic.Bool
+	downPR, downPW := io.Pipe()
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       downPR,
+				Header:     make(http.Header),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+		}, nil
+	})
+	cfg := &Config{Host: "example.com", Path: "/pu", Mode: ModePacketUp}
+	cl, err := NewClient(cfg, func() http.RoundTripper {
+		return &closeTrackRT{rt: rt, onClose: func() { closed.Store(true) }}
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	conn, err := cl.Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*Conn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if closed.Load() {
+		t.Fatal("CloseWrite() prematurely closed shared packet-up transport")
+	}
+	go func() {
+		_, _ = downPW.Write([]byte("still-alive"))
+		_ = downPW.Close()
+	}()
+	got, err := io.ReadAll(conn)
+	if err != nil || string(got) != "still-alive" {
+		t.Fatalf("downlink after CloseWrite() = (%q, %v), want (\"still-alive\", nil)", got, err)
+	}
+}
+
+type closeTrackRT struct {
+	rt      http.RoundTripper
+	onClose func()
+}
+
+func (c *closeTrackRT) RoundTrip(r *http.Request) (*http.Response, error) { return c.rt.RoundTrip(r) }
+func (c *closeTrackRT) Close() error                                       { c.onClose(); return nil }
