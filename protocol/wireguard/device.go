@@ -814,11 +814,14 @@ func (d *Device) handleTransport(payload []byte, from netip.AddrPort) {
 	now := time.Now()
 	p.lastRecvData.Store(now.UnixNano())
 	p.dpdPending.Store(false)
-	// Receive-side rekey check (WireGuard §6.2): keep long-lived sessions fresh.
+	// Receive-side rekey check (WireGuard §6.2): keep long-lived sessions fresh
+	// without blocking recvLoop behind an in-flight retry or DNS lookup.
 	if kpAge := now.Sub(kp.created); (kp.isInitiator && kpAge >= rekeyAfterTime) ||
 		(!kp.isInitiator && kpAge >= rejectAfterTime-keepaliveTimeout-rekeyTimeout) {
 		p.needNewHandshake.Store(true)
-		p.sendHandshakeInitiation(false)
+		if last := p.sentLastHandshake.Load(); last == 0 || now.Sub(time.Unix(0, last)) >= rekeyTimeout {
+			go p.sendHandshakeInitiation(false)
+		}
 	}
 
 	if len(plaintext) == 0 {

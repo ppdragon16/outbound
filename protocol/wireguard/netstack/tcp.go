@@ -1815,8 +1815,10 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 			if len(c.ooo) > 0 && !c.readClosed {
 				c.drainOOOLocked()
 			}
+			finTransitioned := false
 			if c.finReceived && c.rcvNxt == c.finSeq && !c.peerClosed {
 				c.peerClosed = true
+				finTransitioned = true
 				c.rcvNxt++
 				c.pendingACK = true
 				c.delACKDue = now
@@ -1835,8 +1837,8 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 			minOpen := min(c.effMSS, tcpRecvBufMax/2)
 			reopenedZero := prevAcked == 0 && avail >= minOpen
 			bigIncrease := avail-int(prevAcked) >= max(2*c.effMSS, tcpRecvBufMax/4)
-			if (reopenedZero || bigIncrease || c.pendingACK && !c.delACKDue.IsZero() && !now.Before(c.delACKDue)) &&
-				c.state != tcpClosed && c.state != tcpTimeWait {
+			sendWin := c.state != tcpTimeWait && (reopenedZero || bigIncrease || (c.pendingACK && !c.delACKDue.IsZero() && !now.Before(c.delACKDue)))
+			if c.state != tcpClosed && (finTransitioned || sendWin) {
 				winUpdate = c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil)
 				c.rearmTimerLocked(now)
 			}

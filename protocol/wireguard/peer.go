@@ -564,12 +564,21 @@ func (p *Peer) onHandshakeTimeout() {
 	if p.handshakeAttempts >= maxTimerHandshakes {
 		p.handshakeAttempts = 0
 		p.handshakeGen++
+		gen := p.handshakeGen
 		p.timerMu.Unlock()
 		p.drainTxQueue()
-		p.hs.mu.Lock()
-		p.dev.indexTable.delete(p.hs.localIndex)
-		p.hs.clearLocked()
-		p.hs.mu.Unlock()
+		if p.initMu.TryLock() {
+			p.timerMu.Lock()
+			stillSame := !p.stopped && p.handshakeGen == gen
+			p.timerMu.Unlock()
+			if stillSame {
+				p.hs.mu.Lock()
+				p.dev.indexTable.delete(p.hs.localIndex)
+				p.hs.clearLocked()
+				p.hs.mu.Unlock()
+			}
+			p.initMu.Unlock()
+		}
 		return
 	}
 	gen := p.handshakeGen
@@ -589,11 +598,18 @@ func (p *Peer) sendHandshakeInitiationGen(isRetry bool, expectedGen uint64) {
 	if p.dev.ctx.Err() != nil {
 		return
 	}
+	now := time.Now()
+	if !isRetry {
+		last := p.sentLastHandshake.Load()
+		if last != 0 && now.Sub(time.Unix(0, last)) < rekeyTimeout {
+			return
+		}
+	}
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
 
-	now := time.Now()
 	if !isRetry {
+		now = time.Now()
 		last := p.sentLastHandshake.Load()
 		if last != 0 && now.Sub(time.Unix(0, last)) < rekeyTimeout {
 			return
