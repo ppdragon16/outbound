@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 
+	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
 	"golang.org/x/crypto/argon2"
 )
@@ -44,6 +46,7 @@ const (
 	UDPAddrIPv6       = 0x06
 
 	streamFlushThreshold = 64 << 10
+	maxRetainedReadBuf   = 4 << 10
 )
 
 var (
@@ -103,6 +106,8 @@ func ValidateV6PSK(psk []byte) error {
 type recordReader interface {
 	readRecord() ([]byte, error)
 	release()
+	releaseForReuse()
+	releaseLargeBuf()
 }
 
 type recordWriter interface {
@@ -110,7 +115,48 @@ type recordWriter interface {
 	writePacket(p []byte) error
 	writeZeroChunk() error
 	maxPacketPayload() int
-	release()
+}
+
+type baseReader struct {
+	upstream io.Reader
+	ar       *iout.AdaptiveReader
+	buf      []byte
+}
+
+func (b *baseReader) ensureAR() *iout.AdaptiveReader {
+	if b.ar == nil {
+		b.ar = iout.NewAdaptiveReader(b.upstream)
+	}
+	return b.ar
+}
+
+func (b *baseReader) initSaltAEAD(ar *iout.AdaptiveReader, psk []byte) (cipher.AEAD, error) {
+	var salt [SaltLen]byte
+	if _, err := io.ReadFull(ar, salt[:]); err != nil {
+		return nil, err
+	}
+	return deriveAEAD(psk, salt[:])
+}
+
+func (b *baseReader) release() {
+	if b.ar != nil {
+		b.ar.Release()
+		b.ar = nil
+	}
+	releasePooledBuf(&b.buf)
+}
+
+func (b *baseReader) releaseForReuse() {
+	releasePooledBuf(&b.buf)
+	if b.ar != nil && b.ar.ReleaseIfEmpty() {
+		b.ar = nil
+	}
+}
+
+func (b *baseReader) releaseLargeBuf() {
+	if cap(b.buf) > maxRetainedReadBuf {
+		releasePooledBuf(&b.buf)
+	}
 }
 
 func deriveAEAD(psk, salt []byte) (cipher.AEAD, error) {

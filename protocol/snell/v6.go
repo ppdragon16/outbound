@@ -8,26 +8,23 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 // --- unsafe-raw ---
 
 type v6RawReader struct {
-	upstream io.Reader
-	ar       *iout.AdaptiveReader
-	hdrBuf   [HeaderPlainLen]byte
-	buf      []byte
+	baseReader
+	hdrBuf [HeaderPlainLen]byte
 }
 
 func newV6RawReader(conn net.Conn) *v6RawReader {
-	return &v6RawReader{upstream: conn}
+	return &v6RawReader{baseReader: baseReader{upstream: conn}}
 }
 
 func (r *v6RawReader) readRecord() ([]byte, error) {
-	if r.ar == nil {
-		r.ar = iout.NewAdaptiveReader(r.upstream)
-	}
-	if _, err := io.ReadFull(r.ar, r.hdrBuf[:]); err != nil {
+	ar := r.ensureAR()
+	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
 		return nil, err
 	}
 	paddingLen, payloadLen, err := parseRecordHeader(r.hdrBuf[:], true)
@@ -41,30 +38,24 @@ func (r *v6RawReader) readRecord() ([]byte, error) {
 		return nil, errZeroChunk
 	}
 	payload := ensurePooledBuf(&r.buf, payloadLen)
-	if _, err := io.ReadFull(r.ar, payload); err != nil {
+	if _, err := io.ReadFull(ar, payload); err != nil {
 		return nil, err
 	}
 	return payload, nil
 }
 
-func (r *v6RawReader) release() {
-	if r.ar != nil {
-		r.ar.Release()
-		r.ar = nil
-	}
-	releasePooledBuf(&r.buf)
-}
-
 type v6RawWriter struct {
 	upstream io.Writer
-	buf      []byte
 }
 
 func (w *v6RawWriter) writeRecord(payload []byte) error {
 	if len(payload) > V6MaxPayload {
 		return errPayloadTooLarge
 	}
-	rec := ensurePooledBuf(&w.buf, HeaderPlainLen+len(payload))
+	totalLen := HeaderPlainLen + len(payload)
+	raw := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(raw)
+	rec := raw[:totalLen]
 	putRecordHeader(rec, 0, len(payload))
 	copy(rec[HeaderPlainLen:], payload)
 	_, err := iout.WriteFull(w.upstream, rec)
@@ -73,7 +64,7 @@ func (w *v6RawWriter) writeRecord(payload []byte) error {
 
 func (w *v6RawWriter) writeStream(p []byte) error {
 	if len(p) == 0 {
-		return w.writeRecord(nil)
+		return nil
 	}
 	for len(p) > 0 {
 		n := min(len(p), V6MaxPayload)
@@ -88,43 +79,34 @@ func (w *v6RawWriter) writeStream(p []byte) error {
 func (w *v6RawWriter) writePacket(p []byte) error { return w.writeRecord(p) }
 func (w *v6RawWriter) writeZeroChunk() error      { return w.writeRecord(nil) }
 func (w *v6RawWriter) maxPacketPayload() int      { return V6MaxPayload }
-func (w *v6RawWriter) release()                   { releasePooledBuf(&w.buf) }
 
 // --- unshaped ---
 
 type v6UnshapedReader struct {
-	upstream io.Reader
-	ar       *iout.AdaptiveReader
-	psk      []byte
-	aead     cipher.AEAD
-	nonce    [NonceLen]byte
-	saltBuf  [SaltLen]byte
-	hdrBuf   [HeaderCipherLen]byte
-	buf      []byte
+	baseReader
+	psk    []byte
+	aead   cipher.AEAD
+	nonce  [NonceLen]byte
+	hdrBuf [HeaderCipherLen]byte
 }
 
 func newV6UnshapedReader(conn net.Conn, psk []byte) *v6UnshapedReader {
 	return &v6UnshapedReader{
-		upstream: conn,
-		psk:      psk,
+		baseReader: baseReader{upstream: conn},
+		psk:        psk,
 	}
 }
 
 func (r *v6UnshapedReader) readRecord() ([]byte, error) {
+	ar := r.ensureAR()
 	if r.aead == nil {
-		if r.ar == nil {
-			r.ar = iout.NewAdaptiveReader(r.upstream)
-		}
-		if _, err := io.ReadFull(r.ar, r.saltBuf[:]); err != nil {
-			return nil, err
-		}
-		aead, err := deriveAEAD(r.psk, r.saltBuf[:])
+		aead, err := r.initSaltAEAD(ar, r.psk)
 		if err != nil {
 			return nil, err
 		}
 		r.aead = aead
 	}
-	if _, err := io.ReadFull(r.ar, r.hdrBuf[:]); err != nil {
+	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
 		return nil, err
 	}
 	hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
@@ -143,7 +125,7 @@ func (r *v6UnshapedReader) readRecord() ([]byte, error) {
 		return nil, errZeroChunk
 	}
 	body := ensurePooledBuf(&r.buf, payloadLen+AEADTagLen)
-	if _, err := io.ReadFull(r.ar, body); err != nil {
+	if _, err := io.ReadFull(ar, body); err != nil {
 		return nil, err
 	}
 	payload, err := r.aead.Open(body[:0], r.nonce[:], body, nil)
@@ -154,14 +136,6 @@ func (r *v6UnshapedReader) readRecord() ([]byte, error) {
 	return payload, nil
 }
 
-func (r *v6UnshapedReader) release() {
-	if r.ar != nil {
-		r.ar.Release()
-		r.ar = nil
-	}
-	releasePooledBuf(&r.buf)
-}
-
 type v6UnshapedWriter struct {
 	upstream io.Writer
 	psk      []byte
@@ -169,7 +143,6 @@ type v6UnshapedWriter struct {
 	nonce    [NonceLen]byte
 	salt     [SaltLen]byte
 	saltSent bool
-	buf      []byte
 }
 
 func newV6UnshapedWriter(conn net.Conn, psk []byte) *v6UnshapedWriter {
@@ -219,8 +192,7 @@ func (w *v6UnshapedWriter) encodeRecord(dst, payload []byte) {
 	off += HeaderCipherLen
 	if len(payload) > 0 {
 		region := dst[off : off+len(payload)+AEADTagLen]
-		copy(region, payload)
-		w.aead.Seal(region[:0], w.nonce[:], region[:len(payload)], nil)
+		w.aead.Seal(region[:0], w.nonce[:], payload, nil)
 		incrementNonce(&w.nonce)
 	}
 }
@@ -232,7 +204,10 @@ func (w *v6UnshapedWriter) writeOne(payload []byte) error {
 	if err := w.initWriter(); err != nil {
 		return err
 	}
-	out := ensurePooledBuf(&w.buf, w.recordSize(len(payload)))
+	totalLen := w.recordSize(len(payload))
+	raw := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(raw)
+	out := raw[:totalLen]
 	w.encodeRecord(out, payload)
 	_, err := iout.WriteFull(w.upstream, out)
 	return err
@@ -240,7 +215,7 @@ func (w *v6UnshapedWriter) writeOne(payload []byte) error {
 
 func (w *v6UnshapedWriter) writeStream(p []byte) error {
 	if len(p) == 0 {
-		return w.writeOne(nil)
+		return nil
 	}
 	if err := w.initWriter(); err != nil {
 		return err
@@ -262,7 +237,8 @@ func (w *v6UnshapedWriter) writeStream(p []byte) error {
 			batchBytes += n
 			rem = rem[n:]
 		}
-		out := ensurePooledBuf(&w.buf, total)
+		raw := pool.GetBuffer(total)
+		out := raw[:total]
 		off := 0
 		chunk := p[:batchBytes]
 		for len(chunk) > 0 {
@@ -272,7 +248,9 @@ func (w *v6UnshapedWriter) writeStream(p []byte) error {
 			off += sz
 			chunk = chunk[n:]
 		}
-		if _, err := iout.WriteFull(w.upstream, out); err != nil {
+		_, err := iout.WriteFull(w.upstream, out)
+		pool.PutBuffer(raw)
+		if err != nil {
 			return err
 		}
 		p = p[batchBytes:]
@@ -283,37 +261,32 @@ func (w *v6UnshapedWriter) writeStream(p []byte) error {
 func (w *v6UnshapedWriter) writePacket(p []byte) error { return w.writeOne(p) }
 func (w *v6UnshapedWriter) writeZeroChunk() error      { return w.writeOne(nil) }
 func (w *v6UnshapedWriter) maxPacketPayload() int      { return V6MaxPayload }
-func (w *v6UnshapedWriter) release()                   { releasePooledBuf(&w.buf) }
 
 // --- default (shaped) ---
 
 type v6ShapedReader struct {
-	upstream io.Reader
-	ar       *iout.AdaptiveReader
-	psk      []byte
-	profile  *v6Profile
-	aead     cipher.AEAD
-	nonce    [NonceLen]byte
-	seq      uint32
-	headBuf  [v6MaxSaltBlockLen + HeaderCipherLen]byte // reused for saltBlock (<=144B) and prefix+hdr (<=151B)
-	buf      []byte
+	baseReader
+	psk     []byte
+	profile *v6Profile
+	aead    cipher.AEAD
+	nonce   [NonceLen]byte
+	seq     uint32
+	headBuf [v6MaxSaltBlockLen + HeaderCipherLen]byte // reused for saltBlock (<=144B) and prefix+hdr (<=151B)
 }
 
 func newV6ShapedReader(conn net.Conn, psk []byte, profile *v6Profile) *v6ShapedReader {
 	return &v6ShapedReader{
-		upstream: conn,
-		psk:      psk,
-		profile:  profile,
+		baseReader: baseReader{upstream: conn},
+		psk:        psk,
+		profile:    profile,
 	}
 }
 
 func (r *v6ShapedReader) readRecord() ([]byte, error) {
+	ar := r.ensureAR()
 	if r.aead == nil {
-		if r.ar == nil {
-			r.ar = iout.NewAdaptiveReader(r.upstream)
-		}
 		block := r.headBuf[:r.profile.saltBlockLen]
-		if _, err := io.ReadFull(r.ar, block); err != nil {
+		if _, err := io.ReadFull(ar, block); err != nil {
 			return nil, err
 		}
 		salt := r.profile.extractSalt(block)
@@ -325,7 +298,7 @@ func (r *v6ShapedReader) readRecord() ([]byte, error) {
 	}
 	prefixLen := r.profile.recordPrefixLen(r.seq)
 	head := r.headBuf[:prefixLen+HeaderCipherLen]
-	if _, err := io.ReadFull(r.ar, head); err != nil {
+	if _, err := io.ReadFull(ar, head); err != nil {
 		return nil, err
 	}
 	prefix := head[:prefixLen]
@@ -344,16 +317,18 @@ func (r *v6ShapedReader) readRecord() ([]byte, error) {
 	r.seq++
 
 	if payloadLen == 0 {
-		if paddingLen > 0 {
-			discard := ensurePooledBuf(&r.buf, paddingLen)
-			if _, err := io.ReadFull(r.ar, discard); err != nil {
+		var discard [512]byte
+		for rem := paddingLen; rem > 0; {
+			n := min(rem, len(discard))
+			if _, err := io.ReadFull(ar, discard[:n]); err != nil {
 				return nil, err
 			}
+			rem -= n
 		}
 		return nil, errZeroChunk
 	}
 	body := ensurePooledBuf(&r.buf, paddingLen+payloadLen+AEADTagLen)
-	if _, err := io.ReadFull(r.ar, body); err != nil {
+	if _, err := io.ReadFull(ar, body); err != nil {
 		return nil, err
 	}
 	padding := body[:paddingLen]
@@ -367,14 +342,6 @@ func (r *v6ShapedReader) readRecord() ([]byte, error) {
 	return payload, nil
 }
 
-func (r *v6ShapedReader) release() {
-	if r.ar != nil {
-		r.ar.Release()
-		r.ar = nil
-	}
-	releasePooledBuf(&r.buf)
-}
-
 type v6ShapedWriter struct {
 	upstream      io.Writer
 	psk           []byte
@@ -386,7 +353,6 @@ type v6ShapedWriter struct {
 	seq           uint32
 	chunkSize     int
 	lastWriteUnix int64
-	buf           []byte
 }
 
 func newV6ShapedWriter(conn net.Conn, psk []byte, profile *v6Profile) *v6ShapedWriter {
@@ -472,8 +438,7 @@ func (w *v6ShapedWriter) encodePlannedRecord(rec, payload []byte, saltBlockLen, 
 
 	if len(payload) > 0 {
 		region := rec[off : off+payloadCipherLen]
-		copy(region, payload)
-		w.aead.Seal(region[:0], w.nonce[:], region[:len(payload)], padding)
+		w.aead.Seal(region[:0], w.nonce[:], payload, padding)
 		incrementNonce(&w.nonce)
 		w.profile.mixPaddingPayload(w.seq, padding, region)
 	}
@@ -489,7 +454,10 @@ func (w *v6ShapedWriter) writeSingle(payload []byte) error {
 	}
 	w.payloadLimitFor(time.Now().Unix())
 	sb, px, pd, pc := w.planRecord(w.seq, w.saltSent, len(payload))
-	rec := ensurePooledBuf(&w.buf, sb+px+HeaderCipherLen+pd+pc)
+	totalLen := sb + px + HeaderCipherLen + pd + pc
+	raw := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(raw)
+	rec := raw[:totalLen]
 	w.encodePlannedRecord(rec, payload, sb, px, pd, pc)
 	_, err := iout.WriteFull(w.upstream, rec)
 	return err
@@ -497,7 +465,7 @@ func (w *v6ShapedWriter) writeSingle(payload []byte) error {
 
 func (w *v6ShapedWriter) writeStream(p []byte) error {
 	if len(p) == 0 {
-		return w.writeZeroChunk()
+		return nil
 	}
 	if err := w.initWriter(); err != nil {
 		return err
@@ -531,16 +499,20 @@ func (w *v6ShapedWriter) writeStream(p []byte) error {
 			simLast = nowUnix
 			rem = rem[n:]
 		}
-		out := ensurePooledBuf(&w.buf, total)
+		raw := pool.GetBuffer(total)
+		out := raw[:total]
 		off := 0
 		for _, pl := range plans {
-			w.payloadLimitFor(nowUnix)
 			recLen := pl.sb + pl.px + HeaderCipherLen + pl.pd + pl.pc
 			w.encodePlannedRecord(out[off:off+recLen], p[:pl.payloadLen], pl.sb, pl.px, pl.pd, pl.pc)
 			off += recLen
 			p = p[pl.payloadLen:]
 		}
-		if _, err := iout.WriteFull(w.upstream, out); err != nil {
+		w.chunkSize = simChunk
+		w.lastWriteUnix = simLast
+		_, err := iout.WriteFull(w.upstream, out)
+		pool.PutBuffer(raw)
+		if err != nil {
 			return err
 		}
 	}
@@ -550,4 +522,3 @@ func (w *v6ShapedWriter) writeStream(p []byte) error {
 func (w *v6ShapedWriter) writePacket(p []byte) error { return w.writeSingle(p) }
 func (w *v6ShapedWriter) writeZeroChunk() error      { return w.writeSingle(nil) }
 func (w *v6ShapedWriter) maxPacketPayload() int      { return V6MaxPayload }
-func (w *v6ShapedWriter) release()                   { releasePooledBuf(&w.buf) }

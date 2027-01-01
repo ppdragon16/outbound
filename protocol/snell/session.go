@@ -70,10 +70,6 @@ func (s *snellSession) close() error {
 		s.r.release()
 		s.rMu.Unlock()
 	}
-	if s.wMu.TryLock() {
-		s.w.release()
-		s.wMu.Unlock()
-	}
 	return err
 }
 
@@ -87,6 +83,7 @@ func (s *snellSession) resetForReuse() error {
 	s.rMu.Lock()
 	s.replyRead = false
 	s.rBuf = nil
+	s.r.releaseForReuse()
 	s.rMu.Unlock()
 	return nil
 }
@@ -121,39 +118,6 @@ func (s *snellSession) unlockRead() {
 	}
 }
 
-// lockWrite acquires wMu unless the session is already closed. Callers must
-// always pair a true return with unlockWrite(extraRelease).
-func (s *snellSession) lockWrite() bool {
-	if s.closed.Load() {
-		return false
-	}
-	s.wMu.Lock()
-	if s.closed.Load() {
-		s.w.release()
-		s.wMu.Unlock()
-		return false
-	}
-	return true
-}
-
-func (s *snellSession) unlockWrite(extra *[]byte) {
-	if s.closed.Load() {
-		if extra != nil {
-			releasePooledBuf(extra)
-		}
-		s.w.release()
-	}
-	s.wMu.Unlock()
-	if s.closed.Load() {
-		s.wMu.Lock()
-		if extra != nil {
-			releasePooledBuf(extra)
-		}
-		s.w.release()
-		s.wMu.Unlock()
-	}
-}
-
 func (s *snellSession) writeConnectRequest(cmd byte, userKey []byte, host string, port uint16) error {
 	var buf [3 + MaxClientIDLen + 1 + 255 + 2]byte
 	off := 0
@@ -180,18 +144,29 @@ func (s *snellSession) writeUDPRequest(userKey []byte) error {
 }
 
 func (s *snellSession) writeStream(p []byte) error {
-	if !s.lockWrite() {
+	s.wMu.Lock()
+	defer s.wMu.Unlock()
+	if s.closed.Load() {
 		return net.ErrClosed
 	}
-	defer s.unlockWrite(nil)
 	return s.w.writeStream(p)
 }
 
-func (s *snellSession) writeZeroChunk() error {
-	if !s.lockWrite() {
+func (s *snellSession) writePacket(p []byte) error {
+	s.wMu.Lock()
+	defer s.wMu.Unlock()
+	if s.closed.Load() {
 		return net.ErrClosed
 	}
-	defer s.unlockWrite(nil)
+	return s.w.writePacket(p)
+}
+
+func (s *snellSession) writeZeroChunk() error {
+	s.wMu.Lock()
+	defer s.wMu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
 	return s.w.writeZeroChunk()
 }
 
@@ -285,6 +260,10 @@ func (s *snellSession) readStream(b []byte) (n int, err error) {
 	}
 	n = copy(b, s.rBuf)
 	s.rBuf = s.rBuf[n:]
+	if len(s.rBuf) == 0 {
+		s.rBuf = nil
+		s.r.releaseLargeBuf()
+	}
 	return n, nil
 }
 

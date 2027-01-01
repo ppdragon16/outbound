@@ -72,7 +72,6 @@ func newServerCodec(conn net.Conn, version int, psk []byte, mode V6Mode) *server
 
 func (sc *serverCodec) release() {
 	sc.r.release()
-	sc.w.release()
 }
 
 func (sc *serverCodec) readByte() (byte, error) {

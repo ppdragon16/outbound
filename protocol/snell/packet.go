@@ -9,13 +9,15 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/daeuniverse/outbound/pool"
 )
 
 // packetConn adapts a Snell UDP-over-TCP session to net.PacketConn with
-// AddrPort fast paths matching netproxy.BindPacketConn.
+// AddrPort fast paths matching netproxy.BindPacketConn. Outbound frames use
+// pooled buffers because passing a stack slice through recordWriter escapes.
 type packetConn struct {
 	s         *snellSession
-	wBuf      []byte
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -40,12 +42,9 @@ func (c *packetConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 		return 0, errPayloadTooLarge
 	}
 
-	if !c.s.lockWrite() {
-		return 0, net.ErrClosed
-	}
-	defer c.s.unlockWrite(&c.wBuf)
-
-	pkt := ensurePooledBuf(&c.wBuf, totalLen)
+	pooled := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(pooled)
+	pkt := pooled[:totalLen]
 	pkt[0] = UDPCommandForward
 	pkt[1] = 0x00
 	if addr.Is4() {
@@ -60,7 +59,7 @@ func (c *packetConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 		binary.BigEndian.PutUint16(pkt[19:21], ap.Port())
 	}
 	copy(pkt[hdrLen:], b)
-	if err := c.s.w.writePacket(pkt); err != nil {
+	if err := c.s.writePacket(pkt); err != nil {
 		return 0, err
 	}
 	return len(b), nil
@@ -96,18 +95,15 @@ func (c *packetConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		return 0, errPayloadTooLarge
 	}
 
-	if !c.s.lockWrite() {
-		return 0, net.ErrClosed
-	}
-	defer c.s.unlockWrite(&c.wBuf)
-
-	pkt := ensurePooledBuf(&c.wBuf, totalLen)
+	pooled := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(pooled)
+	pkt := pooled[:totalLen]
 	pkt[0] = UDPCommandForward
 	pkt[1] = byte(len(host))
 	copy(pkt[2:], host)
 	binary.BigEndian.PutUint16(pkt[2+len(host):hdrLen], uint16(p))
 	copy(pkt[hdrLen:], b)
-	if err := c.s.w.writePacket(pkt); err != nil {
+	if err := c.s.writePacket(pkt); err != nil {
 		return 0, err
 	}
 	return len(b), nil
@@ -145,6 +141,7 @@ func (c *packetConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 			copy(ip4[:], rec[1:5])
 			port := binary.BigEndian.Uint16(rec[5:7])
 			n := copy(b, rec[7:])
+			c.s.r.releaseLargeBuf()
 			return n, netip.AddrPortFrom(netip.AddrFrom4(ip4), port), nil
 		case UDPAddrIPv6:
 			if len(rec) < 1+net.IPv6len+2 {
@@ -154,6 +151,7 @@ func (c *packetConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 			copy(ip16[:], rec[1:17])
 			port := binary.BigEndian.Uint16(rec[17:19])
 			n := copy(b, rec[19:])
+			c.s.r.releaseLargeBuf()
 			return n, netip.AddrPortFrom(netip.AddrFrom16(ip16).Unmap(), port), nil
 		default:
 			// Match Surge / sing-snell: silently ignore UDP responses with unknown atyp.
@@ -173,10 +171,6 @@ func (c *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 func (c *packetConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closeErr = c.s.close()
-		if c.s.wMu.TryLock() {
-			releasePooledBuf(&c.wBuf)
-			c.s.wMu.Unlock()
-		}
 	})
 	return c.closeErr
 }

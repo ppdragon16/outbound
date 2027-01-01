@@ -583,13 +583,7 @@ func (p *v6Profile) mixPaddingPayload(seq uint32, padding, payloadCipher []byte)
 }
 
 func (p *v6Profile) mixFixedStride(round uint32, padding, payloadCipher []byte, n int) {
-	stride := max(p.mixStride+int(round%3), 1)
-	if stride == 1 {
-		for i := range n {
-			padding[i], payloadCipher[i] = payloadCipher[i], padding[i]
-		}
-		return
-	}
+	stride := max(p.mixStride+int(round%3), 2)
 	for off := p.mixOffsetBase % stride; off < n; off += stride {
 		padding[off], payloadCipher[off] = payloadCipher[off], padding[off]
 	}
@@ -605,14 +599,8 @@ func (p *v6Profile) mixAlternatingBlock(round uint32, padding, payloadCipher []b
 }
 
 func (p *v6Profile) mixPRFStride(seq, round uint32, padding, payloadCipher []byte, n int) {
-	stride := max(p.mixStride+int(round%3), 1)
+	stride := max(p.mixStride+int(round%3), 2)
 	off := int((uint64(p.namespaces.prf32(v6LabelMixOffset, seq, round)) + uint64(p.mixOffsetBase)) % uint64(stride))
-	if stride == 1 {
-		for i := range n {
-			padding[i], payloadCipher[i] = payloadCipher[i], padding[i]
-		}
-		return
-	}
 	for ; off < n; off += stride {
 		padding[off], payloadCipher[off] = payloadCipher[off], padding[off]
 	}

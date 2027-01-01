@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/iout"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
@@ -25,45 +26,30 @@ const (
 )
 
 type v4RecordReader struct {
-	upstream io.Reader
-	ar       *iout.AdaptiveReader
-	psk      []byte
-	aead     cipher.AEAD
-	nonce    [NonceLen]byte
-	saltBuf  [SaltLen]byte
-	hdrBuf   [HeaderCipherLen]byte
-	buf      []byte
+	baseReader
+	psk    []byte
+	aead   cipher.AEAD
+	nonce  [NonceLen]byte
+	hdrBuf [HeaderCipherLen]byte
 }
 
 func newV4RecordReader(conn net.Conn, psk []byte) *v4RecordReader {
 	return &v4RecordReader{
-		upstream: conn,
-		psk:      psk,
+		baseReader: baseReader{upstream: conn},
+		psk:        psk,
 	}
-}
-
-func (r *v4RecordReader) initReader() error {
-	if r.ar == nil {
-		r.ar = iout.NewAdaptiveReader(r.upstream)
-	}
-	if _, err := io.ReadFull(r.ar, r.saltBuf[:]); err != nil {
-		return err
-	}
-	aead, err := deriveAEAD(r.psk, r.saltBuf[:])
-	if err != nil {
-		return err
-	}
-	r.aead = aead
-	return nil
 }
 
 func (r *v4RecordReader) readRecord() ([]byte, error) {
+	ar := r.ensureAR()
 	if r.aead == nil {
-		if err := r.initReader(); err != nil {
+		aead, err := r.initSaltAEAD(ar, r.psk)
+		if err != nil {
 			return nil, err
 		}
+		r.aead = aead
 	}
-	if _, err := io.ReadFull(r.ar, r.hdrBuf[:]); err != nil {
+	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
 		return nil, err
 	}
 	hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
@@ -87,7 +73,7 @@ func (r *v4RecordReader) readRecord() ([]byte, error) {
 
 	cipherLen := payloadLen + AEADTagLen
 	frame := ensurePooledBuf(&r.buf, paddingLen+cipherLen)
-	if _, err := io.ReadFull(r.ar, frame); err != nil {
+	if _, err := io.ReadFull(ar, frame); err != nil {
 		return nil, err
 	}
 	padding := frame[:paddingLen]
@@ -103,14 +89,6 @@ func (r *v4RecordReader) readRecord() ([]byte, error) {
 	return payload, nil
 }
 
-func (r *v4RecordReader) release() {
-	if r.ar != nil {
-		r.ar.Release()
-		r.ar = nil
-	}
-	releasePooledBuf(&r.buf)
-}
-
 type v4RecordWriter struct {
 	upstream          io.Writer
 	psk               []byte
@@ -121,7 +99,6 @@ type v4RecordWriter struct {
 	initialPaddingLen uint16
 	payloadLimit      int
 	lastWriteUnix     int64
-	buf               []byte
 }
 
 func newV4RecordWriter(conn net.Conn, psk []byte) *v4RecordWriter {
@@ -151,25 +128,27 @@ func (w *v4RecordWriter) initWriter() error {
 	return nil
 }
 
-func (w *v4RecordWriter) payloadLimitFor(nowUnix int64) int {
-	if !w.saltSent {
-		return v4FrameSize - v4FirstOverhead - int(w.initialPaddingLen)
+func nextV4PayloadLimit(saltSent bool, initialPaddingLen uint16, payloadLimit int, lastWriteUnix, nowUnix int64) (limit, nextLimit int) {
+	if !saltSent {
+		limit = v4FrameSize - v4FirstOverhead - int(initialPaddingLen)
+	} else if lastWriteUnix != 0 && nowUnix-lastWriteUnix < v4IdleResetSec && payloadLimit > 0 {
+		limit = payloadLimit
+	} else {
+		limit = v4FrameSize - v4ResetOverhead
 	}
-	if w.lastWriteUnix != 0 && nowUnix-w.lastWriteUnix < v4IdleResetSec {
-		if w.payloadLimit > 0 {
-			return w.payloadLimit
-		}
-	}
-	return v4FrameSize - v4ResetOverhead
+	nextLimit = min(limit+v4FrameSize-v4ResetOverhead, V4MaxPayload)
+	return limit, nextLimit
 }
 
-func (w *v4RecordWriter) advancePayloadLimit(limit int, nowUnix int64) {
-	w.lastWriteUnix = nowUnix
-	if limit <= V4MaxPayload-1 {
-		w.payloadLimit = min(limit+v4FrameSize-v4ResetOverhead, V4MaxPayload)
-	} else {
-		w.payloadLimit = V4MaxPayload
+func v4FrameLen(saltSent bool, payloadLen, paddingLen int) int {
+	n := HeaderCipherLen + paddingLen
+	if !saltSent {
+		n += SaltLen
 	}
+	if payloadLen > 0 {
+		n += payloadLen + AEADTagLen
+	}
+	return n
 }
 
 func (w *v4RecordWriter) nextPaddingLen(payloadLen int) int {
@@ -179,28 +158,12 @@ func (w *v4RecordWriter) nextPaddingLen(payloadLen int) int {
 	return int(w.initialPaddingLen)
 }
 
-func (w *v4RecordWriter) writeFrame(payload []byte, paddingLen int) error {
-	if len(payload) > V4MaxPayload || paddingLen > V4MaxPayload {
-		return errPayloadTooLarge
-	}
-	if len(payload) == 0 && paddingLen != 0 {
-		return errUnexpectedPad
-	}
-	saltLen := 0
-	if !w.saltSent {
-		saltLen = SaltLen
-	}
-	payloadCipherLen := 0
-	if len(payload) > 0 {
-		payloadCipherLen = len(payload) + AEADTagLen
-	}
-	totalLen := saltLen + HeaderCipherLen + paddingLen + payloadCipherLen
-	frame := ensurePooledBuf(&w.buf, totalLen)
+func (w *v4RecordWriter) encodeFrame(frame, payload []byte, paddingLen int) error {
 	off := 0
-	if saltLen > 0 {
+	if !w.saltSent {
 		copy(frame[off:], w.salt[:])
 		w.saltSent = true
-		off += saltLen
+		off += SaltLen
 	}
 	hdr := frame[off : off+HeaderCipherLen]
 	putRecordHeader(hdr, paddingLen, len(payload))
@@ -212,9 +175,8 @@ func (w *v4RecordWriter) writeFrame(payload []byte, paddingLen int) error {
 	off += paddingLen
 
 	if len(payload) > 0 {
-		region := frame[off : off+payloadCipherLen]
-		copy(region, payload)
-		w.aead.Seal(region[:0], w.nonce[:], region[:len(payload)], nil)
+		region := frame[off : off+len(payload)+AEADTagLen]
+		w.aead.Seal(region[:0], w.nonce[:], payload, nil)
 		incrementNonce(&w.nonce)
 		if paddingLen > 0 {
 			if err := fillV4Padding(padding, region); err != nil {
@@ -223,26 +185,84 @@ func (w *v4RecordWriter) writeFrame(payload []byte, paddingLen int) error {
 			swapV4Padding(padding, region)
 		}
 	}
+	return nil
+}
+
+func (w *v4RecordWriter) writeFrame(payload []byte, paddingLen int) error {
+	if len(payload) > V4MaxPayload || paddingLen > V4MaxPayload {
+		return errPayloadTooLarge
+	}
+	if len(payload) == 0 && paddingLen != 0 {
+		return errUnexpectedPad
+	}
+	totalLen := v4FrameLen(w.saltSent, len(payload), paddingLen)
+	raw := pool.GetBuffer(totalLen)
+	defer pool.PutBuffer(raw)
+	frame := raw[:totalLen]
+	if err := w.encodeFrame(frame, payload, paddingLen); err != nil {
+		return err
+	}
 	_, err := iout.WriteFull(w.upstream, frame)
 	return err
 }
 
 func (w *v4RecordWriter) writeStream(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
 	if err := w.initWriter(); err != nil {
 		return err
 	}
-	if len(p) == 0 {
-		return w.writeZeroChunkLocked()
+	type v4Plan struct {
+		payloadLen int
+		paddingLen int
+		totalLen   int
 	}
 	nowUnix := time.Now().Unix()
-	limit := w.payloadLimitFor(nowUnix)
-	w.advancePayloadLimit(limit, nowUnix)
+	var stackPlans [16]v4Plan
 	for len(p) > 0 {
-		n := min(len(p), limit)
-		if err := w.writeFrame(p[:n], w.nextPaddingLen(n)); err != nil {
+		plans := stackPlans[:0]
+		total := 0
+		simSaltSent := w.saltSent
+		simLimit := w.payloadLimit
+		simLast := w.lastWriteUnix
+		rem := p
+		for len(rem) > 0 {
+			limit, nextLimit := nextV4PayloadLimit(simSaltSent, w.initialPaddingLen, simLimit, simLast, nowUnix)
+			n := min(len(rem), limit)
+			padLen := 0
+			if !simSaltSent && n > 0 {
+				padLen = int(w.initialPaddingLen)
+			}
+			frameLen := v4FrameLen(simSaltSent, n, padLen)
+			if len(plans) > 0 && (total+frameLen > streamFlushThreshold || len(plans) == len(stackPlans)) {
+				break
+			}
+			plans = append(plans, v4Plan{payloadLen: n, paddingLen: padLen, totalLen: frameLen})
+			total += frameLen
+			simSaltSent = true
+			simLimit = nextLimit
+			simLast = nowUnix
+			rem = rem[n:]
+		}
+		raw := pool.GetBuffer(total)
+		out := raw[:total]
+		off := 0
+		for _, pl := range plans {
+			if err := w.encodeFrame(out[off:off+pl.totalLen], p[:pl.payloadLen], pl.paddingLen); err != nil {
+				pool.PutBuffer(raw)
+				return err
+			}
+			off += pl.totalLen
+			p = p[pl.payloadLen:]
+		}
+		w.payloadLimit = simLimit
+		w.lastWriteUnix = simLast
+		_, err := iout.WriteFull(w.upstream, out)
+		pool.PutBuffer(raw)
+		if err != nil {
 			return err
 		}
-		p = p[n:]
 	}
 	return nil
 }
@@ -259,8 +279,9 @@ func (w *v4RecordWriter) writePacket(p []byte) error {
 
 func (w *v4RecordWriter) writeZeroChunkLocked() error {
 	nowUnix := time.Now().Unix()
-	limit := w.payloadLimitFor(nowUnix)
-	w.advancePayloadLimit(limit, nowUnix)
+	_, nextLimit := nextV4PayloadLimit(w.saltSent, w.initialPaddingLen, w.payloadLimit, w.lastWriteUnix, nowUnix)
+	w.payloadLimit = nextLimit
+	w.lastWriteUnix = nowUnix
 	return w.writeFrame(nil, 0)
 }
 
@@ -272,10 +293,6 @@ func (w *v4RecordWriter) writeZeroChunk() error {
 }
 
 func (w *v4RecordWriter) maxPacketPayload() int { return V4MaxPayload }
-
-func (w *v4RecordWriter) release() {
-	releasePooledBuf(&w.buf)
-}
 
 func swapV4Padding(padding, payloadCipher []byte) {
 	limit := min(len(padding), len(payloadCipher))
