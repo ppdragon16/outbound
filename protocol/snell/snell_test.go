@@ -3461,19 +3461,30 @@ func TestReuseColdDialWarmEdgeCases(t *testing.T) {
 			return entries == 1 && draining == 0
 		})
 		close(gateWarm)
-		// Wait for finishWarm to clear warming and close the excess warmed conn.
+		// Wait for finishWarm to clear warming and close the excess warmed conn outside the lock.
 		deadline := time.Now().Add(time.Second)
+		settled := false
 		for time.Now().Before(deadline) {
 			sd.pool.mu.Lock()
 			w := sd.pool.warming
 			e := len(sd.pool.entries)
 			sd.pool.mu.Unlock()
 			if !w && e == 1 {
+				settled = true
 				break
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+		if !settled {
+			t.Fatal("timed out waiting for finishWarm to clear warming")
+		}
 		raw := warmRaw.Load().(net.Conn)
+		for time.Now().Before(deadline) {
+			if _, err := raw.Write([]byte("x")); err != nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		if _, err := raw.Write([]byte("x")); err == nil {
 			t.Fatal("expected excess warmed conn to be closed by finishWarm")
 		}
