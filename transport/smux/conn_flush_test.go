@@ -92,6 +92,28 @@ func encodeTestTCPStreamRequest(t *testing.T, addr string) []byte {
 	return append([]byte(nil), hdr[:2+addrLen]...)
 }
 
+var errBannerDone = errors.New("banner complete")
+
+type stopAfterNWriter struct {
+	buf  bytes.Buffer
+	want int
+}
+
+func (w *stopAfterNWriter) Write(p []byte) (int, error) {
+	rem := w.want - w.buf.Len()
+	if rem <= 0 {
+		return 0, errBannerDone
+	}
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	n, _ := w.buf.Write(p)
+	if w.buf.Len() == w.want {
+		return n, errBannerDone
+	}
+	return n, nil
+}
+
 func TestSmuxTCPInitialFlushServerSpeaksFirst(t *testing.T) {
 	old := smuxInitialFlushDelay.Swap(int64(20 * time.Millisecond))
 	defer smuxInitialFlushDelay.Store(old)
@@ -127,12 +149,13 @@ func TestSmuxTCPInitialFlushServerSpeaksFirst(t *testing.T) {
 			_ = conn.SetDeadline(time.Now().Add(time.Second))
 
 			if tc.useWriteTo {
-				var buf bytes.Buffer
-				if _, err := io.CopyN(&buf, conn, int64(len(banner))); err != nil {
-					t.Fatalf("io.CopyN banner without prior Write: %v", err)
+				w := stopAfterNWriter{want: len(banner)}
+				n, err := conn.(io.WriterTo).WriteTo(&w)
+				if !errors.Is(err, errBannerDone) || n != int64(len(banner)) {
+					t.Fatalf("WriteTo banner = (%d, %v), want (%d, %v)", n, err, len(banner), errBannerDone)
 				}
-				if !bytes.Equal(buf.Bytes(), banner) {
-					t.Fatalf("banner = %q, want %q", buf.Bytes(), banner)
+				if !bytes.Equal(w.buf.Bytes(), banner) {
+					t.Fatalf("banner = %q, want %q", w.buf.Bytes(), banner)
 				}
 			} else {
 				gotBanner := make([]byte, len(banner))
