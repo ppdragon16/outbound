@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -316,5 +317,81 @@ func TestMergeAndEmptyZeroAlloc(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("empty ApplyUTLS/ApplyStdTLS allocs = %v, want 0", allocs)
+	}
+}
+
+func TestPinChainAndResumptionAndBase64AndCanonicalKey(t *testing.T) {
+	trusted := makeTestBundle(t, "trusted.internal")
+	rogue := makeTestBundle(t, "rogue.internal")
+
+	trustedCASum := sha256.Sum256(trusted.caCert.Raw)
+	trustedCASPKI := sha256.Sum256(trusted.caCert.RawSubjectPublicKeyInfo)
+
+	// Rogue leaf presenting an unrelated pinned CA cert appended to the chain MUST fail.
+	comp, err := Compile(Options{
+		CertPinSHA256: hex.EncodeToString(trustedCASum[:]),
+		SPKIPinSHA256: hex.EncodeToString(trustedCASPKI[:]),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &tls.Config{ServerName: "rogue.internal"}
+	comp.ApplyToStdTLS(cfg)
+	if cfg.VerifyPeerCertificate == nil || cfg.VerifyConnection == nil {
+		t.Fatal("expected both VerifyPeerCertificate and VerifyConnection to be installed")
+	}
+	if err := cfg.VerifyPeerCertificate([][]byte{rogue.serverLeaf.Raw, trusted.caCert.Raw}, nil); err == nil {
+		t.Fatal("expected rogue leaf with appended unrelated pinned CA to fail")
+	}
+	// Legitimate leaf chained to pinned CA MUST succeed.
+	if err := cfg.VerifyPeerCertificate([][]byte{trusted.serverLeaf.Raw, trusted.caCert.Raw}, nil); err != nil {
+		t.Fatalf("expected leaf chained to pinned CA to pass, got: %v", err)
+	}
+
+	// Resumed session must re-verify pins via VerifyConnection.
+	if err := cfg.VerifyConnection(tls.ConnectionState{
+		DidResume:        true,
+		ServerName:       "rogue.internal",
+		PeerCertificates: []*x509.Certificate{rogue.serverLeaf, trusted.caCert},
+	}); err == nil {
+		t.Fatal("expected resumed session with rogue leaf to fail VerifyConnection")
+	}
+	if err := cfg.VerifyConnection(tls.ConnectionState{
+		DidResume:        true,
+		ServerName:       "trusted.internal",
+		PeerCertificates: []*x509.Certificate{trusted.serverLeaf, trusted.caCert},
+	}); err != nil {
+		t.Fatalf("expected resumed session with valid chain to pass, got: %v", err)
+	}
+	if err := cfg.VerifyConnection(tls.ConnectionState{
+		DidResume:  true,
+		ServerName: "trusted.internal",
+	}); err == nil {
+		t.Fatal("expected resumed session with no peer certs to fail VerifyConnection")
+	}
+
+	// Base64 with '+' turned into ' ' (URL query decoding artifact) must still decode.
+	raw := []byte{0xfb, 0xff, 0xfe, 0x3e, 0x3f, 0xfb}
+	withPlus := base64.StdEncoding.EncodeToString(raw)
+	withSpace := strings.ReplaceAll(withPlus, "+", " ")
+	if withSpace == withPlus {
+		t.Fatal("test vector did not contain '+'")
+	}
+	got, err := decodeBase64Any(withSpace)
+	if err != nil {
+		t.Fatalf("decodeBase64Any space-for-plus failed: %v", err)
+	}
+	if string(got) != string(raw) {
+		t.Fatalf("decodeBase64Any mismatch: got %x want %x", got, raw)
+	}
+
+	// CanonicalKey must hash inline ClientKey instead of exposing raw key PEM.
+	secretKey := string(trusted.clientKey)
+	ck := (Options{ClientKey: secretKey}).CanonicalKey()
+	if strings.Contains(ck, "PRIVATE KEY") || strings.Contains(ck, secretKey) {
+		t.Fatalf("CanonicalKey leaked raw ClientKey: %q", ck)
+	}
+	if !strings.Contains(ck, "client_key=sha256:") {
+		t.Fatalf("expected hashed client_key in CanonicalKey, got %q", ck)
 	}
 }

@@ -99,7 +99,10 @@ func (o Options) CanonicalKey() string {
 	write("spki_sha256", o.SPKIPinSHA256)
 	write("client_cert", o.ClientCert)
 	write("client_cert_path", o.ClientCertPath)
-	write("client_key", o.ClientKey)
+	if o.ClientKey != "" {
+		sum := sha256.Sum256([]byte(o.ClientKey))
+		write("client_key", "sha256:"+hex.EncodeToString(sum[:]))
+	}
 	write("client_key_path", o.ClientKeyPath)
 	write("name_cert_verify", o.VerifyName)
 	return b.String()
@@ -146,13 +149,24 @@ func (c *Compiled) IsEmpty() bool {
 }
 
 func decodeBase64Any(s string) ([]byte, error) {
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	} {
-		if b, err := enc.DecodeString(s); err == nil {
+	try := func(in string) ([]byte, bool) {
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding,
+			base64.RawStdEncoding,
+			base64.URLEncoding,
+			base64.RawURLEncoding,
+		} {
+			if b, err := enc.DecodeString(in); err == nil {
+				return b, true
+			}
+		}
+		return nil, false
+	}
+	if b, ok := try(s); ok {
+		return b, nil
+	}
+	if strings.ContainsRune(s, ' ') {
+		if b, ok := try(strings.ReplaceAll(s, " ", "+")); ok {
 			return b, nil
 		}
 	}
@@ -327,110 +341,175 @@ func matchAnyPin(digest [sha256.Size]byte, pins [][sha256.Size]byte) bool {
 	return false
 }
 
-func buildVerifier(
+func parseRawCerts(rawCerts [][]byte) ([]*x509.Certificate, error) {
+	certs := make([]*x509.Certificate, 0, len(rawCerts))
+	for _, raw := range rawCerts {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return nil, fmt.Errorf("tlscert: parse peer certificate: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	return certs, nil
+}
+
+func pinDigest(cert *x509.Certificate, raw []byte, isSPKI bool) [sha256.Size]byte {
+	if isSPKI {
+		return sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	}
+	if len(raw) > 0 {
+		return sha256.Sum256(raw)
+	}
+	return sha256.Sum256(cert.Raw)
+}
+
+func rawAt(rawCerts [][]byte, i int) []byte {
+	if i < len(rawCerts) {
+		return rawCerts[i]
+	}
+	return nil
+}
+
+func verifyPeerCerts(
 	c *Compiled,
 	roots *x509.CertPool,
-	insecureSkipVerify bool,
-	prev func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error,
-) (newSkip bool, verifier func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) {
-	hasPins := len(c.certPins) > 0 || len(c.spkiPins) > 0
-	if !hasPins && (c.verifyName == "" || insecureSkipVerify) {
-		return insecureSkipVerify, prev
+	certs []*x509.Certificate,
+	rawCerts [][]byte,
+	serverName string,
+	origSkip bool,
+) ([][]*x509.Certificate, error) {
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("tlscert: server presented no certificates")
 	}
+
+	var intermediates *x509.CertPool
+	ensureIntermediates := func() *x509.CertPool {
+		if intermediates == nil && len(certs) > 1 {
+			intermediates = x509.NewCertPool()
+			for _, ic := range certs[1:] {
+				intermediates.AddCert(ic)
+			}
+		}
+		return intermediates
+	}
+
+	hasPins := len(c.certPins) > 0 || len(c.spkiPins) > 0
+	if hasPins {
+		var verifiedChains [][]*x509.Certificate
+		checkPinSet := func(pins [][sha256.Size]byte, isSPKI bool, label, param string) error {
+			if len(pins) == 0 {
+				return nil
+			}
+			// Direct leaf match allows pinned self-signed leaves without CA constraints.
+			if matchAnyPin(pinDigest(certs[0], rawAt(rawCerts, 0), isSPKI), pins) {
+				return nil
+			}
+			// Matching an ancestor requires cryptographically chaining from leaf to it.
+			var pinRoots *x509.CertPool
+			for i := 1; i < len(certs); i++ {
+				if matchAnyPin(pinDigest(certs[i], rawAt(rawCerts, i), isSPKI), pins) {
+					if pinRoots == nil {
+						pinRoots = x509.NewCertPool()
+					}
+					pinRoots.AddCert(certs[i])
+				}
+			}
+			if pinRoots == nil {
+				return fmt.Errorf("tlscert: peer %s SHA-256 did not match %s", label, param)
+			}
+			chains, err := certs[0].Verify(x509.VerifyOptions{
+				Roots:         pinRoots,
+				Intermediates: ensureIntermediates(),
+				DNSName:       c.verifyName,
+			})
+			if err != nil {
+				return fmt.Errorf("tlscert: pinned %s chain verification failed: %w", label, err)
+			}
+			if verifiedChains == nil {
+				verifiedChains = chains
+			}
+			return nil
+		}
+		if err := checkPinSet(c.certPins, false, "certificate", "pin_sha256"); err != nil {
+			return nil, err
+		}
+		if err := checkPinSet(c.spkiPins, true, "SPKI", "spki_sha256"); err != nil {
+			return nil, err
+		}
+		if c.verifyName != "" {
+			if err := certs[0].VerifyHostname(c.verifyName); err != nil {
+				return nil, fmt.Errorf("tlscert: hostname verification for %q failed: %w", c.verifyName, err)
+			}
+		}
+		return verifiedChains, nil
+	}
+
 	verifyName := c.verifyName
-	certPins := c.certPins
-	spkiPins := c.spkiPins
-	verifier = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-		if len(rawCerts) == 0 {
-			return fmt.Errorf("tlscert: server presented no certificates")
+	if verifyName == "" {
+		verifyName = serverName
+	}
+	if !origSkip && (c.verifyName != "" || roots != nil) {
+		chains, err := certs[0].Verify(x509.VerifyOptions{
+			DNSName:       verifyName,
+			Roots:         roots,
+			Intermediates: ensureIntermediates(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("tlscert: verify certificate for %q: %w", verifyName, err)
 		}
-		if hasPins {
-			var parsed []*x509.Certificate
-			ensureParsed := func() ([]*x509.Certificate, error) {
-				if parsed != nil {
-					return parsed, nil
-				}
-				parsed = make([]*x509.Certificate, 0, len(rawCerts))
-				for _, raw := range rawCerts {
-					cert, err := x509.ParseCertificate(raw)
-					if err != nil {
-						return nil, fmt.Errorf("tlscert: parse peer certificate: %w", err)
-					}
-					parsed = append(parsed, cert)
-				}
-				return parsed, nil
-			}
-			if len(certPins) > 0 {
-				matched := false
-				for _, raw := range rawCerts {
-					if matchAnyPin(sha256.Sum256(raw), certPins) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return fmt.Errorf("tlscert: peer certificate SHA-256 did not match pin_sha256")
-				}
-			}
-			if len(spkiPins) > 0 {
-				certs, err := ensureParsed()
-				if err != nil {
-					return err
-				}
-				matched := false
-				for _, cert := range certs {
-					if matchAnyPin(sha256.Sum256(cert.RawSubjectPublicKeyInfo), spkiPins) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return fmt.Errorf("tlscert: peer SPKI SHA-256 did not match spki_sha256")
-				}
-			}
-			if verifyName != "" {
-				certs, err := ensureParsed()
-				if err != nil {
-					return err
-				}
-				if err := certs[0].VerifyHostname(verifyName); err != nil {
-					return fmt.Errorf("tlscert: hostname verification for %q failed: %w", verifyName, err)
-				}
-			}
-		} else {
-			// Full chain verification against decoupled VerifyName.
-			leaf, err := x509.ParseCertificate(rawCerts[0])
+		return chains, nil
+	}
+	return nil, nil
+}
+
+func buildVerifiers(
+	c *Compiled,
+	roots *x509.CertPool,
+	origSkip bool,
+	prevPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error,
+) (newSkip bool, peerFn func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error, verifyResumed func(serverName string, peerCerts []*x509.Certificate) error) {
+	hasPins := len(c.certPins) > 0 || len(c.spkiPins) > 0
+	overridePeer := hasPins || (c.verifyName != "" && !origSkip)
+	if !overridePeer && !(roots != nil && !origSkip) {
+		return origSkip, prevPeer, nil
+	}
+	if overridePeer {
+		newSkip = true
+		peerFn = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			certs, err := parseRawCerts(rawCerts)
 			if err != nil {
-				return fmt.Errorf("tlscert: parse leaf certificate: %w", err)
+				return err
 			}
-			var intermediates *x509.CertPool
-			if len(rawCerts) > 1 {
-				intermediates = x509.NewCertPool()
-				for _, raw := range rawCerts[1:] {
-					ic, err := x509.ParseCertificate(raw)
-					if err != nil {
-						return fmt.Errorf("tlscert: parse intermediate certificate: %w", err)
-					}
-					intermediates.AddCert(ic)
-				}
-			}
-			opts := x509.VerifyOptions{
-				DNSName:       verifyName,
-				Roots:         roots,
-				Intermediates: intermediates,
-			}
-			chains, err := leaf.Verify(opts)
+			chains, err := verifyPeerCerts(c, roots, certs, rawCerts, "", origSkip)
 			if err != nil {
-				return fmt.Errorf("tlscert: verify certificate for %q: %w", verifyName, err)
+				return err
 			}
-			verifiedChains = chains
+			if prevPeer != nil {
+				return prevPeer(rawCerts, chains)
+			}
+			return nil
 		}
-		if prev != nil {
-			return prev(rawCerts, verifiedChains)
+	} else {
+		newSkip = origSkip
+		peerFn = prevPeer
+	}
+	verifyResumed = func(serverName string, peerCerts []*x509.Certificate) error {
+		chains, err := verifyPeerCerts(c, roots, peerCerts, nil, serverName, origSkip)
+		if err != nil {
+			return err
+		}
+		if overridePeer && prevPeer != nil {
+			raws := make([][]byte, len(peerCerts))
+			for i, cert := range peerCerts {
+				raws[i] = cert.Raw
+			}
+			if err := prevPeer(raws, chains); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
-	return true, verifier
+	return newSkip, peerFn, verifyResumed
 }
 
 // ApplyToUTLS applies pre-compiled c onto cfg. No-op when c is empty.
@@ -444,9 +523,25 @@ func (c *Compiled) ApplyToUTLS(cfg *utls.Config) {
 	if len(c.utlsCerts) > 0 {
 		cfg.Certificates = c.utlsCerts
 	}
-	cfg.InsecureSkipVerify, cfg.VerifyPeerCertificate = buildVerifier(
+	newSkip, peerFn, verifyResumed := buildVerifiers(
 		c, cfg.RootCAs, cfg.InsecureSkipVerify, cfg.VerifyPeerCertificate,
 	)
+	cfg.InsecureSkipVerify = newSkip
+	cfg.VerifyPeerCertificate = peerFn
+	if verifyResumed != nil {
+		prevConn := cfg.VerifyConnection
+		cfg.VerifyConnection = func(cs utls.ConnectionState) error {
+			if cs.DidResume {
+				if err := verifyResumed(cs.ServerName, cs.PeerCertificates); err != nil {
+					return err
+				}
+			}
+			if prevConn != nil {
+				return prevConn(cs)
+			}
+			return nil
+		}
+	}
 }
 
 // ApplyToStdTLS applies pre-compiled c onto cfg. No-op when c is empty.
@@ -460,9 +555,25 @@ func (c *Compiled) ApplyToStdTLS(cfg *tls.Config) {
 	if len(c.stdCerts) > 0 {
 		cfg.Certificates = c.stdCerts
 	}
-	cfg.InsecureSkipVerify, cfg.VerifyPeerCertificate = buildVerifier(
+	newSkip, peerFn, verifyResumed := buildVerifiers(
 		c, cfg.RootCAs, cfg.InsecureSkipVerify, cfg.VerifyPeerCertificate,
 	)
+	cfg.InsecureSkipVerify = newSkip
+	cfg.VerifyPeerCertificate = peerFn
+	if verifyResumed != nil {
+		prevConn := cfg.VerifyConnection
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if cs.DidResume {
+				if err := verifyResumed(cs.ServerName, cs.PeerCertificates); err != nil {
+					return err
+				}
+			}
+			if prevConn != nil {
+				return prevConn(cs)
+			}
+			return nil
+		}
+	}
 }
 
 // ApplyUTLS compiles opts and applies them onto cfg. Fast no-op when opts is empty.

@@ -12,29 +12,28 @@ import (
 const zeroRTTCacheCapacity = 64
 
 var (
-	zeroRTTCacheOnce sync.Once
-	zeroRTTCache     utls.ClientSessionCache
+	zeroRTTCacheOnce         sync.Once
+	zeroRTTCache             utls.ClientSessionCache
+	insecureZeroRTTCacheOnce sync.Once
+	insecureZeroRTTCache     utls.ClientSessionCache
 )
 
 // ZeroRTTSessionCache returns the process-wide TLS session cache used by the
-// protocols whose first request can travel in QUIC 0-RTT (masque today).
-//
-// A cache is the prerequisite for 0-RTT: without one the client never resumes,
-// so quic.DialEarly's early-connection channel never fires and DialEarly
-// behaves exactly like Dial. The cache is shared so that every node reuses the
-// tickets the server issued, keyed internally by server name and ALPN.
-//
-// Callers must only install it when their first request tolerates early data:
-// tuic and juicity cannot (their v5 token is the exporter of the *completed*
-// handshake, which is why tuic clears ClientSessionCache outright), and
-// hysteria2 cannot either (its auth request is an HTTP/3 POST, which the H3
-// client only sends after the handshake, and no hysteria2 server accepts
-// 0-RTT).
+// protocols whose first request can travel in QUIC 0-RTT (masque/tuic).
 func ZeroRTTSessionCache() utls.ClientSessionCache {
 	zeroRTTCacheOnce.Do(func() {
 		zeroRTTCache = utls.NewLRUClientSessionCache(zeroRTTCacheCapacity)
 	})
 	return zeroRTTCache
+}
+
+// InsecureZeroRTTSessionCache returns a separate cache for InsecureSkipVerify
+// clients so unverified session tickets never leak into strict TLS verification.
+func InsecureZeroRTTSessionCache() utls.ClientSessionCache {
+	insecureZeroRTTCacheOnce.Do(func() {
+		insecureZeroRTTCache = utls.NewLRUClientSessionCache(zeroRTTCacheCapacity)
+	})
+	return insecureZeroRTTCache
 }
 
 // queryValues is the subset of url.Values this package needs. Both net/url and

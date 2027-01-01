@@ -48,6 +48,9 @@ type ClientOption struct {
 	// so resumption never changes what is authenticated; it only makes the
 	// handshake itself cheaper (no certificate verification, fewer packets).
 	ZeroRTT bool
+	// SessionCache optionally supplies the TLS session cache when ZeroRTT is
+	// enabled, keeping custom-TLS or insecure nodes isolated from the global cache.
+	SessionCache utls.ClientSessionCache
 	// CWND carries the brutal controller's target bandwidth (bytes per
 	// second); ignored by other controllers.
 	CWND uint64
@@ -57,9 +60,10 @@ type clientImpl struct {
 	*ClientOption
 	udp bool
 
-	underConn net.PacketConn
-	quicConn  quic.Connection
-	connMutex sync.Mutex
+	underConn    net.PacketConn
+	quicConn     quic.Connection
+	sessionCache utls.ClientSessionCache
+	connMutex    sync.Mutex
 
 	closed atomic.Bool
 
@@ -142,7 +146,19 @@ func (t *clientImpl) getQuicConn(ctx context.Context, dialer netproxy.Dialer, di
 	// handshake (ensureFullHandshake), which is what makes resumption safe.
 	tlsConf := t.TlsConfig.Clone()
 	if t.ZeroRTT {
-		tlsConf.ClientSessionCache = protocol.ZeroRTTSessionCache()
+		switch {
+		case t.SessionCache != nil:
+			tlsConf.ClientSessionCache = t.SessionCache
+		case tlsConf.InsecureSkipVerify || tlsConf.VerifyPeerCertificate != nil ||
+			tlsConf.VerifyConnection != nil || tlsConf.RootCAs != nil ||
+			len(tlsConf.Certificates) > 0:
+			if t.sessionCache == nil {
+				t.sessionCache = utls.NewLRUClientSessionCache(64)
+			}
+			tlsConf.ClientSessionCache = t.sessionCache
+		default:
+			tlsConf.ClientSessionCache = protocol.ZeroRTTSessionCache()
+		}
 	} else {
 		tlsConf.ClientSessionCache = nil
 	}

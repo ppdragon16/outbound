@@ -19,6 +19,7 @@ import (
 	"github.com/daeuniverse/outbound/protocol/tuic/common"
 	"github.com/daeuniverse/quic-go"
 	"github.com/google/uuid"
+	utls "github.com/refraction-networking/utls"
 )
 
 func init() {
@@ -115,6 +116,14 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		return st, addrs, nil
 	}
 	win := quicwin.ForRxBytesPerSecWithRTT(header.QuicRxBytesPerSec, header.QuicRxRTT)
+	zeroRTT := header.Flags&protocol.Flags_Quic_ZeroRTT != 0
+	var nodeSessionCache utls.ClientSessionCache
+	if zeroRTT && header.TlsConfig != nil &&
+		(header.TlsConfig.InsecureSkipVerify || header.TlsConfig.VerifyPeerCertificate != nil ||
+			header.TlsConfig.VerifyConnection != nil || header.TlsConfig.RootCAs != nil ||
+			len(header.TlsConfig.Certificates) > 0) {
+		nodeSessionCache = utls.NewLRUClientSessionCache(64)
+	}
 	d.clientRing = newClientRing(func(capabilityCallback func(n int64)) *clientImpl {
 		return &clientImpl{
 			ClientOption: &ClientOption{
@@ -142,7 +151,8 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 				UdpRelayMode:          udpRelayMode,
 				CongestionController:  cc,
 				ReduceRtt:             true,
-				ZeroRTT:               header.Flags&protocol.Flags_Quic_ZeroRTT != 0,
+				ZeroRTT:               zeroRTT,
+				SessionCache:          nodeSessionCache,
 				CWND:                  uint64(cwnd),
 				MaxUdpRelayPacketSize: maxDatagramFrameSize,
 			},

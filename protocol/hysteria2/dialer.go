@@ -51,6 +51,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		config.TLSConfig.NextProtos = header.TlsConfig.NextProtos
 		config.TLSConfig.InsecureSkipVerify = header.TlsConfig.InsecureSkipVerify
 		config.TLSConfig.VerifyPeerCertificate = header.TlsConfig.VerifyPeerCertificate
+		config.TLSConfig.VerifyConnection = header.TlsConfig.VerifyConnection
 		config.TLSConfig.RootCAs = header.TlsConfig.RootCAs
 		config.TLSConfig.Certificates = header.TlsConfig.Certificates
 	}

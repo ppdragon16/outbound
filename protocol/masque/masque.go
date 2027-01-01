@@ -279,7 +279,19 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	if c.zeroRTT {
 		// 0-RTT needs a session ticket to resume from; without a cache
 		// DialEarly never resumes and the request is never sent early.
-		c.tlsConf.ClientSessionCache = protocol.ZeroRTTSessionCache()
+		// Isolate custom TLS configs (CA/pins/mTLS) and InsecureSkipVerify
+		// from the global strict cache so tickets never leak across policies.
+		switch {
+		case c.tlsConf.VerifyPeerCertificate != nil ||
+			c.tlsConf.VerifyConnection != nil ||
+			c.tlsConf.RootCAs != nil ||
+			len(c.tlsConf.Certificates) > 0:
+			c.tlsConf.ClientSessionCache = utls.NewLRUClientSessionCache(64)
+		case c.tlsConf.InsecureSkipVerify:
+			c.tlsConf.ClientSessionCache = protocol.InsecureZeroRTTSessionCache()
+		default:
+			c.tlsConf.ClientSessionCache = protocol.ZeroRTTSessionCache()
+		}
 	}
 	if c.initialPacketSize > 0 {
 		c.quicConf.InitialPacketSize = uint16(c.initialPacketSize)
