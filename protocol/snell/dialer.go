@@ -98,6 +98,18 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	return d, nil
 }
 
+func (d *Dialer) Connect() error {
+	if d.ParentDialer != nil {
+		if err := d.ParentDialer.Connect(); err != nil {
+			return err
+		}
+	}
+	if d.pool != nil {
+		d.pool.reopen()
+	}
+	return nil
+}
+
 func (d *Dialer) Disconnect() error {
 	if d.pool != nil {
 		d.pool.close()
@@ -124,18 +136,25 @@ func parseTarget(addr string) (host string, port uint16, err error) {
 }
 
 func withContextDeadline(ctx context.Context, conn net.Conn, fn func() error) error {
-	if dl, ok := ctx.Deadline(); ok {
+	dl, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		_ = conn.SetDeadline(dl)
 	}
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-	})
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+	}
 	err := fn()
-	stop()
+	stopped := true
+	if stop != nil {
+		stopped = stop()
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if err == nil {
+	if err == nil && (hasDeadline || !stopped) {
 		_ = conn.SetDeadline(time.Time{})
 	}
 	return err

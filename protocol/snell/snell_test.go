@@ -869,3 +869,573 @@ func TestUDPRejectsPortZero(t *testing.T) {
 		t.Fatalf("expected errInvalidUDPAddr for port 0, got %v", err)
 	}
 }
+
+func TestZeroLengthWriteIsNoOp(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "zero-write-v4", V6ModeDefault},
+		{"v6-default", Version6, "zero-write-v6-def-123", V6ModeDefault},
+		{"v6-unshaped", Version6, "zero-write-v6-unsh-12", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "zero-write-v6-raw-123", V6ModeUnsafeRaw},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := startMockServer(t, tc.version, []byte(tc.psk), tc.mode, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+				for {
+					req, err := sc.readRequest()
+					if err != nil {
+						return
+					}
+					var body bytes.Buffer
+					if len(sc.rBuf) > 0 {
+						body.Write(sc.rBuf)
+						sc.rBuf = nil
+					}
+					for {
+						rec, err := sc.r.readRecord()
+						if err == errZeroChunk {
+							break
+						}
+						if err != nil {
+							return
+						}
+						body.Write(rec)
+					}
+					resp := append([]byte{ReplyTunnel}, body.Bytes()...)
+					if err := sc.w.writeStream(resp); err != nil {
+						return
+					}
+					if err := sc.w.writeZeroChunk(); err != nil {
+						return
+					}
+					if req.cmd != CommandConnectV2 {
+						return
+					}
+				}
+			})
+
+			for _, reuse := range []bool{false, true} {
+				d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+					Version: tc.version,
+					PSK:     []byte(tc.psk),
+					Mode:    tc.mode,
+					Reuse:   reuse,
+				})
+				rounds := 1
+				if reuse {
+					rounds = 2
+				}
+				for i := range rounds {
+					c, err := d.DialContext(context.Background(), "tcp", "zero.test:80")
+					if err != nil {
+						t.Fatalf("reuse=%v round %d dial: %v", reuse, i, err)
+					}
+					if n, err := c.Write(nil); n != 0 || err != nil {
+						t.Fatalf("reuse=%v Write(nil) = (%d, %v)", reuse, n, err)
+					}
+					if n, err := c.Write([]byte{}); n != 0 || err != nil {
+						t.Fatalf("reuse=%v Write(empty) = (%d, %v)", reuse, n, err)
+					}
+					if _, err := c.Write([]byte("hello-")); err != nil {
+						t.Fatalf("reuse=%v first Write: %v", reuse, err)
+					}
+					if n, err := c.Write(nil); n != 0 || err != nil {
+						t.Fatalf("reuse=%v mid Write(nil) = (%d, %v)", reuse, n, err)
+					}
+					if _, err := c.Write([]byte("world")); err != nil {
+						t.Fatalf("reuse=%v second Write: %v", reuse, err)
+					}
+					if err := c.(netproxy.CloseWriter).CloseWrite(); err != nil {
+						t.Fatalf("reuse=%v CloseWrite: %v", reuse, err)
+					}
+					got, err := io.ReadAll(c)
+					if err != nil || string(got) != "hello-world" {
+						t.Fatalf("reuse=%v round %d got (%q, %v), want (hello-world, nil)", reuse, i, got, err)
+					}
+					if err := c.Close(); err != nil {
+						t.Fatalf("reuse=%v close: %v", reuse, err)
+					}
+				}
+				if reuse && parent.dialCnt.Load() != 1 {
+					t.Fatalf("expected 1 reused TCP conn, got %d", parent.dialCnt.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestWriteCloseWriteRaceAndReuseIntegrity(t *testing.T) {
+	psk := []byte("write-closewrite-race-psk")
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			req, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			// Drain stream until zero-chunk. Any trailing bytes written after
+			// zero-chunk would break the next readRequest() on reuse!
+			if len(sc.rBuf) > 0 {
+				sc.rBuf = nil
+			}
+			for {
+				_, err := sc.r.readRecord()
+				if err == errZeroChunk {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			if err := sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'}); err != nil {
+				return
+			}
+			if err := sc.w.writeZeroChunk(); err != nil {
+				return
+			}
+			if req.cmd != CommandConnectV2 {
+				return
+			}
+		}
+	})
+
+	for _, reuse := range []bool{false, true} {
+		d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnshaped,
+			Reuse:   reuse,
+		})
+		payload := bytes.Repeat([]byte("X"), 4096)
+		for range 25 {
+			c, err := d.DialContext(context.Background(), "tcp", "cw.test:80")
+			if err != nil {
+				t.Fatalf("reuse=%v dial: %v", reuse, err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = c.Write(payload)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = c.(netproxy.CloseWriter).CloseWrite()
+			}()
+			wg.Wait()
+			got, err := io.ReadAll(c)
+			if err != nil || string(got) != "ok" {
+				t.Fatalf("reuse=%v stream corrupted: got (%q, %v), want (ok, nil)", reuse, got, err)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("reuse=%v close: %v", reuse, err)
+			}
+		}
+	}
+}
+
+func TestReuseConnSetDeadlineAfterCloseDoesNotAffectNextBorrower(t *testing.T) {
+	psk := []byte("reuse-deadline-guard-psk")
+	releaseSecond := make(chan struct{})
+	var reqNum atomic.Int32
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			_, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			n := reqNum.Add(1)
+			sc.rBuf = nil
+			for {
+				_, err := sc.r.readRecord()
+				if err == errZeroChunk {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			if n == 2 {
+				<-releaseSecond
+			}
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+		}
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	// Stream 1 returns cleanly to pool.
+	c1, err := d.DialContext(context.Background(), "tcp", "d1.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.(netproxy.CloseWriter).CloseWrite()
+	if got, err := io.ReadAll(c1); err != nil || string(got) != "ok" {
+		t.Fatalf("c1 got (%q, %v)", got, err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream 2 borrows the exact same underlying session.
+	c2, err := d.DialContext(context.Background(), "tcp", "d2.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if parent.dialCnt.Load() != 1 {
+		t.Fatalf("expected 1 TCP dial, got %d", parent.dialCnt.Load())
+	}
+
+	// Delayed deadline mutations on closed c1 must fail and leave c2 intact.
+	past := time.Now().Add(-time.Second)
+	if err := c1.SetDeadline(past); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("c1.SetDeadline = %v, want ErrClosed", err)
+	}
+	if err := c1.SetReadDeadline(past); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("c1.SetReadDeadline = %v, want ErrClosed", err)
+	}
+	if err := c1.SetWriteDeadline(past); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("c1.SetWriteDeadline = %v, want ErrClosed", err)
+	}
+
+	_ = c2.(netproxy.CloseWriter).CloseWrite()
+	readDone := make(chan struct{})
+	var got2 []byte
+	var err2 error
+	go func() {
+		defer close(readDone)
+		got2, err2 = io.ReadAll(c2)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(releaseSecond)
+	<-readDone
+	if err2 != nil || string(got2) != "ok" {
+		t.Fatalf("c2 affected by c1 deadline: got (%q, %v), want (ok, nil)", got2, err2)
+	}
+}
+
+func TestDialerConnectReopensPoolAndDrainsStale(t *testing.T) {
+	psk := []byte("connect-reopen-pool-psk")
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			_, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			sc.rBuf = nil
+			for {
+				_, err := sc.r.readRecord()
+				if err == errZeroChunk {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+		}
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	roundTrip := func() {
+		t.Helper()
+		c, err := d.DialContext(context.Background(), "tcp", "reopen.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.(netproxy.CloseWriter).CloseWrite()
+		got, err := io.ReadAll(c)
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("got (%q, %v), want (ok, nil)", got, err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stream 1 populates pool.
+	roundTrip()
+	if parent.dialCnt.Load() != 1 {
+		t.Fatalf("expected 1 dial, got %d", parent.dialCnt.Load())
+	}
+
+	// Connect() without Disconnect() drains stale idle sessions.
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	roundTrip()
+	if parent.dialCnt.Load() != 2 {
+		t.Fatalf("expected Connect to flush idle pool and trigger dial 2, got %d", parent.dialCnt.Load())
+	}
+
+	// Disconnect() closes pool; DialContext returns ErrClosed until Connect().
+	if err := d.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DialContext(context.Background(), "tcp", "down.test:80"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("post-Disconnect err = %v, want ErrClosed", err)
+	}
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	roundTrip()
+	if parent.dialCnt.Load() != 3 {
+		t.Fatalf("expected dial 3 after Disconnect+Connect, got %d", parent.dialCnt.Load())
+	}
+}
+
+func TestReusePoolReleasesBuffersWhenIdle(t *testing.T) {
+	psk := []byte("reuse-release-buf-psk")
+	big := bytes.Repeat([]byte("Z"), 16<<10)
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		_, err := sc.readRequest()
+		if err != nil {
+			return
+		}
+		sc.rBuf = nil
+		for {
+			_, err := sc.r.readRecord()
+			if err == errZeroChunk {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+		resp := make([]byte, 1+len(big))
+		resp[0] = ReplyTunnel
+		copy(resp[1:], big)
+		_ = sc.w.writeStream(resp)
+		_ = sc.w.writeZeroChunk()
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	c, err := d.DialContext(context.Background(), "tcp", "buf.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(big); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.(netproxy.CloseWriter).CloseWrite()
+	got, err := io.ReadAll(c)
+	if err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("payload mismatch: len=%d err=%v", len(got), err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d.pool.mu.Lock()
+	defer d.pool.mu.Unlock()
+	if len(d.pool.entries) != 1 {
+		t.Fatalf("expected 1 pooled session, got %d", len(d.pool.entries))
+	}
+	r := d.pool.entries[0].session.r.(*v6UnshapedReader)
+	if r.buf != nil {
+		t.Fatalf("idle pooled reader retained buf of cap=%d", cap(r.buf))
+	}
+	if r.ar != nil {
+		t.Fatal("idle pooled reader retained AdaptiveReader")
+	}
+}
+
+type writeCountingConn struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *writeCountingConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+func TestV4InitialLargeWriteIsBatched(t *testing.T) {
+	psk := []byte("v4-batch-psk")
+	payload := bytes.Repeat([]byte("B"), 64<<10)
+	ms := startMockServer(t, Version4, psk, V6ModeDefault, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		var body bytes.Buffer
+		if len(sc.rBuf) > 0 {
+			body.Write(sc.rBuf)
+			sc.rBuf = nil
+		}
+		for {
+			rec, err := sc.r.readRecord()
+			if err == errZeroChunk {
+				break
+			}
+			if err != nil {
+				return
+			}
+			body.Write(rec)
+		}
+		resp := append([]byte{ReplyTunnel}, body.Bytes()...)
+		_ = sc.w.writeStream(resp)
+		_ = sc.w.writeZeroChunk()
+	})
+
+	var cc *writeCountingConn
+	parent := &fakeNetDialer{
+		addr: ms.ln.Addr().String(),
+		dialHook: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var nd net.Dialer
+			c, err := nd.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			cc = &writeCountingConn{Conn: c}
+			return cc, nil
+		},
+	}
+	dl, err := NewDialer(parent, protocol.Header{
+		ProxyAddress: ms.ln.Addr().String(),
+		Feature1:     &Config{Version: Version4, PSK: psk},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dl.Disconnect()
+
+	c, err := dl.DialContext(context.Background(), "tcp", "batch.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	before := cc.writes.Load()
+	if _, err := c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	after := cc.writes.Load()
+	if err := c.(netproxy.CloseWriter).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("v4 batch echo mismatch: len=%d err=%v", len(got), err)
+	}
+	// Without batching, a fresh 64 KiB v4 write produces ~55-70 Write calls.
+	// With streamFlushThreshold batching it takes only 1-2 Write calls.
+	if calls := after - before; calls > 4 {
+		t.Fatalf("v4 64KiB write made %d underlying Write calls, want <= 4", calls)
+	}
+}
+
+func TestUDPSteadyStateZeroAlloc(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "udp-alloc-v4", V6ModeDefault},
+		{"v6-default", Version6, "udp-alloc-v6-123456", V6ModeDefault},
+		{"v6-unshaped", Version6, "udp-alloc-v6-123456", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "udp-alloc-v6-123456", V6ModeUnsafeRaw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			c1, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c2, err := ln.Accept()
+			if err != nil {
+				_ = c1.Close()
+				t.Fatal(err)
+			}
+			defer c1.Close()
+			defer c2.Close()
+
+			var prof *v6Profile
+			if tc.version == Version6 && tc.mode == V6ModeDefault {
+				prof = newV6Profile([]byte(tc.psk))
+			}
+			client := newSnellSession(c1, tc.version, []byte(tc.psk), tc.mode, prof)
+			server := newSnellSession(c2, tc.version, []byte(tc.psk), tc.mode, prof)
+			defer client.close()
+			defer server.close()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				var reply [2048]byte
+				for {
+					pkt, err := server.r.readRecord()
+					if err != nil {
+						return
+					}
+					if len(pkt) < 9 {
+						return
+					}
+					reply[0] = UDPAddrIPv4
+					copy(reply[1:7], pkt[3:9])
+					n := 7 + copy(reply[7:], pkt[9:])
+					if err := server.w.writePacket(reply[:n]); err != nil {
+						return
+					}
+				}
+			}()
+
+			pc := newPacketConn(client)
+			ap := netip.MustParseAddrPort("8.8.8.8:53")
+			msg := make([]byte, 256)
+			recv := make([]byte, 2048)
+
+			// Warm up (salt, AEAD, AdaptiveReader, pool size classes).
+			for range 16 {
+				if _, err := pc.WriteToAddrPort(msg, ap); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := pc.ReadFromAddrPort(recv); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			allocs := testing.AllocsPerRun(50, func() {
+				if _, err := pc.WriteToAddrPort(msg, ap); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := pc.ReadFromAddrPort(recv); err != nil {
+					t.Fatal(err)
+				}
+			})
+			_ = c1.Close()
+			<-done
+			if allocs > 0 {
+				t.Fatalf("%s UDP steady-state allocs/op = %.2f, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
