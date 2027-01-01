@@ -170,6 +170,9 @@ func withContextDeadline(ctx context.Context, conn net.Conn, fn func() error) er
 }
 
 func (d *Dialer) dialRawSession(ctx context.Context) (*snellSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
 	if err != nil {
@@ -177,6 +180,24 @@ func (d *Dialer) dialRawSession(ctx context.Context) (*snellSession, error) {
 	}
 	protocol.ReportHandshake(d.proxyAddress, time.Since(start))
 	return newSnellSession(conn, d.version, d.psk, d.mode, d.profile), nil
+}
+
+// startWarmIdle asynchronously dials one spare session into the pool using the
+// already-reserved single-flight warm slot.
+func (d *Dialer) startWarmIdle(parentCtx context.Context, gen uint64) {
+	go func() {
+		if parentCtx.Err() != nil {
+			d.pool.finishWarm(nil, gen)
+			return
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, reuseWarmDialTimeout)
+		s, err := d.dialRawSession(ctx)
+		cancel()
+		if err != nil {
+			s = nil
+		}
+		d.pool.finishWarm(s, gen)
+	}()
 }
 
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -190,11 +211,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			return nil, err
 		}
 		if d.reuse {
-			gen, open := d.pool.generation()
-			if !open {
-				return nil, net.ErrClosed
-			}
-			for s, sGen := d.pool.take(); s != nil; s, sGen = d.pool.take() {
+			var gen uint64
+			for {
+				s, sGen, open := d.pool.take()
+				if !open {
+					return nil, net.ErrClosed
+				}
+				gen = sGen
+				if s == nil {
+					break
+				}
 				if !isIdleConnAlive(s.conn) {
 					_ = s.close()
 					continue
@@ -212,17 +238,17 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 					port:    port,
 				}, nil
 			}
-			gen, open = d.pool.generation()
-			if !open {
-				return nil, net.ErrClosed
-			}
 			s, err := d.dialRawSession(ctx)
 			if err != nil {
 				return nil, err
 			}
-			if d.pool.isClosed() {
+			warmCtx, open := d.pool.tryStartWarm(gen)
+			if !open {
 				_ = s.close()
 				return nil, net.ErrClosed
+			}
+			if warmCtx != nil {
+				d.startWarmIdle(warmCtx, gen)
 			}
 			return &reuseConn{
 				s:       s,

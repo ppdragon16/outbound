@@ -1,6 +1,7 @@
 package snell
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ const (
 	MaxReusePoolIdle         = 1024
 	reusePoolMaxIdleAge      = 180 * time.Second
 	reusePoolExpireInterval  = 20 * time.Second
+	reuseWarmDialTimeout     = 10 * time.Second
 	reuseWaitingDiscardLimit = 0x80001
 	maxCoalescePayload       = 4096
 )
@@ -494,23 +496,28 @@ type poolEntry struct {
 }
 
 type sessionPool struct {
-	mu       sync.Mutex
-	maxSize  int
-	closed   bool
-	gen      uint64
-	entries  []poolEntry
-	draining map[*snellSession]struct{}
-	stop     chan struct{}
-	ticking  bool
+	mu          sync.Mutex
+	maxSize     int
+	closed      bool
+	gen         uint64
+	entries     []poolEntry
+	draining    map[*snellSession]struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	ticking     bool
+	warming     bool
+	disableWarm bool
 }
 
 func newSessionPool(maxSize int) *sessionPool {
 	if maxSize <= 0 {
 		maxSize = reusePoolMaxSize
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &sessionPool{
 		maxSize: maxSize,
-		stop:    make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
@@ -519,13 +526,6 @@ func (p *sessionPool) isClosed() bool {
 	closed := p.closed
 	p.mu.Unlock()
 	return closed
-}
-
-func (p *sessionPool) generation() (uint64, bool) {
-	p.mu.Lock()
-	gen, open := p.gen, !p.closed
-	p.mu.Unlock()
-	return gen, open
 }
 
 func (p *sessionPool) canAcceptReady(gen uint64) bool {
@@ -542,27 +542,30 @@ func (p *sessionPool) canAcceptReady(gen uint64) bool {
 	return ok
 }
 
-func (p *sessionPool) take() (*snellSession, uint64) {
-	now := time.Now()
+func (p *sessionPool) take() (*snellSession, uint64, bool) {
 	var expired []*snellSession
 	var chosen *snellSession
 	var gen uint64
+	var open bool
 
 	p.mu.Lock()
 	if !p.closed {
+		open = true
 		gen = p.gen
-		n := len(p.entries)
-		for n > 0 {
-			n--
-			e := p.entries[n]
-			p.entries[n] = poolEntry{}
-			p.entries = p.entries[:n]
-			if now.Sub(e.idleFrom) > reusePoolMaxIdleAge || e.session.closed.Load() {
-				expired = append(expired, e.session)
-				continue
+		if n := len(p.entries); n > 0 {
+			now := time.Now()
+			for n > 0 {
+				n--
+				e := p.entries[n]
+				p.entries[n] = poolEntry{}
+				p.entries = p.entries[:n]
+				if now.Sub(e.idleFrom) > reusePoolMaxIdleAge || e.session.closed.Load() {
+					expired = append(expired, e.session)
+					continue
+				}
+				chosen = e.session
+				break
 			}
-			chosen = e.session
-			break
 		}
 	}
 	p.mu.Unlock()
@@ -570,7 +573,7 @@ func (p *sessionPool) take() (*snellSession, uint64) {
 	for _, s := range expired {
 		_ = s.close()
 	}
-	return chosen, gen
+	return chosen, gen, open
 }
 
 func (p *sessionPool) pruneExpiredLocked(now time.Time) []*snellSession {
@@ -595,7 +598,7 @@ func (p *sessionPool) insertReadyLocked(s *snellSession, now time.Time) (expired
 		keep = true
 		if !p.ticking {
 			p.ticking = true
-			go p.expireLoop(p.stop)
+			go p.expireLoop(p.gen, p.ctx.Done())
 		}
 	}
 	return expired, keep
@@ -680,7 +683,51 @@ func (p *sessionPool) finishDrain(s *snellSession, ok bool) {
 	closeAfterPoolOp(expired, s, keep)
 }
 
-func (p *sessionPool) expireLoop(stop chan struct{}) {
+// tryStartWarm atomically reports whether the pool is still open and, when the
+// idle pool is empty on the matching generation, reserves the single-flight
+// warm slot and returns the pool context for the background dial.
+func (p *sessionPool) tryStartWarm(gen uint64) (parentCtx context.Context, open bool) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, false
+	}
+	if p.gen != gen || p.warming || p.disableWarm {
+		p.mu.Unlock()
+		return nil, true
+	}
+	var expired []*snellSession
+	if len(p.entries) > 0 {
+		expired = p.pruneExpiredLocked(time.Now())
+		if len(p.entries) > 0 {
+			p.mu.Unlock()
+			closeAfterPoolOp(expired, nil, true)
+			return nil, true
+		}
+	}
+	p.warming = true
+	parentCtx = p.ctx
+	p.mu.Unlock()
+	closeAfterPoolOp(expired, nil, true)
+	return parentCtx, true
+}
+
+func (p *sessionPool) finishWarm(s *snellSession, gen uint64) {
+	var expired []*snellSession
+	keep := false
+
+	p.mu.Lock()
+	if p.gen == gen {
+		p.warming = false
+	}
+	if s != nil && !p.closed && p.gen == gen {
+		expired, keep = p.insertReadyLocked(s, time.Now())
+	}
+	p.mu.Unlock()
+	closeAfterPoolOp(expired, s, keep)
+}
+
+func (p *sessionPool) expireLoop(gen uint64, done <-chan struct{}) {
 	ticker := time.NewTicker(reusePoolExpireInterval)
 	defer ticker.Stop()
 	for {
@@ -688,7 +735,7 @@ func (p *sessionPool) expireLoop(stop chan struct{}) {
 		case <-ticker.C:
 			now := time.Now()
 			p.mu.Lock()
-			if p.closed || p.stop != stop {
+			if p.closed || p.gen != gen {
 				p.mu.Unlock()
 				return
 			}
@@ -704,7 +751,7 @@ func (p *sessionPool) expireLoop(stop chan struct{}) {
 			if empty {
 				return
 			}
-		case <-stop:
+		case <-done:
 			return
 		}
 	}
@@ -730,11 +777,13 @@ func (p *sessionPool) close() {
 	}
 	p.closed = true
 	p.ticking = false
+	p.warming = false
 	entries := p.entries
 	p.entries = nil
 	draining := p.collectDrainingLocked()
-	close(p.stop)
+	cancel := p.cancel
 	p.mu.Unlock()
+	cancel()
 	for _, e := range entries {
 		_ = e.session.close()
 	}
@@ -746,15 +795,16 @@ func (p *sessionPool) close() {
 func (p *sessionPool) reopen() {
 	p.mu.Lock()
 	p.gen++
+	p.warming = false
+	p.ticking = false
+	p.closed = false
 	entries := p.entries
 	p.entries = nil
 	draining := p.collectDrainingLocked()
-	if p.closed {
-		p.closed = false
-		p.stop = make(chan struct{})
-		p.ticking = false
-	}
+	oldCancel := p.cancel
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
+	oldCancel()
 	for _, e := range entries {
 		_ = e.session.close()
 	}
