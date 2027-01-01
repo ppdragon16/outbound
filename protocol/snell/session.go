@@ -521,13 +521,6 @@ func newSessionPool(maxSize int) *sessionPool {
 	}
 }
 
-func (p *sessionPool) isClosed() bool {
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	return closed
-}
-
 func (p *sessionPool) canAcceptReady(gen uint64) bool {
 	now := time.Now()
 	p.mu.Lock()
@@ -685,20 +678,23 @@ func (p *sessionPool) finishDrain(s *snellSession, ok bool) {
 
 // tryStartWarm atomically reports whether the pool is still open and, when the
 // idle pool is empty on the matching generation, reserves the single-flight
-// warm slot and returns the pool context for the background dial.
-func (p *sessionPool) tryStartWarm(gen uint64) (parentCtx context.Context, open bool) {
+// warm slot and returns the pool context for the background dial. Warm-hit
+// replenishment (cold == false) is skipped when maxSize <= 1 to avoid churning
+// TCP connections on every sequential request.
+func (p *sessionPool) tryStartWarm(gen uint64, cold bool) (parentCtx context.Context, open bool) {
+	now := time.Now()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, false
 	}
-	if p.gen != gen || p.warming || p.disableWarm {
+	if p.gen != gen || p.warming || p.disableWarm || (!cold && p.maxSize <= 1) {
 		p.mu.Unlock()
 		return nil, true
 	}
 	var expired []*snellSession
 	if len(p.entries) > 0 {
-		expired = p.pruneExpiredLocked(time.Now())
+		expired = p.pruneExpiredLocked(now)
 		if len(p.entries) > 0 {
 			p.mu.Unlock()
 			closeAfterPoolOp(expired, nil, true)

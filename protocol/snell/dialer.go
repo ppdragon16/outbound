@@ -211,38 +211,30 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			return nil, err
 		}
 		if d.reuse {
+			var s *snellSession
 			var gen uint64
 			for {
-				s, sGen, open := d.pool.take()
+				var open bool
+				s, gen, open = d.pool.take()
 				if !open {
 					return nil, net.ErrClosed
 				}
-				gen = sGen
 				if s == nil {
 					break
 				}
-				if !isIdleConnAlive(s.conn) {
-					_ = s.close()
-					continue
+				if isIdleConnAlive(s.conn) {
+					break
 				}
-				if d.pool.isClosed() {
-					_ = s.close()
-					return nil, net.ErrClosed
+				_ = s.close()
+			}
+			cold := s == nil
+			if cold {
+				s, err = d.dialRawSession(ctx)
+				if err != nil {
+					return nil, err
 				}
-				return &reuseConn{
-					s:       s,
-					pool:    d.pool,
-					poolGen: sGen,
-					userKey: d.userKey,
-					host:    host,
-					port:    port,
-				}, nil
 			}
-			s, err := d.dialRawSession(ctx)
-			if err != nil {
-				return nil, err
-			}
-			warmCtx, open := d.pool.tryStartWarm(gen)
+			warmCtx, open := d.pool.tryStartWarm(gen, cold)
 			if !open {
 				_ = s.close()
 				return nil, net.ErrClosed

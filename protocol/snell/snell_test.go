@@ -3032,7 +3032,7 @@ func TestReuseConnSetDeadlineConcurrentWithCloseDoesNotStrandRead(t *testing.T) 
 	})
 }
 
-func TestReuseColdDialWarmsOneIdleWhenEmpty(t *testing.T) {
+func TestReuseWarmsOneIdleWhenPoolBecomesEmpty(t *testing.T) {
 	cases := []struct {
 		name    string
 		version int
@@ -3088,23 +3088,19 @@ func TestReuseColdDialWarmsOneIdleWhenEmpty(t *testing.T) {
 				t.Fatalf("after cold dial 1 + warm spare, dialCnt = %d, want 2", got)
 			}
 
-			// Concurrent c2 hits the warmed spare (warm hit must NOT spawn another cold dial).
+			// Concurrent c2 warm-hits the last spare (pool becomes empty) -> warms 1 new spare (dial 3).
 			c2, err := d.DialContext(context.Background(), "tcp", "w2.test:443")
 			if err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(25 * time.Millisecond)
-			if got := parent.dialCnt.Load(); got != 2 {
-				t.Fatalf("warm hit must not trigger extra dial: dialCnt = %d, want 2", got)
-			}
-			d.pool.mu.Lock()
-			idleAfterC2 := len(d.pool.entries)
-			d.pool.mu.Unlock()
-			if idleAfterC2 != 0 {
-				t.Fatalf("entries after c2 warm hit = %d, want 0", idleAfterC2)
+			waitForPoolState(t, d.pool, func(entries, draining int) bool {
+				return entries == 1 && draining == 0
+			})
+			if got := parent.dialCnt.Load(); got != 3 {
+				t.Fatalf("after c2 warm hit emptied pool + warm spare, dialCnt = %d, want 3", got)
 			}
 
-			// Concurrent c3 sees empty pool -> cold dial 3 -> warms 1 more spare (dial 4).
+			// Concurrent c3 warm-hits that spare (pool becomes empty) -> warms 1 more spare (dial 4).
 			c3, err := d.DialContext(context.Background(), "tcp", "w3.test:443")
 			if err != nil {
 				t.Fatal(err)
@@ -3113,29 +3109,59 @@ func TestReuseColdDialWarmsOneIdleWhenEmpty(t *testing.T) {
 				return entries == 1 && draining == 0
 			})
 			if got := parent.dialCnt.Load(); got != 4 {
-				t.Fatalf("after cold dial 3 + warm spare, dialCnt = %d, want 4", got)
+				t.Fatalf("after c3 warm hit emptied pool + warm spare, dialCnt = %d, want 4", got)
 			}
 
-			// Verify all three active conns exchange data cleanly and return to pool.
-			for i, c := range []net.Conn{c1, c2, c3} {
-				msg := []byte("msg-" + string(rune('1'+i)))
+			exchangeAndClose := func(idx int, c net.Conn) {
+				t.Helper()
+				msg := []byte("msg-" + string(rune('1'+idx)))
 				if _, err := c.Write(msg); err != nil {
-					t.Fatalf("c%d write: %v", i+1, err)
+					t.Fatalf("c%d write: %v", idx+1, err)
 				}
 				if err := c.(netproxy.CloseWriter).CloseWrite(); err != nil {
-					t.Fatalf("c%d closewrite: %v", i+1, err)
+					t.Fatalf("c%d closewrite: %v", idx+1, err)
 				}
 				got, err := io.ReadAll(c)
 				if err != nil || !bytes.Equal(got, msg) {
-					t.Fatalf("c%d got (%q, %v), want %q", i+1, got, err, msg)
+					t.Fatalf("c%d got (%q, %v), want %q", idx+1, got, err, msg)
 				}
 				if err := c.Close(); err != nil {
-					t.Fatalf("c%d close: %v", i+1, err)
+					t.Fatalf("c%d close: %v", idx+1, err)
 				}
+			}
+
+			// Return c1 to the pool so entries becomes [spare, c1] (2 idle).
+			exchangeAndClose(0, c1)
+			waitForPoolState(t, d.pool, func(entries, draining int) bool {
+				return entries == 2 && draining == 0
+			})
+
+			// Warm-hitting c4 leaves 1 idle spare in pool -> must NOT spawn an extra warm dial.
+			c4, err := d.DialContext(context.Background(), "tcp", "w4.test:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(25 * time.Millisecond)
+			if got := parent.dialCnt.Load(); got != 4 {
+				t.Fatalf("warm hit with idle remaining must not trigger extra dial: dialCnt = %d, want 4", got)
+			}
+			d.pool.mu.Lock()
+			idleAfterC4 := len(d.pool.entries)
+			d.pool.mu.Unlock()
+			if idleAfterC4 != 1 {
+				t.Fatalf("entries after c4 warm hit = %d, want 1", idleAfterC4)
+			}
+
+			// Verify c2, c3, c4 exchange data cleanly and all 4 sessions end up pooled.
+			for i, c := range []net.Conn{c2, c3, c4} {
+				exchangeAndClose(i+1, c)
 			}
 			waitForPoolState(t, d.pool, func(entries, draining int) bool {
 				return entries == 4 && draining == 0
 			})
+			if got := parent.dialCnt.Load(); got != 4 {
+				t.Fatalf("final dialCnt = %d, want 4", got)
+			}
 		})
 	}
 }
@@ -3347,27 +3373,33 @@ func TestReuseColdDialWarmSkippedOnErrorAndNonReuse(t *testing.T) {
 func TestReuseColdDialWarmRespectsMaxIdle(t *testing.T) {
 	psk := []byte("warm-maxidle-psk-1234")
 	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
-		if _, err := sc.readRequest(); err != nil {
-			return
-		}
-		sc.rBuf = nil
-		_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
-		_ = sc.w.writeZeroChunk()
 		for {
-			_, err := sc.r.readRecord()
-			if errors.Is(err, errZeroChunk) || err != nil {
+			if _, err := sc.readRequest(); err != nil {
 				return
+			}
+			sc.rBuf = nil
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+			for {
+				_, err := sc.r.readRecord()
+				if errors.Is(err, errZeroChunk) {
+					break
+				}
+				if err != nil {
+					return
+				}
 			}
 		}
 	})
 
-	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
 		Version: Version6,
 		PSK:     psk,
 		Mode:    V6ModeUnsafeRaw,
 		Reuse:   true,
 		MaxIdle: 1,
 	})
+	// 1. Cold dial c1 warms 1 spare (dialCnt=2); closing c1 discards s1 because MaxIdle=1 pool is full.
 	c1, err := d.DialContext(context.Background(), "tcp", "m1.test:80")
 	if err != nil {
 		t.Fatal(err)
@@ -3375,6 +3407,9 @@ func TestReuseColdDialWarmRespectsMaxIdle(t *testing.T) {
 	waitForPoolState(t, d.pool, func(entries, draining int) bool {
 		return entries == 1 && draining == 0
 	})
+	if got := parent.dialCnt.Load(); got != 2 {
+		t.Fatalf("after cold dial 1 + warm spare, dialCnt = %d, want 2", got)
+	}
 	if got, err := io.ReadAll(c1); err != nil || string(got) != "ok" {
 		t.Fatalf("c1 got (%q, %v)", got, err)
 	}
@@ -3388,6 +3423,78 @@ func TestReuseColdDialWarmRespectsMaxIdle(t *testing.T) {
 	d.pool.mu.Unlock()
 	if entries != 1 {
 		t.Fatalf("pool entries = %d, want 1 (MaxIdle=1)", entries)
+	}
+
+	// 2. Sequential warm hit c2 on MaxIdle=1 must NOT trigger a warm dial (avoids 100% TCP churn).
+	c2, err := d.DialContext(context.Background(), "tcp", "m2.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := parent.dialCnt.Load(); got != 2 {
+		t.Fatalf("MaxIdle=1 warm hit must not spawn warm dial: dialCnt = %d, want 2", got)
+	}
+	if got, err := io.ReadAll(c2); err != nil || string(got) != "ok" {
+		t.Fatalf("c2 got (%q, %v)", got, err)
+	}
+	_ = c2.Close()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+
+	// 3. Sequential warm hit c3 reuses c2's session with no new dial.
+	c3, err := d.DialContext(context.Background(), "tcp", "m3.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(c3); err != nil || string(got) != "ok" {
+		t.Fatalf("c3 got (%q, %v)", got, err)
+	}
+	_ = c3.Close()
+	if got := parent.dialCnt.Load(); got != 2 {
+		t.Fatalf("MaxIdle=1 sequential reuse dialCnt = %d, want 2", got)
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+
+	// 4. Concurrent burst on MaxIdle=1: c4 warm-hits (no warm), c5 cold-dials (warms 1 spare -> dialCnt=4).
+	c4, err := d.DialContext(context.Background(), "tcp", "m4.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parent.dialCnt.Load(); got != 2 {
+		t.Fatalf("c4 warm hit dialCnt = %d, want 2", got)
+	}
+	c5, err := d.DialContext(context.Background(), "tcp", "m5.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []net.Conn{c4, c5} {
+		if got, err := io.ReadAll(c); err != nil || string(got) != "ok" {
+			t.Fatalf("c%d got (%q, %v)", i+4, got, err)
+		}
+		_ = c.Close()
+	}
+	deadline := time.Now().Add(time.Second)
+	settled := false
+	for time.Now().Before(deadline) {
+		d.pool.mu.Lock()
+		w := d.pool.warming
+		e := len(d.pool.entries)
+		dr := len(d.pool.draining)
+		d.pool.mu.Unlock()
+		if !w && e == 1 && dr == 0 {
+			settled = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !settled {
+		t.Fatal("timed out waiting for MaxIdle=1 pool to settle with warming=false, entries=1, draining=0")
+	}
+	if got := parent.dialCnt.Load(); got != 4 {
+		t.Fatalf("after MaxIdle=1 concurrent cold dial + warm spare, dialCnt = %d, want 4", got)
 	}
 }
 
@@ -3614,5 +3721,257 @@ func TestReuseColdDialWarmEdgeCases(t *testing.T) {
 			t.Fatalf("c2 got (%q, %v)", got, err)
 		}
 		_ = c2.Close()
+	})
+
+	t.Run("warm-hit-prunes-expired-sibling-and-warms", func(t *testing.T) {
+		psk := []byte("warm-expired-sib-psk1")
+		ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			sc.rBuf = nil
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+		})
+
+		d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnsafeRaw,
+			Reuse:   true,
+		})
+		// Populate pool with [old, fresh] (2 idle entries).
+		c1, err := d.DialContext(context.Background(), "tcp", "sib1.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+		_ = c1.Close()
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 2 && draining == 0
+		})
+
+		// Backdate the bottom entry (old) past reusePoolMaxIdleAge while leaving top (fresh) valid.
+		d.pool.mu.Lock()
+		oldSess := d.pool.entries[0].session
+		d.pool.entries[0].idleFrom = time.Now().Add(-reusePoolMaxIdleAge - time.Second)
+		d.pool.mu.Unlock()
+		dialsBefore := parent.dialCnt.Load()
+
+		// LIFO take() pops fresh; tryStartWarm prunes expired old and warms 1 fresh spare.
+		c2, err := d.DialContext(context.Background(), "tcp", "sib2.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+		if !oldSess.closed.Load() {
+			t.Fatal("expected expired sibling session to be closed by tryStartWarm")
+		}
+		if got := parent.dialCnt.Load() - dialsBefore; got != 1 {
+			t.Fatalf("expected 1 warm dial after pruning expired sibling, got %d", got)
+		}
+		if got, err := io.ReadAll(c2); err != nil || string(got) != "ok" {
+			t.Fatalf("c2 got (%q, %v)", got, err)
+		}
+		_ = c2.Close()
+	})
+
+	t.Run("warm-hit-single-flight-when-warm-already-in-flight", func(t *testing.T) {
+		psk := []byte("warm-hit-sf-psk-12345")
+		ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			sc.rBuf = nil
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+		})
+
+		gateWarm := make(chan struct{})
+		warmStarted := make(chan struct{}, 4)
+		parent := &fakeNetDialer{
+			addr: ms.ln.Addr().String(),
+			dialHook: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var nd net.Dialer
+				if ctx.Value(fgDialKey{}) == nil {
+					warmStarted <- struct{}{}
+					select {
+					case <-gateWarm:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return nd.DialContext(ctx, network, addr)
+			},
+		}
+		dl, err := NewDialer(parent, protocol.Header{
+			ProxyAddress: ms.ln.Addr().String(),
+			Feature1: &Config{
+				Version: Version6,
+				PSK:     psk,
+				Mode:    V6ModeUnsafeRaw,
+				Reuse:   true,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sd := dl.(*Dialer)
+		t.Cleanup(func() { _ = sd.Disconnect() })
+
+		fgCtx := context.WithValue(context.Background(), fgDialKey{}, true)
+		c1, err := sd.DialContext(fgCtx, "tcp", "sf1.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-warmStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected initial warm dial to start")
+		}
+		if got := parent.dialCnt.Load(); got != 2 {
+			t.Fatalf("after c1 cold dial + gated warm dial, dialCnt = %d, want 2", got)
+		}
+
+		// Close unused c1 so it returns immediately to entries while warming is still true.
+		if err := c1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitForPoolState(t, sd.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+
+		// c2 warm-hits c1 (empties entries to 0 while warming == true) -> must NOT spawn duplicate warm dial.
+		c2, err := sd.DialContext(fgCtx, "tcp", "sf2.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		if got := parent.dialCnt.Load(); got != 2 {
+			t.Fatalf("warm hit while warm in flight must not spawn duplicate warm dial: dialCnt = %d, want 2", got)
+		}
+
+		close(gateWarm)
+		waitForPoolState(t, sd.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+		if got, err := io.ReadAll(c2); err != nil || string(got) != "ok" {
+			t.Fatalf("c2 got (%q, %v)", got, err)
+		}
+		_ = c2.Close()
+		waitForPoolState(t, sd.pool, func(entries, draining int) bool {
+			return entries == 2 && draining == 0
+		})
+	})
+
+	t.Run("partial-dead-idle-discard-warm-hits-and-warms", func(t *testing.T) {
+		psk := []byte("warm-partial-dead-pk1")
+		ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			sc.rBuf = nil
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			_ = sc.w.writeZeroChunk()
+		})
+
+		d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnsafeRaw,
+			Reuse:   true,
+		})
+		// Populate pool with 2 entries: [bottomAlive, topDead].
+		c1, err := d.DialContext(context.Background(), "tcp", "pd1.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+		_ = c1.Close()
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 2 && draining == 0
+		})
+
+		d.pool.mu.Lock()
+		_ = d.pool.entries[1].session.conn.Close()
+		d.pool.mu.Unlock()
+		dialsBefore := parent.dialCnt.Load()
+
+		// take() discards dead top, loops and warm-hits alive bottom (emptying pool) -> 1 warm dial only.
+		c2, err := d.DialContext(context.Background(), "tcp", "pd2.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 1 && draining == 0
+		})
+		if got := parent.dialCnt.Load() - dialsBefore; got != 1 {
+			t.Fatalf("expected 1 new dial (warm spare only) after partial dead idle discard, got %d", got)
+		}
+		if got, err := io.ReadAll(c2); err != nil || string(got) != "ok" {
+			t.Fatalf("c2 got (%q, %v)", got, err)
+		}
+		_ = c2.Close()
+	})
+
+	t.Run("disconnect-during-cold-dial-closes-session-and-returns-errclosed", func(t *testing.T) {
+		psk := []byte("warm-disc-cold-psk-12")
+		ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			_, _ = sc.readRequest()
+		})
+
+		var sd *Dialer
+		var dialedRaw net.Conn
+		parent := &fakeNetDialer{
+			addr: ms.ln.Addr().String(),
+			dialHook: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var nd net.Dialer
+				c, err := nd.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				dialedRaw = c
+				if err := sd.Disconnect(); err != nil {
+					return nil, err
+				}
+				return c, nil
+			},
+		}
+		dl, err := NewDialer(parent, protocol.Header{
+			ProxyAddress: ms.ln.Addr().String(),
+			Feature1: &Config{
+				Version: Version6,
+				PSK:     psk,
+				Mode:    V6ModeUnsafeRaw,
+				Reuse:   true,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sd = dl.(*Dialer)
+		t.Cleanup(func() { _ = sd.Disconnect() })
+
+		if _, err := sd.DialContext(context.Background(), "tcp", "disc-cold.test:80"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed when Disconnect races cold dial, got %v", err)
+		}
+		if dialedRaw == nil {
+			t.Fatal("expected dialHook to run")
+		}
+		if _, err := dialedRaw.Write([]byte("x")); err == nil {
+			t.Fatal("expected cold-dialed conn to be closed after !open from tryStartWarm")
+		}
+		sd.pool.mu.Lock()
+		entries, warming := len(sd.pool.entries), sd.pool.warming
+		sd.pool.mu.Unlock()
+		if entries != 0 || warming {
+			t.Fatalf("after Disconnect during cold dial got entries=%d warming=%v, want 0 false", entries, warming)
+		}
 	})
 }
