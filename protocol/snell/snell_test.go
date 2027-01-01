@@ -1439,3 +1439,500 @@ func TestUDPSteadyStateZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func waitForPoolState(t *testing.T, p *sessionPool, cond func(entries, draining int) bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		e, dr := len(p.entries), len(p.draining)
+		p.mu.Unlock()
+		if cond(e, dr) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.mu.Lock()
+	e, dr := len(p.entries), len(p.draining)
+	p.mu.Unlock()
+	t.Fatalf("timed out waiting for pool state (entries=%d, draining=%d)", e, dr)
+}
+
+func TestReuseDrainClientClosesFirst(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "drain-v4-psk", V6ModeDefault},
+		{"v6-default", Version6, "drain-v6-default-psk", V6ModeDefault},
+		{"v6-unshaped", Version6, "drain-v6-unshaped-psk", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "drain-v6-raw-psk-1234", V6ModeUnsafeRaw},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := startMockServer(t, tc.version, []byte(tc.psk), tc.mode, func(_ net.Conn, sc *serverCodec, ms *mockServer) {
+				for {
+					req, err := sc.readRequest()
+					if err != nil {
+						return
+					}
+					ms.recordReq(req)
+					var lenBuf [2]byte
+					if err := sc.readFull(lenBuf[:]); err != nil {
+						return
+					}
+					qlen := int(binary.BigEndian.Uint16(lenBuf[:]))
+					q := make([]byte, qlen)
+					if err := sc.readFull(q); err != nil {
+						return
+					}
+					// Reply immediately without sending zero-chunk yet (emulating TCP DNS keep-alive).
+					resp := make([]byte, 1+2+len(q))
+					resp[0] = ReplyTunnel
+					binary.BigEndian.PutUint16(resp[1:3], uint16(len(q)))
+					copy(resp[3:], q)
+					if err := sc.w.writeStream(resp); err != nil {
+						return
+					}
+					// Wait for client's zero-chunk before sending server zero-chunk.
+					for {
+						_, err := sc.r.readRecord()
+						if errors.Is(err, errZeroChunk) {
+							break
+						}
+						if err != nil {
+							return
+						}
+					}
+					if err := sc.w.writeZeroChunk(); err != nil {
+						return
+					}
+				}
+			})
+
+			d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+				Version: tc.version,
+				PSK:     []byte(tc.psk),
+				Mode:    tc.mode,
+				Reuse:   true,
+			})
+
+			for i := range 3 {
+				c, err := d.DialContext(context.Background(), "tcp", "1.1.1.1:53")
+				if err != nil {
+					t.Fatalf("round %d dial: %v", i, err)
+				}
+				query := []byte("dns-query-" + string(rune('0'+i)))
+				pkt := make([]byte, 2+len(query))
+				binary.BigEndian.PutUint16(pkt[:2], uint16(len(query)))
+				copy(pkt[2:], query)
+				if _, err := c.Write(pkt); err != nil {
+					t.Fatalf("round %d write: %v", i, err)
+				}
+				var rlenBuf [2]byte
+				if _, err := io.ReadFull(c, rlenBuf[:]); err != nil {
+					t.Fatalf("round %d read len: %v", i, err)
+				}
+				rlen := int(binary.BigEndian.Uint16(rlenBuf[:]))
+				ans := make([]byte, rlen)
+				if _, err := io.ReadFull(c, ans); err != nil {
+					t.Fatalf("round %d read body: %v", i, err)
+				}
+				if !bytes.Equal(ans, query) {
+					t.Fatalf("round %d answer mismatch: got %q want %q", i, ans, query)
+				}
+				// Close immediately WITHOUT reading EOF (exact DnsCheck behavior).
+				if err := c.Close(); err != nil {
+					t.Fatalf("round %d close: %v", i, err)
+				}
+				waitForPoolState(t, d.pool, func(entries, draining int) bool {
+					return entries == 1 && draining == 0
+				})
+			}
+
+			if got := parent.dialCnt.Load(); got != 1 {
+				t.Fatalf("expected 1 reused TCP conn across 3 DnsCheck rounds, got %d", got)
+			}
+		})
+	}
+}
+
+func TestReuseDrainUnreadTailAndTrailingRecords(t *testing.T) {
+	psk := []byte("drain-tail-psk-123456")
+	var reqSeq atomic.Int32
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			_, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			n := reqSeq.Add(1)
+			if n == 1 {
+				// Reply with extra unread bytes inside the same record.
+				if err := sc.w.writeStream([]byte{ReplyTunnel, 'A', 'B', 'C', 'D', 'E'}); err != nil {
+					return
+				}
+				for {
+					_, err := sc.r.readRecord()
+					if errors.Is(err, errZeroChunk) {
+						break
+					}
+					if err != nil {
+						return
+					}
+				}
+				// Emit trailing records (< 0x80001) before server zero-chunk.
+				if err := sc.w.writeStream(bytes.Repeat([]byte{'T'}, 1024)); err != nil {
+					return
+				}
+				if err := sc.w.writeZeroChunk(); err != nil {
+					return
+				}
+				continue
+			}
+			for {
+				_, err := sc.r.readRecord()
+				if errors.Is(err, errZeroChunk) {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			if err := sc.w.writeStream([]byte{ReplyTunnel, 'O', 'K', '2'}); err != nil {
+				return
+			}
+			if err := sc.w.writeZeroChunk(); err != nil {
+				return
+			}
+		}
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	c1, err := d.DialContext(context.Background(), "tcp", "tail1.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := io.ReadFull(c1, one[:]); err != nil || one[0] != 'A' {
+		t.Fatalf("c1 got (%q, %v)", one[:], err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+
+	c2, err := d.DialContext(context.Background(), "tcp", "tail2.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.(netproxy.CloseWriter).CloseWrite()
+	got, err := io.ReadAll(c2)
+	if err != nil || string(got) != "OK2" {
+		t.Fatalf("c2 got (%q, %v), want (OK2, nil)", got, err)
+	}
+	_ = c2.Close()
+	if parent.dialCnt.Load() != 1 {
+		t.Fatalf("expected 1 reused TCP conn, got %d", parent.dialCnt.Load())
+	}
+}
+
+func TestReuseDrainAbortOnExcessDataAndTimeout(t *testing.T) {
+	t.Run("excess-data", func(t *testing.T) {
+		psk := []byte("drain-excess-psk-1234")
+		ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'x'})
+			for {
+				_, err := sc.r.readRecord()
+				if errors.Is(err, errZeroChunk) {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			// Flood past reuseWaitingDiscardLimit (0x80001).
+			_ = sc.w.writeStream(make([]byte, reuseWaitingDiscardLimit+1024))
+			_ = sc.w.writeZeroChunk()
+		})
+
+		d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnsafeRaw,
+			Reuse:   true,
+		})
+		c, err := d.DialContext(context.Background(), "tcp", "excess.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		s := c.(*reuseConn).s
+		_ = c.Close()
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 0 && draining == 0
+		})
+		if !s.closed.Load() {
+			t.Fatal("expected excess-data session to be closed")
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		oldTimeout := reuseDrainTimeout
+		reuseDrainTimeout = 60 * time.Millisecond
+		defer func() { reuseDrainTimeout = oldTimeout }()
+
+		psk := []byte("drain-timeout-psk-123")
+		release := make(chan struct{})
+		defer close(release)
+		ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'x'})
+			<-release
+		})
+
+		d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnshaped,
+			Reuse:   true,
+		})
+		c, err := d.DialContext(context.Background(), "tcp", "stall.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		s := c.(*reuseConn).s
+		closeStart := time.Now()
+		_ = c.Close()
+		if elapsed := time.Since(closeStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("reuseConn.Close blocked for %v, want non-blocking handoff to drain", elapsed)
+		}
+		waitForPoolState(t, d.pool, func(entries, draining int) bool {
+			return entries == 0 && draining == 0
+		})
+		if !s.closed.Load() {
+			t.Fatal("expected timed-out draining session to be closed")
+		}
+	})
+}
+
+func TestReuseDrainCloseAndReopenRace(t *testing.T) {
+	oldTimeout := reuseDrainTimeout
+	reuseDrainTimeout = 5 * time.Second
+	defer func() { reuseDrainTimeout = oldTimeout }()
+
+	psk := []byte("drain-reopen-psk-1234")
+	release := make(chan struct{})
+	defer close(release)
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'x'})
+		<-release
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+	c, err := d.DialContext(context.Background(), "tcp", "reopen-drain.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil {
+		t.Fatal(err)
+	}
+	s := c.(*reuseConn).s
+	_ = c.Close()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 1
+	})
+
+	// Reopen must close the active draining session and never let it return.
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.closed.Load() {
+		t.Fatal("expected draining session to be closed on reopen")
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+
+	// Same for Disconnect().
+	c2, err := d.DialContext(context.Background(), "tcp", "close-drain.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(c2, b[:]); err != nil {
+		t.Fatal(err)
+	}
+	s2 := c2.(*reuseConn).s
+	_ = c2.Close()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 1
+	})
+	if err := d.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if !s2.closed.Load() {
+		t.Fatal("expected draining session to be closed on Disconnect")
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+}
+
+func TestReuseDrainRespectsPoolCapacity(t *testing.T) {
+	oldTimeout := reuseDrainTimeout
+	reuseDrainTimeout = 5 * time.Second
+	defer func() { reuseDrainTimeout = oldTimeout }()
+
+	psk := []byte("drain-capacity-psk-12")
+	release := make(chan struct{})
+	defer close(release)
+	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'x'})
+		<-release
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnsafeRaw,
+		Reuse:   true,
+	})
+	var conns []net.Conn
+	var sessions []*snellSession
+	for range reusePoolMaxSize + 3 {
+		c, err := d.DialContext(context.Background(), "tcp", "cap.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		sessions = append(sessions, c.(*reuseConn).s)
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	d.pool.mu.Lock()
+	total := len(d.pool.entries) + len(d.pool.draining)
+	d.pool.mu.Unlock()
+	if total != reusePoolMaxSize {
+		t.Fatalf("pool entries+draining = %d, want %d", total, reusePoolMaxSize)
+	}
+	for i := reusePoolMaxSize; i < len(sessions); i++ {
+		if !sessions[i].closed.Load() {
+			t.Fatalf("overflow session %d was not closed", i)
+		}
+	}
+	_ = d.Disconnect()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+}
+
+func TestReuseDrainSkippedWithoutReplyAndWorksAfterCloseWrite(t *testing.T) {
+	psk := []byte("drain-edge-psk-123456")
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+			for {
+				_, err := sc.r.readRecord()
+				if errors.Is(err, errZeroChunk) {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+			_ = sc.w.writeZeroChunk()
+		}
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	// Closing without reading reply must NOT enter drain.
+	c0, err := d.DialContext(context.Background(), "tcp", "noreply.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s0 := c0.(*reuseConn).s
+	_ = c0.Close()
+	if !s0.closed.Load() {
+		t.Fatal("expected session without replyRead to close immediately instead of draining")
+	}
+
+	// Explicit CloseWrite() before Close() (without reading EOF) must still drain cleanly.
+	c1, err := d.DialContext(context.Background(), "tcp", "aftercw.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [2]byte
+	if _, err := io.ReadFull(c1, buf[:]); err != nil || string(buf[:]) != "ok" {
+		t.Fatalf("c1 got (%q, %v)", buf[:], err)
+	}
+	if err := c1.(netproxy.CloseWriter).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Close()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+
+	c2, err := d.DialContext(context.Background(), "tcp", "reused.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.(netproxy.CloseWriter).CloseWrite()
+	got, err := io.ReadAll(c2)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("c2 got (%q, %v)", got, err)
+	}
+	_ = c2.Close()
+	if parent.dialCnt.Load() != 2 {
+		t.Fatalf("expected 2 total dials (c0 closed, c1->c2 reused), got %d", parent.dialCnt.Load())
+	}
+}

@@ -14,9 +14,15 @@ import (
 )
 
 const (
-	reusePoolMaxSize        = 10
-	reusePoolMaxIdleAge     = 60 * time.Second
-	reusePoolExpireInterval = 20 * time.Second
+	reusePoolMaxSize         = 10
+	reusePoolMaxIdleAge      = 180 * time.Second
+	reusePoolExpireInterval  = 20 * time.Second
+	reuseWaitingDiscardLimit = 0x80001
+)
+
+var (
+	reuseDrainTimeout     = 10 * time.Second
+	errDrainLimitExceeded = errors.New("snell: server sent too much data after client EOF")
 )
 
 type snellSession struct {
@@ -86,6 +92,46 @@ func (s *snellSession) resetForReuse() error {
 	s.r.releaseForReuse()
 	s.rMu.Unlock()
 	return nil
+}
+
+func (s *snellSession) drainToEOF(limit int, deadline time.Time) error {
+	if err := s.conn.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
+	if err := s.conn.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	if !s.lockRead() {
+		return net.ErrClosed
+	}
+	discarded := len(s.rBuf)
+	s.rBuf = nil
+	s.r.releaseLargeBuf()
+	if discarded >= limit {
+		s.unlockRead()
+		return errDrainLimitExceeded
+	}
+	for {
+		rec, err := s.r.readRecord()
+		if errors.Is(err, errZeroChunk) {
+			s.replyRead = false
+			s.rBuf = nil
+			s.r.releaseForReuse()
+			break
+		}
+		if err != nil {
+			s.unlockRead()
+			return err
+		}
+		discarded += len(rec)
+		s.r.releaseLargeBuf()
+		if discarded >= limit {
+			s.unlockRead()
+			return errDrainLimitExceeded
+		}
+	}
+	s.unlockRead()
+	return s.conn.SetDeadline(time.Time{})
 }
 
 // lockRead acquires rMu unless the session is already closed. Callers must
@@ -345,11 +391,12 @@ type poolEntry struct {
 }
 
 type sessionPool struct {
-	mu      sync.Mutex
-	closed  bool
-	entries []poolEntry
-	stop    chan struct{}
-	ticking bool
+	mu       sync.Mutex
+	closed   bool
+	entries  []poolEntry
+	draining map[*snellSession]struct{}
+	stop     chan struct{}
+	ticking  bool
 }
 
 func newSessionPool() *sessionPool {
@@ -409,31 +456,96 @@ func (p *sessionPool) pruneExpiredLocked(now time.Time) []*snellSession {
 	return expired
 }
 
+func (p *sessionPool) insertReadyLocked(s *snellSession, now time.Time) (expired []*snellSession, keep bool) {
+	expired = p.pruneExpiredLocked(now)
+	if len(p.entries)+len(p.draining) < reusePoolMaxSize {
+		p.entries = append(p.entries, poolEntry{session: s, idleFrom: now})
+		keep = true
+		if !p.ticking {
+			p.ticking = true
+			go p.expireLoop(p.stop)
+		}
+	}
+	return expired, keep
+}
+
+func closeAfterPoolOp(expired []*snellSession, s *snellSession, keep bool) {
+	for _, ex := range expired {
+		_ = ex.close()
+	}
+	if !keep && s != nil {
+		_ = s.close()
+	}
+}
+
 func (p *sessionPool) put(s *snellSession) {
 	now := time.Now()
 	var expired []*snellSession
 	keep := false
 
 	p.mu.Lock()
-	if !p.closed {
-		expired = p.pruneExpiredLocked(now)
-		if len(p.entries) < reusePoolMaxSize {
-			p.entries = append(p.entries, poolEntry{session: s, idleFrom: now})
-			keep = true
-			if !p.ticking {
-				p.ticking = true
-				go p.expireLoop(p.stop)
-			}
-		}
+	if !p.closed && !s.closed.Load() {
+		expired, keep = p.insertReadyLocked(s, now)
 	}
 	p.mu.Unlock()
+	closeAfterPoolOp(expired, s, keep)
+}
 
-	for _, ex := range expired {
-		_ = ex.close()
+func (p *sessionPool) startDrain(s *snellSession, needCloseWrite bool) bool {
+	now := time.Now()
+	timeout := reuseDrainTimeout
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
 	}
-	if !keep {
-		_ = s.close()
+	expired := p.pruneExpiredLocked(now)
+	if len(p.entries)+len(p.draining) >= reusePoolMaxSize {
+		p.mu.Unlock()
+		closeAfterPoolOp(expired, nil, true)
+		return false
 	}
+	if p.draining == nil {
+		p.draining = make(map[*snellSession]struct{})
+	}
+	p.draining[s] = struct{}{}
+	p.mu.Unlock()
+	closeAfterPoolOp(expired, nil, true)
+	go p.drainSession(s, needCloseWrite, timeout)
+	return true
+}
+
+func (p *sessionPool) drainSession(s *snellSession, needCloseWrite bool, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	if needCloseWrite {
+		if err := s.conn.SetWriteDeadline(deadline); err != nil {
+			p.finishDrain(s, false)
+			return
+		}
+		var wc atomic.Bool
+		if err := s.closeWrite(&wc); err != nil {
+			p.finishDrain(s, false)
+			return
+		}
+	}
+	err := s.drainToEOF(reuseWaitingDiscardLimit, deadline)
+	p.finishDrain(s, err == nil)
+}
+
+func (p *sessionPool) finishDrain(s *snellSession, ok bool) {
+	now := time.Now()
+	var expired []*snellSession
+	keep := false
+
+	p.mu.Lock()
+	_, tracked := p.draining[s]
+	delete(p.draining, s)
+	if ok && tracked && !p.closed && !s.closed.Load() {
+		expired, keep = p.insertReadyLocked(s, now)
+	}
+	p.mu.Unlock()
+	closeAfterPoolOp(expired, s, keep)
 }
 
 func (p *sessionPool) expireLoop(stop chan struct{}) {
@@ -466,6 +578,18 @@ func (p *sessionPool) expireLoop(stop chan struct{}) {
 	}
 }
 
+func (p *sessionPool) collectDrainingLocked() []*snellSession {
+	if len(p.draining) == 0 {
+		return nil
+	}
+	list := make([]*snellSession, 0, len(p.draining))
+	for s := range p.draining {
+		list = append(list, s)
+	}
+	p.draining = nil
+	return list
+}
+
 func (p *sessionPool) close() {
 	p.mu.Lock()
 	if p.closed {
@@ -476,10 +600,14 @@ func (p *sessionPool) close() {
 	p.ticking = false
 	entries := p.entries
 	p.entries = nil
+	draining := p.collectDrainingLocked()
 	close(p.stop)
 	p.mu.Unlock()
 	for _, e := range entries {
 		_ = e.session.close()
+	}
+	for _, s := range draining {
+		_ = s.close()
 	}
 }
 
@@ -487,6 +615,7 @@ func (p *sessionPool) reopen() {
 	p.mu.Lock()
 	entries := p.entries
 	p.entries = nil
+	draining := p.collectDrainingLocked()
 	if p.closed {
 		p.closed = false
 		p.stop = make(chan struct{})
@@ -495,6 +624,9 @@ func (p *sessionPool) reopen() {
 	p.mu.Unlock()
 	for _, e := range entries {
 		_ = e.session.close()
+	}
+	for _, s := range draining {
+		_ = s.close()
 	}
 }
 
@@ -578,10 +710,23 @@ func (c *reuseConn) CloseWrite() error {
 func (c *reuseConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		if c.inflight.Load() == 0 && !c.dirty.Load() && c.peerEOF.Load() && c.replyRead.Load() {
-			if err := c.closeWriteDirect(); err == nil {
-				if err := c.s.resetForReuse(); err == nil {
-					c.pool.put(c.s)
+		if c.inflight.Load() == 0 && !c.dirty.Load() && c.replyRead.Load() {
+			if c.peerEOF.Load() {
+				canCloseWrite := c.writeClosed.Load()
+				if !canCloseWrite {
+					wt := min(reuseDrainTimeout, 2*time.Second)
+					canCloseWrite = c.s.conn.SetWriteDeadline(time.Now().Add(wt)) == nil
+				}
+				if canCloseWrite && c.closeWriteDirect() == nil {
+					if err := c.s.resetForReuse(); err == nil {
+						c.pool.put(c.s)
+						return
+					}
+				}
+			} else {
+				needCloseWrite := !c.writeClosed.Load()
+				c.writeClosed.Store(true)
+				if c.pool.startDrain(c.s, needCloseWrite) {
 					return
 				}
 			}
