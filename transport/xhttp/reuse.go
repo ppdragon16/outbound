@@ -310,11 +310,8 @@ func (m *ReuseManager) newEntryLocked(rt http.RoundTripper, now time.Time) *reus
 		entry.leftRequests = math.MaxInt32
 	}
 	if m.hMaxReusableSecs.Max > 0 {
-		secs := m.hMaxReusableSecs.Rand()
 		const maxSecs = int64(math.MaxInt64 / time.Second)
-		if int64(secs) > maxSecs {
-			secs = int(maxSecs)
-		}
+		secs := min(int64(m.hMaxReusableSecs.Rand()), maxSecs)
 		if secs > 0 {
 			entry.unreusableAt = now.Add(time.Duration(secs) * time.Second)
 		}
