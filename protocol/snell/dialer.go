@@ -178,10 +178,11 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			return nil, err
 		}
 		if d.reuse {
-			if d.pool.isClosed() {
+			gen, open := d.pool.generation()
+			if !open {
 				return nil, net.ErrClosed
 			}
-			for s := d.pool.take(); s != nil; s = d.pool.take() {
+			for s, sGen := d.pool.take(); s != nil; s, sGen = d.pool.take() {
 				err := withContextDeadline(ctx, s.conn, func() error {
 					return s.writeConnectRequest(CommandConnectV2, d.userKey, host, port)
 				})
@@ -190,14 +191,15 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 						_ = s.close()
 						return nil, net.ErrClosed
 					}
-					return &reuseConn{s: s, pool: d.pool}, nil
+					return &reuseConn{s: s, pool: d.pool, poolGen: sGen}, nil
 				}
 				_ = s.close()
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 			}
-			if d.pool.isClosed() {
+			gen, open = d.pool.generation()
+			if !open {
 				return nil, net.ErrClosed
 			}
 			s, err := d.dialRawSession(ctx)
@@ -219,7 +221,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 				_ = s.close()
 				return nil, net.ErrClosed
 			}
-			return &reuseConn{s: s, pool: d.pool}, nil
+			return &reuseConn{s: s, pool: d.pool, poolGen: gen}, nil
 		}
 		s, err := d.dialRawSession(ctx)
 		if err != nil {

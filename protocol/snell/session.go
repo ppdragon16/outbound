@@ -213,7 +213,9 @@ func (s *snellSession) writeStreamChecked(writeClosed *atomic.Bool, p []byte) (a
 func (s *snellSession) closeWrite(writeClosed *atomic.Bool) error {
 	s.wMu.Lock()
 	defer s.wMu.Unlock()
-	writeClosed.Store(true)
+	if writeClosed != nil {
+		writeClosed.Store(true)
+	}
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
@@ -393,6 +395,7 @@ type poolEntry struct {
 type sessionPool struct {
 	mu       sync.Mutex
 	closed   bool
+	gen      uint64
 	entries  []poolEntry
 	draining map[*snellSession]struct{}
 	stop     chan struct{}
@@ -412,13 +415,36 @@ func (p *sessionPool) isClosed() bool {
 	return closed
 }
 
-func (p *sessionPool) take() *snellSession {
+func (p *sessionPool) generation() (uint64, bool) {
+	p.mu.Lock()
+	gen, open := p.gen, !p.closed
+	p.mu.Unlock()
+	return gen, open
+}
+
+func (p *sessionPool) canAcceptReady(gen uint64) bool {
+	now := time.Now()
+	p.mu.Lock()
+	if p.closed || p.gen != gen {
+		p.mu.Unlock()
+		return false
+	}
+	expired := p.pruneExpiredLocked(now)
+	ok := len(p.entries) < reusePoolMaxSize
+	p.mu.Unlock()
+	closeAfterPoolOp(expired, nil, true)
+	return ok
+}
+
+func (p *sessionPool) take() (*snellSession, uint64) {
 	now := time.Now()
 	var expired []*snellSession
 	var chosen *snellSession
+	var gen uint64
 
 	p.mu.Lock()
 	if !p.closed {
+		gen = p.gen
 		n := len(p.entries)
 		for n > 0 {
 			n--
@@ -438,7 +464,7 @@ func (p *sessionPool) take() *snellSession {
 	for _, s := range expired {
 		_ = s.close()
 	}
-	return chosen
+	return chosen, gen
 }
 
 func (p *sessionPool) pruneExpiredLocked(now time.Time) []*snellSession {
@@ -458,7 +484,7 @@ func (p *sessionPool) pruneExpiredLocked(now time.Time) []*snellSession {
 
 func (p *sessionPool) insertReadyLocked(s *snellSession, now time.Time) (expired []*snellSession, keep bool) {
 	expired = p.pruneExpiredLocked(now)
-	if len(p.entries)+len(p.draining) < reusePoolMaxSize {
+	if len(p.entries) < reusePoolMaxSize {
 		p.entries = append(p.entries, poolEntry{session: s, idleFrom: now})
 		keep = true
 		if !p.ticking {
@@ -478,25 +504,25 @@ func closeAfterPoolOp(expired []*snellSession, s *snellSession, keep bool) {
 	}
 }
 
-func (p *sessionPool) put(s *snellSession) {
+func (p *sessionPool) put(s *snellSession, gen uint64) {
 	now := time.Now()
 	var expired []*snellSession
 	keep := false
 
 	p.mu.Lock()
-	if !p.closed && !s.closed.Load() {
+	if !p.closed && p.gen == gen && !s.closed.Load() {
 		expired, keep = p.insertReadyLocked(s, now)
 	}
 	p.mu.Unlock()
 	closeAfterPoolOp(expired, s, keep)
 }
 
-func (p *sessionPool) startDrain(s *snellSession, needCloseWrite bool) bool {
+func (p *sessionPool) startDrain(s *snellSession, gen uint64, needCloseWrite bool) bool {
 	now := time.Now()
 	timeout := reuseDrainTimeout
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.gen != gen {
 		p.mu.Unlock()
 		return false
 	}
@@ -523,8 +549,7 @@ func (p *sessionPool) drainSession(s *snellSession, needCloseWrite bool, timeout
 			p.finishDrain(s, false)
 			return
 		}
-		var wc atomic.Bool
-		if err := s.closeWrite(&wc); err != nil {
+		if err := s.closeWrite(nil); err != nil {
 			p.finishDrain(s, false)
 			return
 		}
@@ -613,6 +638,7 @@ func (p *sessionPool) close() {
 
 func (p *sessionPool) reopen() {
 	p.mu.Lock()
+	p.gen++
 	entries := p.entries
 	p.entries = nil
 	draining := p.collectDrainingLocked()
@@ -631,8 +657,9 @@ func (p *sessionPool) reopen() {
 }
 
 type reuseConn struct {
-	s    *snellSession
-	pool *sessionPool
+	s       *snellSession
+	pool    *sessionPool
+	poolGen uint64
 
 	inflight       atomic.Int32
 	closed         atomic.Bool
@@ -712,21 +739,23 @@ func (c *reuseConn) Close() error {
 		c.closed.Store(true)
 		if c.inflight.Load() == 0 && !c.dirty.Load() && c.replyRead.Load() {
 			if c.peerEOF.Load() {
-				canCloseWrite := c.writeClosed.Load()
-				if !canCloseWrite {
-					wt := min(reuseDrainTimeout, 2*time.Second)
-					canCloseWrite = c.s.conn.SetWriteDeadline(time.Now().Add(wt)) == nil
-				}
-				if canCloseWrite && c.closeWriteDirect() == nil {
-					if err := c.s.resetForReuse(); err == nil {
-						c.pool.put(c.s)
-						return
+				if c.pool.canAcceptReady(c.poolGen) {
+					canCloseWrite := c.writeClosed.Load()
+					if !canCloseWrite {
+						wt := min(reuseDrainTimeout, 2*time.Second)
+						canCloseWrite = c.s.conn.SetWriteDeadline(time.Now().Add(wt)) == nil
+					}
+					if canCloseWrite && c.closeWriteDirect() == nil {
+						if err := c.s.resetForReuse(); err == nil {
+							c.pool.put(c.s, c.poolGen)
+							return
+						}
 					}
 				}
 			} else {
 				needCloseWrite := !c.writeClosed.Load()
 				c.writeClosed.Store(true)
-				if c.pool.startDrain(c.s, needCloseWrite) {
+				if c.pool.startDrain(c.s, c.poolGen, needCloseWrite) {
 					return
 				}
 			}

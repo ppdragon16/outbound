@@ -1936,3 +1936,226 @@ func TestReuseDrainSkippedWithoutReplyAndWorksAfterCloseWrite(t *testing.T) {
 		t.Fatalf("expected 2 total dials (c0 closed, c1->c2 reused), got %d", parent.dialCnt.Load())
 	}
 }
+
+func TestReuseReadyPutNotStarvedByFullDraining(t *testing.T) {
+	oldTimeout := reuseDrainTimeout
+	reuseDrainTimeout = 5 * time.Second
+	defer func() { reuseDrainTimeout = oldTimeout }()
+
+	psk := []byte("drain-starve-psk-1234")
+	release := make(chan struct{})
+	defer close(release)
+	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		for {
+			req, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			if req.host == "stall.test" {
+				_ = sc.w.writeStream([]byte{ReplyTunnel, 's'})
+				<-release
+				return
+			}
+			// Ready connection: send ReplyTunnel + zero-chunk immediately.
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'r'})
+			_ = sc.w.writeZeroChunk()
+			for {
+				_, err := sc.r.readRecord()
+				if errors.Is(err, errZeroChunk) {
+					break
+				}
+				if err != nil {
+					return
+				}
+			}
+		}
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnsafeRaw,
+		Reuse:   true,
+	})
+
+	// Fill draining to reusePoolMaxSize with stalled connections.
+	var stalled []net.Conn
+	for range reusePoolMaxSize {
+		c, err := d.DialContext(context.Background(), "tcp", "stall.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+	for _, c := range stalled {
+		_ = c.Close()
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == reusePoolMaxSize
+	})
+
+	// A ready connection (peerEOF == true) must still enter entries and be reused.
+	rc, err := d.DialContext(context.Background(), "tcp", "ready.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil || string(got) != "r" {
+		t.Fatalf("rc got (%q, %v), want (r, nil)", got, err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d.pool.mu.Lock()
+	entries, draining := len(d.pool.entries), len(d.pool.draining)
+	d.pool.mu.Unlock()
+	if entries != 1 || draining != reusePoolMaxSize {
+		t.Fatalf("pool state got (entries=%d, draining=%d), want (1, %d)", entries, draining, reusePoolMaxSize)
+	}
+
+	dialsBefore := parent.dialCnt.Load()
+	rc2, err := d.DialContext(context.Background(), "tcp", "ready2.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := io.ReadAll(rc2)
+	if err != nil || string(got2) != "r" {
+		t.Fatalf("rc2 got (%q, %v), want (r, nil)", got2, err)
+	}
+	_ = rc2.Close()
+	if parent.dialCnt.Load() != dialsBefore {
+		t.Fatalf("expected ready session reuse without new dial: before=%d after=%d", dialsBefore, parent.dialCnt.Load())
+	}
+	_ = d.Disconnect()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+}
+
+func TestReusePeerEOFSkipsCloseWriteWhenPoolClosed(t *testing.T) {
+	psk := []byte("peereof-closed-psk-12")
+	var clientZeroChunks atomic.Int32
+	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+		_ = sc.w.writeZeroChunk()
+		for {
+			_, err := sc.r.readRecord()
+			if errors.Is(err, errZeroChunk) {
+				clientZeroChunks.Add(1)
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnsafeRaw,
+		Reuse:   true,
+	})
+	c, err := d.DialContext(context.Background(), "tcp", "closedpool.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("got (%q, %v), want (ok, nil)", got, err)
+	}
+	// Disconnect before closing c: c.Close() must skip closeWrite and close immediately.
+	if err := d.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	s := c.(*reuseConn).s
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.closed.Load() {
+		t.Fatal("expected session to be closed")
+	}
+	if clientZeroChunks.Load() != 0 {
+		t.Fatalf("expected 0 zero-chunks sent after pool closed, got %d", clientZeroChunks.Load())
+	}
+}
+
+func TestReusePoolGenerationRejectsPreReopenActiveConns(t *testing.T) {
+	psk := []byte("pool-gen-psk-12345678")
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		req, err := sc.readRequest()
+		if err != nil {
+			return
+		}
+		if req.host == "eof.test" {
+			_ = sc.w.writeStream([]byte{ReplyTunnel, 'e'})
+			_ = sc.w.writeZeroChunk()
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'd'})
+		for {
+			_, err := sc.r.readRecord()
+			if errors.Is(err, errZeroChunk) {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+		_ = sc.w.writeZeroChunk()
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	// Dial both a peerEOF conn and a non-EOF (drain) conn before Connect()/reopen().
+	cEOF, err := d.DialContext(context.Background(), "tcp", "eof.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cDrain, err := d.DialContext(context.Background(), "tcp", "drain.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(cEOF); err != nil || string(got) != "e" {
+		t.Fatalf("cEOF got (%q, %v)", got, err)
+	}
+	var one [1]byte
+	if _, err := io.ReadFull(cDrain, one[:]); err != nil || one[0] != 'd' {
+		t.Fatalf("cDrain got (%q, %v)", one[:], err)
+	}
+
+	// Reopen bumps pool generation even though pool was never closed.
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+
+	sEOF := cEOF.(*reuseConn).s
+	sDrain := cDrain.(*reuseConn).s
+	_ = cEOF.Close()
+	_ = cDrain.Close()
+
+	if !sEOF.closed.Load() {
+		t.Fatal("expected pre-reopen peerEOF session to be closed instead of pooled")
+	}
+	if !sDrain.closed.Load() {
+		t.Fatal("expected pre-reopen drain session to be closed instead of draining")
+	}
+	d.pool.mu.Lock()
+	entries, draining := len(d.pool.entries), len(d.pool.draining)
+	d.pool.mu.Unlock()
+	if entries != 0 || draining != 0 {
+		t.Fatalf("expected empty pool after closing pre-reopen conns, got entries=%d draining=%d", entries, draining)
+	}
+}
