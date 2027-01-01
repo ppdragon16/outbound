@@ -46,7 +46,6 @@ const (
 	cookieRefreshTime              = 120 * time.Second
 	handshakeInitiationRate        = 20 * time.Millisecond
 	paddingMultiple                = 16
-	underLoadAfterTime             = 1 * time.Second
 )
 
 var (
@@ -387,7 +386,6 @@ type handshake struct {
 	precomputedStaticStatic Key
 	lastTimestamp           tai64nStamp
 	lastInitConsumed        time.Time
-	lastSentHandshake       time.Time
 	startedAt               time.Time
 }
 

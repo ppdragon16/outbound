@@ -5,13 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"net"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/wireguard/netstack"
 )
 
@@ -57,31 +58,65 @@ func (r *tunnelDNS) resolve(ctx context.Context, st *netstack.Stack, host string
 	r.mu.Unlock()
 
 	var (
-		addrs []netip.Addr
-		ttl   time.Duration
+		addrs      []netip.Addr
+		ttl        time.Duration
+		hasTTL     bool
+		sawZeroTTL bool
+		doV4       = wantV4 && st.LocalIPv4().IsValid()
+		doV6       = wantV6 && st.LocalIPv6().IsValid()
 	)
-	if wantV4 && st.LocalIPv4().IsValid() {
-		a, t, err := r.queryType(ctx, st, host, 1) // A
-		if err == nil {
-			addrs = append(addrs, a...)
-			if ttl == 0 || (t > 0 && t < ttl) {
-				ttl = t
-			}
+	merge := func(a []netip.Addr, t time.Duration) {
+		addrs = append(addrs, a...)
+		if len(a) == 0 {
+			return
+		}
+		if t == 0 {
+			sawZeroTTL = true
+			return
+		}
+		if !hasTTL || t < ttl {
+			ttl = t
+			hasTTL = true
 		}
 	}
-	if wantV6 && st.LocalIPv6().IsValid() {
+	if doV4 && doV6 {
+		type res struct {
+			addrs []netip.Addr
+			ttl   time.Duration
+			err   error
+		}
+		ch4 := make(chan res, 1)
+		ch6 := make(chan res, 1)
+		go func() {
+			a, t, err := r.queryType(ctx, st, host, 1)
+			ch4 <- res{a, t, err}
+		}()
+		go func() {
+			a, t, err := r.queryType(ctx, st, host, 28)
+			ch6 <- res{a, t, err}
+		}()
+		r4, r6 := <-ch4, <-ch6
+		if r4.err == nil {
+			merge(r4.addrs, r4.ttl)
+		}
+		if r6.err == nil {
+			merge(r6.addrs, r6.ttl)
+		}
+	} else if doV4 {
+		a, t, err := r.queryType(ctx, st, host, 1) // A
+		if err == nil {
+			merge(a, t)
+		}
+	} else if doV6 {
 		a, t, err := r.queryType(ctx, st, host, 28) // AAAA
 		if err == nil {
-			addrs = append(addrs, a...)
-			if ttl == 0 || (t > 0 && t < ttl) {
-				ttl = t
-			}
+			merge(a, t)
 		}
 	}
 	if len(addrs) == 0 {
 		return nil, errors.New("wireguard: in-tunnel DNS lookup returned no addresses for " + host)
 	}
-	if ttl > 0 {
+	if hasTTL && !sawZeroTTL && ttl > 0 {
 		if ttl > 5*time.Minute {
 			ttl = 5 * time.Minute
 		}
@@ -102,9 +137,6 @@ func (r *tunnelDNS) resolve(ctx context.Context, st *netstack.Stack, host string
 }
 
 func (r *tunnelDNS) queryType(ctx context.Context, st *netstack.Stack, host string, qtype uint16) ([]netip.Addr, time.Duration, error) {
-	qctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
-	defer cancel()
-
 	var idBuf [2]byte
 	_, _ = rand.Read(idBuf[:])
 	txID := binary.BigEndian.Uint16(idBuf[:])
@@ -115,49 +147,69 @@ func (r *tunnelDNS) queryType(ctx context.Context, st *netstack.Stack, host stri
 
 	var lastErr error
 	for _, srv := range r.servers {
-		if qctx.Err() != nil {
-			return nil, 0, qctx.Err()
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
 		}
+		srvCtx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
 		pc, err := st.ListenUDP()
 		if err != nil {
+			cancel()
 			return nil, 0, err
 		}
-		if dl, ok := qctx.Deadline(); ok {
+		stopCancel := context.AfterFunc(srvCtx, func() {
+			_ = pc.Close()
+		})
+		if dl, ok := srvCtx.Deadline(); ok {
 			_ = pc.SetDeadline(dl)
-		} else {
-			_ = pc.SetDeadline(time.Now().Add(dnsQueryTimeout))
 		}
 		if _, err := pc.WriteToAddrPort(pkt, srv); err != nil {
+			stopCancel()
 			_ = pc.Close()
+			cancel()
 			lastErr = err
 			continue
 		}
 		buf := pool.GetBuffer(1500)
-		n, from, err := pc.ReadFromAddrPort(buf)
-		_ = pc.Close()
-		if err != nil {
-			pool.PutBuffer(buf)
-			lastErr = err
-			continue
+		var (
+			addrs []netip.Addr
+			ttl   time.Duration
+			got   bool
+		)
+		for {
+			n, from, rerr := pc.ReadFromAddrPort(buf)
+			if rerr != nil {
+				lastErr = rerr
+				break
+			}
+			if from != srv {
+				continue
+			}
+			a, t, perr := parseDNSResponse(buf[:n], txID, host, qtype)
+			if perr != nil {
+				if errors.Is(perr, errDNSMismatch) {
+					continue
+				}
+				lastErr = perr
+				break
+			}
+			addrs, ttl, got = a, t, true
+			break
 		}
-		if from != srv {
-			pool.PutBuffer(buf)
-			lastErr = errors.New("wireguard: unexpected DNS responder address")
-			continue
-		}
-		addrs, ttl, err := parseDNSResponse(buf[:n], txID, qtype)
 		pool.PutBuffer(buf)
-		if err != nil {
-			lastErr = err
-			continue
+		stopCancel()
+		_ = pc.Close()
+		cancel()
+		if got {
+			return addrs, ttl, nil
 		}
-		return addrs, ttl, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("wireguard: no DNS servers available")
 	}
 	return nil, 0, lastErr
 }
+
+var errDNSMismatch = errors.New("wireguard: DNS response mismatch")
 
 func encodeDNSQuery(txID uint16, host string, qtype uint16) ([]byte, error) {
 	host = strings.TrimSuffix(host, ".")
@@ -185,16 +237,59 @@ func encodeDNSQuery(txID uint16, host string, qtype uint16) ([]byte, error) {
 	return buf, nil
 }
 
-func parseDNSResponse(msg []byte, txID, qtype uint16) ([]netip.Addr, time.Duration, error) {
+func readDNSNameString(msg []byte, off int) (string, int, error) {
+	var b strings.Builder
+	cur := off
+	nextOff := -1
+	jumped := false
+	for range 128 {
+		if cur >= len(msg) {
+			return "", 0, errors.New("wireguard: truncated DNS name")
+		}
+		l := msg[cur]
+		if l == 0 {
+			if !jumped {
+				nextOff = cur + 1
+			}
+			return b.String(), nextOff, nil
+		}
+		if l&0xc0 == 0xc0 {
+			if cur+1 >= len(msg) {
+				return "", 0, errors.New("wireguard: truncated DNS pointer")
+			}
+			if !jumped {
+				nextOff = cur + 2
+				jumped = true
+			}
+			cur = int(l&0x3f)<<8 | int(msg[cur+1])
+			continue
+		}
+		if l&0xc0 != 0 {
+			return "", 0, errors.New("wireguard: invalid DNS label type")
+		}
+		end := cur + 1 + int(l)
+		if end > len(msg) {
+			return "", 0, errors.New("wireguard: truncated DNS label")
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.Write(msg[cur+1 : end])
+		cur = end
+	}
+	return "", 0, errors.New("wireguard: DNS name too long")
+}
+
+func parseDNSResponse(msg []byte, txID uint16, expectedHost string, qtype uint16) ([]netip.Addr, time.Duration, error) {
 	if len(msg) < 12 {
 		return nil, 0, errors.New("wireguard: short DNS response")
 	}
 	if binary.BigEndian.Uint16(msg[0:2]) != txID {
-		return nil, 0, errors.New("wireguard: DNS transaction ID mismatch")
+		return nil, 0, errDNSMismatch
 	}
 	flags := binary.BigEndian.Uint16(msg[2:4])
 	if flags&0x8000 == 0 {
-		return nil, 0, errors.New("wireguard: not a DNS response")
+		return nil, 0, errDNSMismatch
 	}
 	if flags&0x0200 != 0 {
 		return nil, 0, errors.New("wireguard: truncated DNS response")
@@ -204,22 +299,32 @@ func parseDNSResponse(msg []byte, txID, qtype uint16) ([]netip.Addr, time.Durati
 	}
 	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
 	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	if qdCount != 1 {
+		return nil, 0, errDNSMismatch
+	}
 
 	off := 12
-	var err error
-	for range qdCount {
-		off, err = skipDNSName(msg, off)
-		if err != nil || off+4 > len(msg) {
-			return nil, 0, errors.New("wireguard: malformed DNS question")
-		}
-		off += 4
+	qname, nextOff, err := readDNSNameString(msg, off)
+	if err != nil || nextOff+4 > len(msg) {
+		return nil, 0, errors.New("wireguard: malformed DNS question")
 	}
-	var addrs []netip.Addr
-	var minTTL uint32
+	qt := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
+	qc := binary.BigEndian.Uint16(msg[nextOff+2 : nextOff+4])
+	if qt != qtype || qc != 1 || !strings.EqualFold(strings.TrimSuffix(qname, "."), strings.TrimSuffix(expectedHost, ".")) {
+		return nil, 0, errDNSMismatch
+	}
+	off = nextOff + 4
+
+	var (
+		addrs      []netip.Addr
+		minTTL     uint32
+		hasTTL     bool
+		sawZeroTTL bool
+	)
 	for range anCount {
 		off, err = skipDNSName(msg, off)
 		if err != nil || off+10 > len(msg) {
-			break
+			return nil, 0, errors.New("wireguard: truncated DNS answer record")
 		}
 		rt := binary.BigEndian.Uint16(msg[off : off+2])
 		rc := binary.BigEndian.Uint16(msg[off+2 : off+4])
@@ -227,7 +332,7 @@ func parseDNSResponse(msg []byte, txID, qtype uint16) ([]netip.Addr, time.Durati
 		rdLen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
 		off += 10
 		if off+rdLen > len(msg) {
-			break
+			return nil, 0, errors.New("wireguard: truncated DNS answer rdata")
 		}
 		rdata := msg[off : off+rdLen]
 		off += rdLen
@@ -241,9 +346,15 @@ func parseDNSResponse(msg []byte, txID, qtype uint16) ([]netip.Addr, time.Durati
 		} else {
 			continue
 		}
-		if minTTL == 0 || ttl < minTTL {
+		if ttl == 0 {
+			sawZeroTTL = true
+		} else if !hasTTL || ttl < minTTL {
 			minTTL = ttl
+			hasTTL = true
 		}
+	}
+	if sawZeroTTL || !hasTTL {
+		return addrs, 0, nil
 	}
 	return addrs, time.Duration(minTTL) * time.Second, nil
 }
@@ -271,15 +382,19 @@ func skipDNSName(msg []byte, off int) (int, error) {
 	return 0, errors.New("wireguard: DNS name too long")
 }
 
-// resolveHostIPs resolves host via the system resolver as a fallback when no
-// in-tunnel DNS server is configured.
-func resolveHostIPs(ctx context.Context, host string, wantV4, wantV6 bool) ([]netip.Addr, error) {
-	raw, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+// resolveHostIPs resolves host via the parent dialer's DNS policy as a fallback
+// when no in-tunnel DNS server is configured.
+func resolveHostIPs(ctx context.Context, parentDialer netproxy.Dialer, host string, wantV4, wantV6 bool) ([]netip.Addr, error) {
+	raw, err := direct.ResolveHostWithDialer(ctx, parentDialer, host)
 	if err != nil {
 		return nil, err
 	}
 	var out []netip.Addr
-	for _, a := range raw {
+	for _, s := range raw {
+		a, perr := netip.ParseAddr(s)
+		if perr != nil {
+			continue
+		}
 		a = a.Unmap()
 		if (a.Is4() && wantV4) || (a.Is6() && wantV6) {
 			out = append(out, a)

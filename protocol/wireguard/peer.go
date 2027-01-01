@@ -11,12 +11,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-const peerTxQueueCap = 64
+const (
+	peerTxQueueCap        = 64
+	dpdTimeout            = 15 * time.Second
+	resolveFailureBackoff = 30 * time.Second
+)
 
 // Peer holds the cryptographic, routing, endpoint, and timer state for one WireGuard peer.
 type Peer struct {
@@ -36,25 +41,32 @@ type Peer struct {
 	previous *keypair
 	next     atomic.Pointer[keypair]
 
-	epMu        sync.RWMutex
-	resolveMu   sync.Mutex // serializes domain peer DNS refresh (singleflight)
-	endpoint    netip.AddrPort
-	isDomain    bool
-	candidates  []netip.AddrPort
-	candIdx     int
-	lastResolve time.Time
+	epMu            sync.RWMutex
+	resolveMu       sync.Mutex // serializes domain peer DNS refresh (singleflight)
+	endpoint        netip.AddrPort
+	isDomain        bool
+	candidates      []netip.AddrPort
+	candIdx         int
+	lastResolve     time.Time
+	lastResolveFail atomic.Int64 // unix nanos
+	refreshing      atomic.Bool
 
 	txMu    sync.Mutex
 	txQueue [][]byte // pooled packets waiting for handshake completion
 
+	initMu            sync.Mutex // serializes handshake initiation sending
 	timerMu           sync.Mutex
 	stopped           bool
 	handshakeAttempts int
 	handshakeGen      uint64
+	rekeyGen          uint64
 	handshakeTimer    *time.Timer
 	keepaliveTimer    *time.Timer
 	persistentKATimer *time.Timer
 	rekeyTimer        *time.Timer
+	dpdTimer          *time.Timer
+	keepalivePending  atomic.Bool
+	dpdPending        atomic.Bool
 	lastSentData      atomic.Int64 // unix nanos
 	lastRecvData      atomic.Int64 // unix nanos
 	needNewHandshake  atomic.Bool
@@ -119,8 +131,19 @@ func (p *Peer) stopTimers() {
 		p.rekeyTimer.Stop()
 		p.rekeyTimer = nil
 	}
+	if p.dpdTimer != nil {
+		p.dpdTimer.Stop()
+		p.dpdTimer = nil
+	}
+	p.rekeyGen++
+	p.keepalivePending.Store(false)
+	p.dpdPending.Store(false)
 	p.timerMu.Unlock()
 
+	p.drainTxQueue()
+}
+
+func (p *Peer) drainTxQueue() {
 	p.txMu.Lock()
 	for _, b := range p.txQueue {
 		pool.PutBuffer(b)
@@ -150,47 +173,68 @@ func (p *Peer) setEndpoint(ep netip.AddrPort) {
 }
 
 func (p *Peer) resolveEndpoint(ctx context.Context, forceRotate bool) (netip.AddrPort, error) {
-	p.epMu.Lock()
+	now := time.Now()
+	p.epMu.RLock()
 	if !p.isDomain {
 		ep := p.endpoint
-		p.epMu.Unlock()
+		p.epMu.RUnlock()
 		return ep, nil
 	}
-	now := time.Now()
+	ep := p.endpoint
 	stale := p.lastResolve.IsZero() || now.Sub(p.lastResolve) >= p.dev.refreshInterval
-	if !stale && !forceRotate && p.endpoint.IsValid() {
-		ep := p.endpoint
-		p.epMu.Unlock()
-		return ep, nil
-	}
-	if forceRotate && !stale && len(p.candidates) > 1 {
-		p.candIdx = (p.candIdx + 1) % len(p.candidates)
-		ep := p.candidates[p.candIdx]
-		p.endpoint = ep
-		p.epMu.Unlock()
-		return ep, nil
-	}
-	raw := p.endpointRaw
-	p.epMu.Unlock()
+	canRotate := forceRotate && !stale && len(p.candidates) > 1
+	p.epMu.RUnlock()
 
+	if !stale && !forceRotate && ep.IsValid() {
+		return ep, nil
+	}
+	if stale && !forceRotate && ep.IsValid() {
+		// Fast path: keep sending to cached endpoint while refreshing DNS asynchronously.
+		if failAt := p.lastResolveFail.Load(); failAt == 0 || now.Sub(time.Unix(0, failAt)) >= resolveFailureBackoff {
+			if p.refreshing.CompareAndSwap(false, true) {
+				go func() {
+					defer p.refreshing.Store(false)
+					_, _ = p.resolveEndpointSync(p.dev.ctx, false)
+				}()
+			}
+		}
+		return ep, nil
+	}
+	if canRotate {
+		p.epMu.Lock()
+		if len(p.candidates) > 1 {
+			p.candIdx = (p.candIdx + 1) % len(p.candidates)
+			ep = p.candidates[p.candIdx]
+			p.endpoint = ep
+			p.epMu.Unlock()
+			return ep, nil
+		}
+		p.epMu.Unlock()
+	}
+	return p.resolveEndpointSync(ctx, forceRotate)
+}
+
+func (p *Peer) resolveEndpointSync(ctx context.Context, forceRotate bool) (netip.AddrPort, error) {
 	// Singleflight DNS refresh so concurrent packets don't stampede DNS.
 	p.resolveMu.Lock()
 	defer p.resolveMu.Unlock()
 
-	p.epMu.Lock()
-	now = time.Now()
-	stale = p.lastResolve.IsZero() || now.Sub(p.lastResolve) >= p.dev.refreshInterval
-	if !stale && !forceRotate && p.endpoint.IsValid() {
-		ep := p.endpoint
-		p.epMu.Unlock()
+	p.epMu.RLock()
+	now := time.Now()
+	stale := p.lastResolve.IsZero() || now.Sub(p.lastResolve) >= p.dev.refreshInterval
+	ep := p.endpoint
+	raw := p.endpointRaw
+	p.epMu.RUnlock()
+
+	if !stale && !forceRotate && ep.IsValid() {
 		return ep, nil
 	}
-	p.epMu.Unlock()
 
 	addrs, err := direct.ResolveUDPAddrsWithDialer(ctx, p.dev.parentDialer, raw)
 	p.epMu.Lock()
 	defer p.epMu.Unlock()
 	if err != nil || len(addrs) == 0 {
+		p.lastResolveFail.Store(time.Now().UnixNano())
 		if p.endpoint.IsValid() {
 			return p.endpoint, nil
 		}
@@ -207,8 +251,10 @@ func (p *Peer) resolveEndpoint(ctx context.Context, forceRotate bool) (netip.Add
 		}
 	}
 	if len(cands) == 0 {
+		p.lastResolveFail.Store(time.Now().UnixNano())
 		return p.endpoint, nil
 	}
+	p.lastResolveFail.Store(0)
 	p.candidates = cands
 	p.lastResolve = now
 	if forceRotate && len(cands) > 1 {
@@ -254,7 +300,14 @@ func (p *Peer) keypairNeedsRekey(kp *keypair, now time.Time) bool {
 }
 
 func (p *Peer) enqueuePacket(pkt []byte) {
+	if p.dev.closed.Load() {
+		return
+	}
 	p.txMu.Lock()
+	if p.dev.closed.Load() {
+		p.txMu.Unlock()
+		return
+	}
 	if len(p.txQueue) >= peerTxQueueCap {
 		// Drop oldest queued packet to keep latency bounded.
 		pool.PutBuffer(p.txQueue[0])
@@ -285,6 +338,9 @@ func (p *Peer) flushQueuedPackets() {
 }
 
 func (p *Peer) sendIPPacket(pkt []byte) error {
+	if p.dev.closed.Load() {
+		return net.ErrClosed
+	}
 	now := time.Now()
 	kp := p.currentKeypair()
 	if !p.keypairUsableForSend(kp, now) {
@@ -336,11 +392,11 @@ func (p *Peer) encryptAndSend(kp *keypair, plaintext []byte, now time.Time) erro
 	defer pool.PutBuffer(buf)
 
 	if padPrefix > 0 {
-		_, _ = rand.Read(buf[:padPrefix])
+		fastrand.Read(buf[:padPrefix])
 	}
 	msg := buf[padPrefix : padPrefix+totalMsg]
 	binary.LittleEndian.PutUint32(msg[0:4], amz.pickHeader(msgTypeTransport))
-	if !amz.IsEnabled() {
+	if amz.usesStandardHeaders() {
 		copy(msg[1:4], p.reserved[:])
 	}
 	binary.LittleEndian.PutUint32(msg[4:8], kp.remoteIndex)
@@ -362,26 +418,67 @@ func (p *Peer) encryptAndSend(kp *keypair, plaintext []byte, now time.Time) erro
 		return err
 	}
 	p.lastSentData.Store(now.UnixNano())
-	p.resetPersistentKeepalive()
+	p.keepalivePending.Store(false)
+	if len(plaintext) > 0 {
+		p.armDPD()
+	}
 	return nil
 }
 
-func (p *Peer) resetPersistentKeepalive() {
-	if p.persistentKeepalive <= 0 {
+func (p *Peer) armDPD() {
+	if !p.dpdPending.CompareAndSwap(false, true) {
 		return
 	}
 	p.timerMu.Lock()
 	if !p.stopped {
-		if p.persistentKATimer == nil {
-			p.persistentKATimer = time.AfterFunc(p.persistentKeepalive, p.onPersistentKeepalive)
+		if p.dpdTimer == nil {
+			p.dpdTimer = time.AfterFunc(dpdTimeout, p.onDPDTimeout)
 		} else {
-			p.persistentKATimer.Reset(p.persistentKeepalive)
+			p.dpdTimer.Reset(dpdTimeout)
+		}
+	} else {
+		p.dpdPending.Store(false)
+	}
+	p.timerMu.Unlock()
+}
+
+func (p *Peer) onDPDTimeout() {
+	p.dpdPending.Store(false)
+	if p.dev.closed.Load() {
+		return
+	}
+	lastSent := p.lastSentData.Load()
+	lastRecv := p.lastRecvData.Load()
+	if lastSent > lastRecv {
+		if lastRecv == 0 || time.Since(time.Unix(0, lastRecv)) >= dpdTimeout {
+			p.needNewHandshake.Store(true)
+			p.sendHandshakeInitiation(false)
+		}
+	}
+}
+
+func (p *Peer) resetPersistentKeepalive(d time.Duration) {
+	if p.persistentKeepalive <= 0 {
+		return
+	}
+	if d <= 0 {
+		d = p.persistentKeepalive
+	}
+	p.timerMu.Lock()
+	if !p.stopped {
+		if p.persistentKATimer == nil {
+			p.persistentKATimer = time.AfterFunc(d, p.onPersistentKeepalive)
+		} else {
+			p.persistentKATimer.Reset(d)
 		}
 	}
 	p.timerMu.Unlock()
 }
 
 func (p *Peer) schedulePassiveKeepalive() {
+	if !p.keepalivePending.CompareAndSwap(false, true) {
+		return
+	}
 	p.timerMu.Lock()
 	if !p.stopped {
 		if p.keepaliveTimer == nil {
@@ -389,11 +486,14 @@ func (p *Peer) schedulePassiveKeepalive() {
 		} else {
 			p.keepaliveTimer.Reset(keepaliveTimeout)
 		}
+	} else {
+		p.keepalivePending.Store(false)
 	}
 	p.timerMu.Unlock()
 }
 
 func (p *Peer) onPassiveKeepalive() {
+	p.keepalivePending.Store(false)
 	if p.dev.closed.Load() {
 		return
 	}
@@ -411,11 +511,17 @@ func (p *Peer) onPersistentKeepalive() {
 	kp := p.currentKeypair()
 	if !p.keypairUsableForSend(kp, time.Now()) {
 		p.sendHandshakeInitiation(false)
-		p.resetPersistentKeepalive()
+		p.resetPersistentKeepalive(p.persistentKeepalive)
 		return
 	}
+	if lastSent := p.lastSentData.Load(); lastSent != 0 {
+		if elapsed := time.Since(time.Unix(0, lastSent)); elapsed < p.persistentKeepalive {
+			p.resetPersistentKeepalive(p.persistentKeepalive - elapsed)
+			return
+		}
+	}
 	p.sendKeepalive()
-	p.resetPersistentKeepalive()
+	p.resetPersistentKeepalive(p.persistentKeepalive)
 }
 
 func jitteredRekeyTimeout() time.Duration {
@@ -457,7 +563,13 @@ func (p *Peer) onHandshakeTimeout() {
 	p.handshakeAttempts++
 	if p.handshakeAttempts >= maxTimerHandshakes {
 		p.handshakeAttempts = 0
+		p.handshakeGen++
 		p.timerMu.Unlock()
+		p.drainTxQueue()
+		p.hs.mu.Lock()
+		p.dev.indexTable.delete(p.hs.localIndex)
+		p.hs.clearLocked()
+		p.hs.mu.Unlock()
 		return
 	}
 	gen := p.handshakeGen
@@ -477,6 +589,9 @@ func (p *Peer) sendHandshakeInitiationGen(isRetry bool, expectedGen uint64) {
 	if p.dev.ctx.Err() != nil {
 		return
 	}
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
+
 	now := time.Now()
 	if !isRetry {
 		last := p.sentLastHandshake.Load()
@@ -484,8 +599,19 @@ func (p *Peer) sendHandshakeInitiationGen(isRetry bool, expectedGen uint64) {
 			return
 		}
 	}
+	rescheduleOnRetryErr := func() {
+		if !isRetry {
+			return
+		}
+		p.timerMu.Lock()
+		if !p.stopped && p.handshakeGen == expectedGen {
+			p.scheduleHandshakeRetryLocked()
+		}
+		p.timerMu.Unlock()
+	}
 	ep, err := p.resolveEndpoint(p.dev.ctx, isRetry)
 	if err != nil || !ep.IsValid() {
+		rescheduleOnRetryErr()
 		return
 	}
 	if isRetry {
@@ -499,6 +625,7 @@ func (p *Peer) sendHandshakeInitiationGen(isRetry bool, expectedGen uint64) {
 
 	raw, err := p.dev.createInitiation(p)
 	if err != nil {
+		rescheduleOnRetryErr()
 		return
 	}
 	p.sentLastHandshake.Store(now.UnixNano())
@@ -511,7 +638,7 @@ func (p *Peer) sendHandshakeInitiationGen(isRetry bool, expectedGen uint64) {
 		})
 	}
 	wire := amz.wrapOutgoing(msgTypeInitiation, raw)
-	if !amz.IsEnabled() {
+	if amz.usesStandardHeaders() {
 		// Write Cloudflare WARP reserved bytes ONLY after MAC1/MAC2 were computed with [1:4]==0.
 		copy(wire[1:4], p.reserved[:])
 	}
@@ -598,19 +725,23 @@ func (p *Peer) finishSymmetricSession(kp *keypair, isInitiator bool, startedAt t
 		// Schedule automatic rekey slightly after RekeyAfterTime.
 		p.timerMu.Lock()
 		if !p.stopped {
-			if p.rekeyTimer == nil {
-				p.rekeyTimer = time.AfterFunc(rekeyAfterTime, func() {
-					if p.dev.closed.Load() {
-						return
-					}
-					p.needNewHandshake.Store(true)
-					if p.persistentKeepalive > 0 {
-						p.sendHandshakeInitiation(false)
-					}
-				})
-			} else {
-				p.rekeyTimer.Reset(rekeyAfterTime)
+			p.rekeyGen++
+			rg := p.rekeyGen
+			if p.rekeyTimer != nil {
+				p.rekeyTimer.Stop()
 			}
+			p.rekeyTimer = time.AfterFunc(rekeyAfterTime, func() {
+				p.timerMu.Lock()
+				stale := p.stopped || p.rekeyGen != rg
+				p.timerMu.Unlock()
+				if stale || p.dev.closed.Load() {
+					return
+				}
+				p.needNewHandshake.Store(true)
+				if p.persistentKeepalive > 0 {
+					p.sendHandshakeInitiation(false)
+				}
+			})
 		}
 		p.timerMu.Unlock()
 	}
@@ -633,4 +764,7 @@ func (p *Peer) promoteNextKeypair(kp *keypair) {
 	if old != nil {
 		p.dev.indexTable.delete(old.localIndex)
 	}
+	p.stopHandshakeRetry()
+	p.needNewHandshake.Store(false)
+	p.flushQueuedPackets()
 }

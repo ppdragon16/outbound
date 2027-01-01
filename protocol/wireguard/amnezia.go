@@ -43,6 +43,9 @@ func ParseHeaderRange(s string) (HeaderRange, error) {
 		if err != nil {
 			return HeaderRange{}, fmt.Errorf("invalid header range end %q: %w", hiStr, err)
 		}
+		if lo == 0 {
+			return HeaderRange{}, fmt.Errorf("invalid header range %q: header value must be >= 1", s)
+		}
 		if lo > hi {
 			return HeaderRange{}, fmt.Errorf("invalid header range %q: min > max", s)
 		}
@@ -51,6 +54,9 @@ func ParseHeaderRange(s string) (HeaderRange, error) {
 	v, err := strconv.ParseUint(s, 10, 32)
 	if err != nil {
 		return HeaderRange{}, fmt.Errorf("invalid header value %q: %w", s, err)
+	}
+	if v == 0 {
+		return HeaderRange{}, fmt.Errorf("invalid header value %q: must be >= 1", s)
 	}
 	return HeaderRange{Min: uint32(v), Max: uint32(v)}, nil
 }
@@ -156,6 +162,12 @@ func (a *AmneziaConfig) Validate() error {
 	}
 	if (a.S1 > 0 || a.S2 > 0) && a.S1+msgInitiationSize == a.S2+msgResponseSize {
 		return fmt.Errorf("amneziawg: s1+148 (%d) must not equal s2+92 (%d)", a.S1+msgInitiationSize, a.S2+msgResponseSize)
+	}
+	if (a.S1 > 0 || a.S3 > 0) && a.S1+msgInitiationSize == a.S3+msgCookieReplySize {
+		return fmt.Errorf("amneziawg: s1+148 (%d) must not equal s3+64 (%d)", a.S1+msgInitiationSize, a.S3+msgCookieReplySize)
+	}
+	if (a.S2 > 0 || a.S3 > 0) && a.S2+msgResponseSize == a.S3+msgCookieReplySize {
+		return fmt.Errorf("amneziawg: s2+92 (%d) must not equal s3+64 (%d)", a.S2+msgResponseSize, a.S3+msgCookieReplySize)
 	}
 
 	if a.H1.IsZero() {
@@ -410,6 +422,31 @@ func (a *AmneziaConfig) wrapOutgoing(msgType uint8, payload []byte) []byte {
 	_, _ = rand.Read(out[:pad])
 	copy(out[pad:], payload)
 	return out
+}
+
+// usesStandardHeaders reports whether WireGuard standard type headers (1..4)
+// are in use, allowing WARP reserved bytes [1:4] without clobbering custom H1..H4.
+func (a *AmneziaConfig) usesStandardHeaders() bool {
+	if !a.IsEnabled() {
+		return true
+	}
+	return a.H1.Min == uint32(msgTypeInitiation) && a.H1.Max == uint32(msgTypeInitiation) &&
+		a.H2.Min == uint32(msgTypeResponse) && a.H2.Max == uint32(msgTypeResponse) &&
+		a.H3.Min == uint32(msgTypeCookieReply) && a.H3.Max == uint32(msgTypeCookieReply) &&
+		a.H4.Min == uint32(msgTypeTransport) && a.H4.Max == uint32(msgTypeTransport)
+}
+
+// classifyTransportFallback checks whether raw can be interpreted as a transport
+// packet when an AmneziaWG control packet handler rejected it (e.g. overlapping sizes).
+func (a *AmneziaConfig) classifyTransportFallback(raw []byte) ([]byte, bool) {
+	if !a.IsEnabled() || len(raw) < a.S4+msgTransportMinSize {
+		return nil, false
+	}
+	hdr := binary.LittleEndian.Uint32(raw[a.S4 : a.S4+4])
+	if a.H4.Contains(hdr) {
+		return raw[a.S4:], true
+	}
+	return nil, false
 }
 
 // ClassifyPacket identifies an inbound WireGuard or AmneziaWG packet.

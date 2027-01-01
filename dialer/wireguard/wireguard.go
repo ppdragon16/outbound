@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -176,7 +177,10 @@ func parseDNSList(raw string) ([]netip.AddrPort, error) {
 	out := make([]netip.AddrPort, 0, len(parts))
 	for _, p := range parts {
 		if ap, err := netip.ParseAddrPort(p); err == nil {
-			out = append(out, ap)
+			if ap.Port() == 0 {
+				return nil, fmt.Errorf("%w: invalid DNS server port 0 in %q", dialer.InvalidParameterErr, p)
+			}
+			out = append(out, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 			continue
 		}
 		ip, err := netip.ParseAddr(p)
@@ -229,16 +233,31 @@ func parsePeersJSON(raw string) ([]wgproto.PeerConfig, error) {
 		return nil, fmt.Errorf("%w: decode peers JSON: %v", dialer.InvalidParameterErr, err)
 	}
 	peers := make([]wgproto.PeerConfig, 0, len(list))
+	seenPub := make(map[wgproto.Key]struct{}, len(list))
 	for i, pj := range list {
 		ep := pj.Endpoint
 		if ep == "" && pj.Server != "" && pj.Port > 0 {
 			ep = net.JoinHostPort(strings.Trim(pj.Server, "[]"), strconv.Itoa(int(pj.Port)))
 		}
+		if ep != "" {
+			host, portStr, serr := net.SplitHostPort(ep)
+			if serr != nil || host == "" {
+				return nil, fmt.Errorf("%w: peer %d invalid endpoint %q", dialer.InvalidParameterErr, i, ep)
+			}
+			portNum, perr := strconv.Atoi(portStr)
+			if perr != nil || portNum < 1 || portNum > 65535 {
+				return nil, fmt.Errorf("%w: peer %d invalid endpoint port %q", dialer.InvalidParameterErr, i, portStr)
+			}
+		}
 		pubStr := firstString(pj.PublicKey, pj.PublicKeyDash, pj.PublicKeyCamel)
 		pub, err := wgproto.ParseKey(pubStr)
-		if err != nil {
+		if err != nil || pub.IsZero() {
 			return nil, fmt.Errorf("%w: peer %d public key: %v", dialer.InvalidParameterErr, i, err)
 		}
+		if _, dup := seenPub[pub]; dup {
+			return nil, fmt.Errorf("%w: peer %d duplicate public key", dialer.InvalidParameterErr, i)
+		}
+		seenPub[pub] = struct{}{}
 		var psk wgproto.Key
 		if pskStr := firstString(pj.PresharedKey, pj.PreSharedKey, pj.PreSharedKeyDash, pj.PresharedKeyCamel); pskStr != "" {
 			psk, err = wgproto.ParseKey(pskStr)
@@ -272,8 +291,8 @@ func parsePeersJSON(raw string) ([]wgproto.PeerConfig, error) {
 		if ka == 0 {
 			ka = pj.KeepaliveInterval
 		}
-		if ka < 0 {
-			return nil, fmt.Errorf("%w: peer %d negative keepalive", dialer.InvalidParameterErr, i)
+		if ka < 0 || int64(ka) > math.MaxInt64/int64(time.Second) {
+			return nil, fmt.Errorf("%w: peer %d invalid keepalive %d", dialer.InvalidParameterErr, i, ka)
 		}
 		peers = append(peers, wgproto.PeerConfig{
 			Endpoint:            ep,
@@ -310,7 +329,7 @@ func ParseWireGuardURL(link string) (*WireGuard, error) {
 		privStr = dialer.FirstNonEmptyQuery(q, "private_key", "privatekey", "private-key")
 	}
 	privKey, err := wgproto.ParseKey(privStr)
-	if err != nil {
+	if err != nil || privKey.IsZero() || wgproto.PublicKey(privKey).IsZero() {
 		return nil, fmt.Errorf("%w: private key: %v", dialer.InvalidParameterErr, err)
 	}
 
@@ -373,7 +392,7 @@ func ParseWireGuardURL(link string) (*WireGuard, error) {
 		}
 		pubStr := dialer.FirstNonEmptyQuery(q, "publickey", "public_key", "public-key", "peer_public_key", "pub")
 		pubKey, err := wgproto.ParseKey(pubStr)
-		if err != nil {
+		if err != nil || pubKey.IsZero() {
 			return nil, fmt.Errorf("%w: public key: %v", dialer.InvalidParameterErr, err)
 		}
 		var psk wgproto.Key
@@ -395,9 +414,13 @@ func ParseWireGuardURL(link string) (*WireGuard, error) {
 			}
 			allowed = append(allowed, pr)
 		}
-		ka, err := dialer.ParseDurationSeconds(q, "keepalive", "persistent_keepalive", "persistent-keepalive", "persistent_keepalive_interval")
-		if err != nil {
-			return nil, err
+		var ka time.Duration
+		rawKA := strings.TrimSpace(dialer.FirstNonEmptyQuery(q, "keepalive", "persistent_keepalive", "persistent-keepalive", "persistent_keepalive_interval"))
+		if rawKA != "" && rawKA != "0" && rawKA != "0s" {
+			ka, err = dialer.ParseDurationSeconds(q, "keepalive", "persistent_keepalive", "persistent-keepalive", "persistent_keepalive_interval")
+			if err != nil {
+				return nil, err
+			}
 		}
 		peers = append(peers, wgproto.PeerConfig{
 			Endpoint:            u.Host,
@@ -407,6 +430,12 @@ func ParseWireGuardURL(link string) (*WireGuard, error) {
 			PersistentKeepalive: ka,
 			Reserved:            reserved,
 		})
+	}
+
+	for i, p := range peers {
+		if _, err := wgproto.SharedSecret(privKey, p.PublicKey); err != nil {
+			return nil, fmt.Errorf("%w: peer %d public key: %v", dialer.InvalidParameterErr, i, err)
+		}
 	}
 
 	var amz wgproto.AmneziaConfig
@@ -499,7 +528,7 @@ func (w *WireGuard) ExportToURL() string {
 	if w.RefreshInterval > 0 {
 		q.Set("refresh_interval", formatDurationCompact(w.RefreshInterval))
 	}
-	if len(w.Peers) == 1 {
+	if len(w.Peers) == 1 && w.Peers[0].Endpoint != "" {
 		p := w.Peers[0]
 		u.Host = p.Endpoint
 		q.Set("publickey", p.PublicKey.Base64())
@@ -519,7 +548,7 @@ func (w *WireGuard) ExportToURL() string {
 		if p.PersistentKeepalive > 0 {
 			q.Set("keepalive", formatDurationCompact(p.PersistentKeepalive))
 		}
-	} else if len(w.Peers) > 1 {
+	} else if len(w.Peers) >= 1 {
 		u.Host = w.Peers[0].Endpoint
 		list := make([]peerJSON, len(w.Peers))
 		for i, p := range w.Peers {

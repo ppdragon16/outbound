@@ -89,7 +89,19 @@ func (d *Dialer) Alive() bool {
 func (d *Dialer) Connect() error {
 	d.lifecycleMu.Lock()
 	d.closed = false
+	dev := d.dev
 	d.lifecycleMu.Unlock()
+	if dev != nil {
+		// Reset stale UDP socket bound to a previous parent dialer on failover.
+		dev.udpMu.Lock()
+		old := dev.udpConn
+		dev.udpConn = nil
+		dev.udpConnFast.Store(nil)
+		dev.udpMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+	}
 	if d.parentDialer != nil {
 		return d.parentDialer.Connect()
 	}
@@ -143,7 +155,7 @@ func resolveAddrForTunnel(ctx context.Context, dev *Device, network, address str
 	if dev.dns != nil {
 		ips, err = dev.dns.resolve(ctx, dev.stack, host, wantV4, wantV6)
 	} else {
-		ips, err = resolveHostIPs(ctx, host, wantV4, wantV6)
+		ips, err = resolveHostIPs(ctx, dev.parentDialer, host, wantV4, wantV6)
 	}
 	if err != nil {
 		return nil, err

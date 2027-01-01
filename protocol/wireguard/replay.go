@@ -17,11 +17,6 @@ const (
 	replayBitMask     = replayBlockBits - 1
 )
 
-func (f *replayFilter) reset() {
-	f.last = 0
-	clear(f.ring[:])
-}
-
 func (f *replayFilter) validate(counter, limit uint64) bool {
 	if counter >= limit {
 		return false

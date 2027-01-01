@@ -203,3 +203,59 @@ func (p *preboundDialer) DialContext(context.Context, string, string) (net.Conn,
 func (p *preboundDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return &direct.PacketConn{UDPConn: p.pc}, nil
 }
+
+func TestWireGuardURLHardening(t *testing.T) {
+	cPriv, _ := wgproto.GeneratePrivateKey()
+	sPriv, _ := wgproto.GeneratePrivateKey()
+	sPub := wgproto.PublicKey(sPriv)
+	var zeroKey wgproto.Key
+
+	// ?keepalive=0 must be accepted.
+	link := "wireguard://" + url.QueryEscape(cPriv.Base64()) + "@1.2.3.4:51820" +
+		"?address=10.0.0.2/32&publickey=" + url.QueryEscape(sPub.Base64()) + "&keepalive=0"
+	w, err := ParseWireGuardURL(link)
+	if err != nil {
+		t.Fatalf("expected keepalive=0 to succeed, got: %v", err)
+	}
+	if w.Peers[0].PersistentKeepalive != 0 {
+		t.Fatalf("expected keepalive 0, got %v", w.Peers[0].PersistentKeepalive)
+	}
+
+	// Zero private key rejected.
+	zeroPrivLink := "wireguard://" + url.QueryEscape(zeroKey.Base64()) + "@1.2.3.4:51820" +
+		"?address=10.0.0.2/32&publickey=" + url.QueryEscape(sPub.Base64())
+	if _, err := ParseWireGuardURL(zeroPrivLink); err == nil {
+		t.Fatal("expected zero private key to be rejected")
+	}
+
+	// Low-order / zero public key rejected.
+	zeroPubLink := "wireguard://" + url.QueryEscape(cPriv.Base64()) + "@1.2.3.4:51820" +
+		"?address=10.0.0.2/32&publickey=" + url.QueryEscape(zeroKey.Base64())
+	if _, err := ParseWireGuardURL(zeroPubLink); err == nil {
+		t.Fatal("expected zero public key to be rejected")
+	}
+	var lowOrder wgproto.Key
+	lowOrder[0] = 1
+	lowOrderLink := "wireguard://" + url.QueryEscape(cPriv.Base64()) + "@1.2.3.4:51820" +
+		"?address=10.0.0.2/32&publickey=" + url.QueryEscape(lowOrder.Base64())
+	if _, err := ParseWireGuardURL(lowOrderLink); err == nil {
+		t.Fatal("expected low-order public key to be rejected")
+	}
+
+	// Single empty-endpoint peer exports via peers= and round-trips cleanly.
+	single := &WireGuard{
+		Name:           "no-ep",
+		Scheme:         "wireguard",
+		PrivateKey:     cPriv,
+		LocalAddresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
+		Peers:          []wgproto.PeerConfig{{PublicKey: sPub}},
+	}
+	exported := single.ExportToURL()
+	reparsed, err := ParseWireGuardURL(exported)
+	if err != nil {
+		t.Fatalf("round-trip empty-endpoint ExportToURL failed: %v (url=%s)", err, exported)
+	}
+	if len(reparsed.Peers) != 1 || reparsed.Peers[0].PublicKey != sPub || reparsed.Peers[0].Endpoint != "" {
+		t.Fatalf("unexpected reparsed peers: %+v", reparsed.Peers)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/wireguard/netstack"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -69,7 +70,6 @@ type Device struct {
 	udpMu       sync.Mutex
 	udpConn     net.PacketConn
 	udpConnFast atomic.Pointer[cachedUDPConn]
-	udpDone     chan struct{}
 	recvLoopWG  sync.WaitGroup
 	started     atomic.Bool
 	closed      atomic.Bool
@@ -102,6 +102,9 @@ func NewDevice(cfg Config, parentDialer netproxy.Dialer) (*Device, error) {
 	amz.counter = nil // allocate a fresh per-device CPS counter in Validate
 	if err := amz.Validate(); err != nil {
 		return nil, err
+	}
+	if parentDialer == nil {
+		parentDialer = direct.Direct
 	}
 	refresh := cfg.RefreshInterval
 	if refresh <= 0 {
@@ -140,6 +143,21 @@ func NewDevice(cfg Config, parentDialer netproxy.Dialer) (*Device, error) {
 			_ = st.Close()
 			cancel()
 			return nil, fmt.Errorf("wireguard: peer %d missing public key", i)
+		}
+		if pcfg.PublicKey == d.publicKey {
+			_ = st.Close()
+			cancel()
+			return nil, fmt.Errorf("wireguard: peer %d public key matches device public key", i)
+		}
+		if _, dup := d.peersByPub[pcfg.PublicKey]; dup {
+			_ = st.Close()
+			cancel()
+			return nil, fmt.Errorf("wireguard: duplicate peer public key at index %d", i)
+		}
+		if pcfg.Reserved != ([3]byte{}) && !d.amnezia.usesStandardHeaders() {
+			_ = st.Close()
+			cancel()
+			return nil, fmt.Errorf("wireguard: peer %d reserved bytes require standard H1..H4 headers", i)
 		}
 		if d.dialTarget == "" && pcfg.Endpoint != "" {
 			d.dialTarget = pcfg.Endpoint
@@ -181,8 +199,20 @@ func (d *Device) Start(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if _, err := d.ensureUDPConn(d.ctx); err != nil {
-		return err
+	if d.udpConnFast.Load() == nil {
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := d.ensureUDPConn(d.ctx)
+			errCh <- err
+		}()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if d.started.CompareAndSwap(false, true) {
 		for _, p := range d.peers {
@@ -210,7 +240,32 @@ func (d *Device) Close() error {
 		_ = conn.Close()
 	}
 	d.recvLoopWG.Wait()
-	return d.stack.Close()
+	err := d.stack.Close()
+	for _, p := range d.peers {
+		p.drainTxQueue()
+		// Wait for any in-flight handshake initiation to exit before zeroizing secrets.
+		p.initMu.Lock()
+		p.initMu.Unlock()
+		p.hs.mu.Lock()
+		d.indexTable.delete(p.hs.localIndex)
+		p.hs.clearLocked()
+		zeroBytes(p.hs.presharedKey[:])
+		zeroBytes(p.hs.precomputedStaticStatic[:])
+		p.hs.mu.Unlock()
+		zeroBytes(p.presharedKey[:])
+		p.cookies.mu.Lock()
+		zeroBytes(p.cookies.encKey[:])
+		zeroBytes(p.cookies.mac1Key[:])
+		zeroBytes(p.cookies.cookie[:])
+		p.cookies.mu.Unlock()
+	}
+	zeroBytes(d.privateKey[:])
+	d.cookies.mu.Lock()
+	zeroBytes(d.cookies.secret[:])
+	zeroBytes(d.cookies.encKey[:])
+	zeroBytes(d.cookies.mac1Key[:])
+	d.cookies.mu.Unlock()
+	return err
 }
 
 func (d *Device) ensureUDPConn(ctx context.Context) (*cachedUDPConn, error) {
@@ -237,10 +292,8 @@ func (d *Device) ensureUDPConn(ctx context.Context) (*cachedUDPConn, error) {
 	}
 	d.udpConn = pc
 	d.udpConnFast.Store(cached)
-	done := make(chan struct{})
-	d.udpDone = done
 	d.recvLoopWG.Add(1)
-	go d.recvLoop(pc, done)
+	go d.recvLoop(pc)
 	d.udpMu.Unlock()
 	return cached, nil
 }
@@ -278,9 +331,8 @@ func (d *Device) sendUDP(pkt []byte, ep netip.AddrPort) error {
 	return err
 }
 
-func (d *Device) recvLoop(pc net.PacketConn, done chan struct{}) {
+func (d *Device) recvLoop(pc net.PacketConn) {
 	defer d.recvLoopWG.Done()
-	defer close(done)
 
 	buf := make([]byte, 65536)
 	type addrPortReader interface {
@@ -305,6 +357,9 @@ func (d *Device) recvLoop(pc net.PacketConn, done chan struct{}) {
 			}
 		}
 		if err != nil {
+			if !d.closed.Load() && !isFatalUDPSendErr(err) {
+				continue
+			}
 			d.udpMu.Lock()
 			if d.udpConn == pc {
 				d.udpConn = nil
@@ -378,11 +433,23 @@ func (d *Device) handleIncomingUDP(raw []byte, from netip.AddrPort) {
 	}
 	switch msgType {
 	case msgTypeInitiation:
-		d.handleInitiation(payload, from)
+		if !d.handleInitiation(payload, from) && d.amnezia.IsEnabled() {
+			if tp, ok := d.amnezia.classifyTransportFallback(raw); ok {
+				d.handleTransport(tp, from)
+			}
+		}
 	case msgTypeResponse:
-		d.handleResponse(payload, from)
+		if !d.handleResponse(payload, from) && d.amnezia.IsEnabled() {
+			if tp, ok := d.amnezia.classifyTransportFallback(raw); ok {
+				d.handleTransport(tp, from)
+			}
+		}
 	case msgTypeCookieReply:
-		d.handleCookieReply(payload)
+		if !d.handleCookieReply(payload) && d.amnezia.IsEnabled() {
+			if tp, ok := d.amnezia.classifyTransportFallback(raw); ok {
+				d.handleTransport(tp, from)
+			}
+		}
 	case msgTypeTransport:
 		d.handleTransport(payload, from)
 	}
@@ -415,6 +482,7 @@ func (d *Device) createInitiation(p *Peer) ([]byte, error) {
 
 	ss, err := SharedSecret(eph, p.hs.remoteStatic)
 	if err != nil {
+		d.indexTable.delete(p.hs.localIndex)
 		p.hs.clearLocked()
 		return nil, err
 	}
@@ -444,13 +512,13 @@ func (d *Device) createInitiation(p *Peer) ([]byte, error) {
 	return raw, nil
 }
 
-func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
+func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) bool {
 	if !d.cookies.checkMAC1(payload) {
-		return
+		return false
 	}
 	var msg msgInitiation
 	if err := msg.unmarshal(payload); err != nil {
-		return
+		return false
 	}
 	if d.isUnderLoad() {
 		srcBytes, _ := from.MarshalBinary()
@@ -462,7 +530,7 @@ func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
 				wire := d.amnezia.wrapOutgoing(msgTypeCookieReply, raw)
 				_ = d.sendUDP(wire, from)
 			}
-			return
+			return true
 		}
 	}
 
@@ -482,27 +550,27 @@ func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
 
 	ss, err := SharedSecret(d.privateKey, msg.ephemeral)
 	if err != nil {
-		return
+		return false
 	}
 	kdf2(&chainKey, &key, chainKey[:], ss[:])
 	zeroBytes(ss[:])
 	aead, _ := chacha20poly1305.New(key[:])
 	var peerPub Key
 	if _, err := aead.Open(peerPub[:0], zeroNonce[:], msg.static[:], hash[:]); err != nil {
-		return
+		return false
 	}
 	mixHash(&hash, &hash, msg.static[:])
 
 	peer := d.peersByPub[peerPub]
 	if peer == nil {
-		return
+		return false
 	}
 
 	kdf2(&chainKey, &key, chainKey[:], peer.hs.precomputedStaticStatic[:])
 	aead, _ = chacha20poly1305.New(key[:])
 	var ts tai64nStamp
 	if _, err := aead.Open(ts[:0], zeroNonce[:], msg.timestamp[:], hash[:]); err != nil {
-		return
+		return false
 	}
 	mixHash(&hash, &hash, msg.timestamp[:])
 
@@ -514,7 +582,7 @@ func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
 	flood := !peer.hs.lastInitConsumed.IsZero() && now.Sub(peer.hs.lastInitConsumed) < handshakeInitiationRate
 	if replay || flood {
 		peer.hs.mu.Unlock()
-		return
+		return true
 	}
 	peer.hs.lastTimestamp = ts
 	peer.hs.lastInitConsumed = now
@@ -526,14 +594,15 @@ func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
 
 	rawResp, err := d.createResponseLocked(peer)
 	if err != nil {
+		d.indexTable.delete(peer.hs.localIndex)
 		peer.hs.clearLocked()
 		peer.hs.mu.Unlock()
-		return
+		return true
 	}
 	kp, isInit, startedAt, toDelete, err := peer.beginSymmetricSessionLocked()
 	peer.hs.mu.Unlock()
 	if err != nil {
-		return
+		return true
 	}
 	peer.finishSymmetricSession(kp, isInit, startedAt, toDelete)
 
@@ -541,10 +610,11 @@ func (d *Device) handleInitiation(payload []byte, from netip.AddrPort) {
 		peer.setEndpoint(from)
 	}
 	wire := d.amnezia.wrapOutgoing(msgTypeResponse, rawResp)
-	if !d.amnezia.IsEnabled() {
+	if d.amnezia.usesStandardHeaders() {
 		copy(wire[1:4], peer.reserved[:])
 	}
 	_ = d.sendUDP(wire, from)
+	return true
 }
 
 func (d *Device) createResponseLocked(p *Peer) ([]byte, error) {
@@ -602,24 +672,24 @@ func (d *Device) createResponseLocked(p *Peer) ([]byte, error) {
 	return raw, nil
 }
 
-func (d *Device) handleResponse(payload []byte, from netip.AddrPort) {
+func (d *Device) handleResponse(payload []byte, from netip.AddrPort) bool {
 	if !d.cookies.checkMAC1(payload) {
-		return
+		return false
 	}
 	var msg msgResponse
 	if err := msg.unmarshal(payload); err != nil {
-		return
+		return false
 	}
 	entry, ok := d.indexTable.lookup(msg.receiver)
 	if !ok || !entry.handshake || entry.peer == nil {
-		return
+		return false
 	}
 	p := entry.peer
 
 	p.hs.mu.Lock()
 	if p.hs.state != hsInitCreated || p.hs.localIndex != msg.receiver {
 		p.hs.mu.Unlock()
-		return
+		return false
 	}
 	hash := p.hs.hash
 	chainKey := p.hs.chainKey
@@ -632,14 +702,14 @@ func (d *Device) handleResponse(payload []byte, from netip.AddrPort) {
 
 	ss, err := SharedSecret(localEph, msg.ephemeral)
 	if err != nil {
-		return
+		return false
 	}
 	mixKey(&chainKey, &chainKey, ss[:])
 	zeroBytes(ss[:])
 
 	ss, err = SharedSecret(d.privateKey, msg.ephemeral)
 	if err != nil {
-		return
+		return false
 	}
 	mixKey(&chainKey, &chainKey, ss[:])
 	zeroBytes(ss[:])
@@ -652,14 +722,14 @@ func (d *Device) handleResponse(payload []byte, from netip.AddrPort) {
 	aead, _ := chacha20poly1305.New(key[:])
 	zeroBytes(key[:])
 	if _, err := aead.Open(nil, zeroNonce[:], msg.empty[:], hash[:]); err != nil {
-		return
+		return false
 	}
 	mixHash(&hash, &hash, msg.empty[:])
 
 	p.hs.mu.Lock()
 	if p.hs.state != hsInitCreated || p.hs.localIndex != msg.receiver {
 		p.hs.mu.Unlock()
-		return
+		return false
 	}
 	p.hs.hash = hash
 	p.hs.chainKey = chainKey
@@ -671,7 +741,7 @@ func (d *Device) handleResponse(payload []byte, from netip.AddrPort) {
 	zeroBytes(hash[:])
 	zeroBytes(chainKey[:])
 	if err != nil {
-		return
+		return true
 	}
 	p.finishSymmetricSession(kp, isInit, startedAt, toDelete)
 
@@ -688,18 +758,19 @@ func (d *Device) handleResponse(payload []byte, from netip.AddrPort) {
 	} else {
 		p.sendKeepalive()
 	}
+	return true
 }
 
-func (d *Device) handleCookieReply(payload []byte) {
+func (d *Device) handleCookieReply(payload []byte) bool {
 	var msg msgCookieReply
 	if err := msg.unmarshal(payload); err != nil {
-		return
+		return false
 	}
 	entry, ok := d.indexTable.lookup(msg.receiver)
 	if !ok || entry.peer == nil {
-		return
+		return false
 	}
-	entry.peer.cookies.consumeReply(&msg)
+	return entry.peer.cookies.consumeReply(&msg)
 }
 
 func (d *Device) handleTransport(payload []byte, from netip.AddrPort) {
@@ -740,7 +811,15 @@ func (d *Device) handleTransport(payload []byte, from netip.AddrPort) {
 	if from.IsValid() {
 		p.setEndpoint(from)
 	}
-	p.lastRecvData.Store(time.Now().UnixNano())
+	now := time.Now()
+	p.lastRecvData.Store(now.UnixNano())
+	p.dpdPending.Store(false)
+	// Receive-side rekey check (WireGuard §6.2): keep long-lived sessions fresh.
+	if kpAge := now.Sub(kp.created); (kp.isInitiator && kpAge >= rekeyAfterTime) ||
+		(!kp.isInitiator && kpAge >= rejectAfterTime-keepaliveTimeout-rekeyTimeout) {
+		p.needNewHandshake.Store(true)
+		p.sendHandshakeInitiation(false)
+	}
 
 	if len(plaintext) == 0 {
 		// Keepalive message.

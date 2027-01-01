@@ -661,3 +661,96 @@ func (c *inspectPacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, err
 func (c *inspectPacketConn) WriteToAddrPort(b []byte, ap netip.AddrPort) (int, error) {
 	return c.WriteToUDPAddrPort(b, ap)
 }
+
+func TestWireGuardHardeningValidationsAndDNS(t *testing.T) {
+	// ParseHeaderRange rejects explicit 0 and 0-N.
+	if _, err := ParseHeaderRange("0"); err == nil {
+		t.Fatal("expected ParseHeaderRange(0) error")
+	}
+	if _, err := ParseHeaderRange("0-5"); err == nil {
+		t.Fatal("expected ParseHeaderRange(0-5) error")
+	}
+
+	// AmneziaWG rejects S1+148 == S3+64 and S2+92 == S3+64.
+	amz := AmneziaConfig{S1: 16, S3: 100} // 164 == 164
+	if err := amz.Validate(); err == nil {
+		t.Fatal("expected S1+148 == S3+64 validation error")
+	}
+	amz2 := AmneziaConfig{S2: 12, S3: 40} // 104 == 104
+	if err := amz2.Validate(); err == nil {
+		t.Fatal("expected S2+92 == S3+64 validation error")
+	}
+
+	// AmneziaWG transport fallback matches H4 when control check fails.
+	amz3 := AmneziaConfig{H1: HeaderRange{10, 20}, H2: HeaderRange{30, 40}, H3: HeaderRange{50, 60}, H4: HeaderRange{10, 20}}
+	_ = amz3.H1 // overlapping rejected in Validate; test classifyTransportFallback directly
+	amzFB := AmneziaConfig{S4: 2, H4: HeaderRange{100, 200}}
+	_ = amzFB.Validate()
+	pkt := make([]byte, 2+msgTransportMinSize)
+	binary.LittleEndian.PutUint32(pkt[2:6], 150)
+	if tp, ok := amzFB.classifyTransportFallback(pkt); !ok || len(tp) != msgTransportMinSize {
+		t.Fatalf("classifyTransportFallback failed: ok=%v len=%d", ok, len(tp))
+	}
+
+	// NewDevice rejects self peer, duplicate peer, and reserved bytes with custom H1..H4.
+	priv, pub := mustGenKey(t)
+	_, peerPub := mustGenKey(t)
+	basePrefix := []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")}
+	if _, err := NewDevice(Config{
+		PrivateKey:     priv,
+		LocalAddresses: basePrefix,
+		Peers:          []PeerConfig{{PublicKey: pub}},
+	}, nil); err == nil {
+		t.Fatal("expected self peer rejection")
+	}
+	if _, err := NewDevice(Config{
+		PrivateKey:     priv,
+		LocalAddresses: basePrefix,
+		Peers:          []PeerConfig{{PublicKey: peerPub}, {PublicKey: peerPub}},
+	}, nil); err == nil {
+		t.Fatal("expected duplicate peer rejection")
+	}
+	if _, err := NewDevice(Config{
+		PrivateKey:     priv,
+		LocalAddresses: basePrefix,
+		Amnezia:        AmneziaConfig{H1: HeaderRange{10, 10}, H2: HeaderRange{20, 20}, H3: HeaderRange{30, 30}, H4: HeaderRange{40, 40}},
+		Peers:          []PeerConfig{{PublicKey: peerPub, Reserved: [3]byte{1, 2, 3}}},
+	}, nil); err == nil {
+		t.Fatal("expected reserved+custom-header rejection")
+	}
+
+	// parseDNSResponse validates QNAME/QTYPE and preserves TTL=0.
+	buildResp := func(txID uint16, qname string, qtype uint16, ttl uint32, ip [4]byte) []byte {
+		q, err := encodeDNSQuery(txID, qname, qtype)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := append([]byte(nil), q...)
+		binary.BigEndian.PutUint16(resp[2:4], 0x8180) // QR=1, RD=1, RA=1
+		binary.BigEndian.PutUint16(resp[6:8], 1)      // ANCOUNT=1
+		// Answer: pointer to qname (0xc00c), type, class IN, ttl, rdlen=4, ip
+		var ans [16]byte
+		ans[0], ans[1] = 0xc0, 0x0c
+		binary.BigEndian.PutUint16(ans[2:4], qtype)
+		binary.BigEndian.PutUint16(ans[4:6], 1)
+		binary.BigEndian.PutUint32(ans[6:10], ttl)
+		binary.BigEndian.PutUint16(ans[10:12], 4)
+		copy(ans[12:16], ip[:])
+		return append(resp, ans[:]...)
+	}
+	r := buildResp(0x1234, "example.com", 1, 0, [4]byte{1, 2, 3, 4})
+	addrs, ttl, err := parseDNSResponse(r, 0x1234, "example.com", 1)
+	if err != nil || len(addrs) != 1 || ttl != 0 {
+		t.Fatalf("expected TTL=0 valid response, got addrs=%v ttl=%v err=%v", addrs, ttl, err)
+	}
+	if _, _, err := parseDNSResponse(r, 0x1234, "other.com", 1); err == nil {
+		t.Fatal("expected QNAME mismatch error")
+	}
+	if _, _, err := parseDNSResponse(r, 0x1234, "example.com", 28); err == nil {
+		t.Fatal("expected QTYPE mismatch error")
+	}
+	// Truncated answer RDATA returns error.
+	if _, _, err := parseDNSResponse(r[:len(r)-2], 0x1234, "example.com", 1); err == nil {
+		t.Fatal("expected truncated answer error")
+	}
+}
