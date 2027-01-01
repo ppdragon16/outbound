@@ -1,0 +1,251 @@
+package snell
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
+)
+
+func init() {
+	protocol.Register("snell", NewDialer)
+}
+
+// Config configures a Snell v4/v6 protocol dialer.
+type Config struct {
+	Version int
+	PSK     []byte
+	UserKey []byte
+	Mode    V6Mode
+	Reuse   bool
+}
+
+// Dialer implements netproxy.Dialer for Snell v4 (compatible with v5 TCP) and v6.
+type Dialer struct {
+	protocol.StatelessDialer
+	proxyAddress string
+	version      int
+	psk          []byte
+	userKey      []byte
+	mode         V6Mode
+	reuse        bool
+	profile      *v6Profile
+	pool         *sessionPool
+}
+
+// NewDialer constructs a Snell protocol dialer from header.Feature1 (*Config).
+func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.Dialer, error) {
+	if parentDialer == nil {
+		return nil, errors.New("snell: nil parent dialer")
+	}
+	cfg, ok := header.Feature1.(*Config)
+	if !ok || cfg == nil {
+		return nil, fmt.Errorf("snell: invalid feature config %T", header.Feature1)
+	}
+	ver := cfg.Version
+	if ver == 0 || ver == Version5 {
+		ver = Version4
+	}
+	if ver != Version4 && ver != Version6 {
+		return nil, fmt.Errorf("snell: unsupported version %d (want 4, 5, or 6)", cfg.Version)
+	}
+	if len(cfg.PSK) == 0 {
+		return nil, errors.New("snell: missing PSK")
+	}
+	if len(cfg.UserKey) > MaxClientIDLen {
+		return nil, fmt.Errorf("snell: userkey exceeds %d bytes", MaxClientIDLen)
+	}
+	var profile *v6Profile
+	if ver == Version6 {
+		if err := ValidateV6PSK(cfg.PSK); err != nil {
+			return nil, err
+		}
+		if cfg.Mode != V6ModeDefault && cfg.Mode != V6ModeUnshaped && cfg.Mode != V6ModeUnsafeRaw {
+			return nil, fmt.Errorf("snell: invalid v6 mode %d", cfg.Mode)
+		}
+		if cfg.Mode == V6ModeDefault {
+			profile = newV6Profile(cfg.PSK)
+		}
+	} else if cfg.Mode != V6ModeDefault {
+		return nil, errors.New("snell: mode is only supported on version 6")
+	}
+
+	psk := append([]byte(nil), cfg.PSK...)
+	var userKey []byte
+	if len(cfg.UserKey) > 0 {
+		userKey = append([]byte(nil), cfg.UserKey...)
+	}
+	d := &Dialer{
+		StatelessDialer: protocol.StatelessDialer{
+			ParentDialer: parentDialer,
+		},
+		proxyAddress: header.ProxyAddress,
+		version:      ver,
+		psk:          psk,
+		userKey:      userKey,
+		mode:         cfg.Mode,
+		reuse:        cfg.Reuse,
+		profile:      profile,
+	}
+	if cfg.Reuse {
+		d.pool = newSessionPool()
+	}
+	return d, nil
+}
+
+func (d *Dialer) Disconnect() error {
+	if d.pool != nil {
+		d.pool.close()
+	}
+	if d.ParentDialer != nil {
+		return d.ParentDialer.Disconnect()
+	}
+	return nil
+}
+
+func parseTarget(addr string) (host string, port uint16, err error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, err
+	}
+	if len(host) == 0 || len(host) > 255 {
+		return "", 0, fmt.Errorf("snell: invalid target host %q", host)
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || p == 0 {
+		return "", 0, fmt.Errorf("snell: invalid target port %q", portStr)
+	}
+	return host, uint16(p), nil
+}
+
+func withContextDeadline(ctx context.Context, conn net.Conn, fn func() error) error {
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	err := fn()
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil {
+		_ = conn.SetDeadline(time.Time{})
+	}
+	return err
+}
+
+func (d *Dialer) dialRawSession(ctx context.Context) (*snellSession, error) {
+	start := time.Now()
+	conn, err := d.ParentDialer.DialContext(ctx, "tcp", d.proxyAddress)
+	if err != nil {
+		return nil, err
+	}
+	protocol.ReportHandshake(d.proxyAddress, time.Since(start))
+	return newSnellSession(conn, d.version, d.psk, d.mode, d.profile), nil
+}
+
+func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	switch network {
+	case "tcp":
+		host, port, err := parseTarget(addr)
+		if err != nil {
+			return nil, err
+		}
+		if d.reuse {
+			if d.pool.isClosed() {
+				return nil, net.ErrClosed
+			}
+			for s := d.pool.take(); s != nil; s = d.pool.take() {
+				err := withContextDeadline(ctx, s.conn, func() error {
+					return s.writeConnectRequest(CommandConnectV2, d.userKey, host, port)
+				})
+				if err == nil {
+					if d.pool.isClosed() {
+						_ = s.close()
+						return nil, net.ErrClosed
+					}
+					return &reuseConn{s: s, pool: d.pool}, nil
+				}
+				_ = s.close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+			if d.pool.isClosed() {
+				return nil, net.ErrClosed
+			}
+			s, err := d.dialRawSession(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if d.pool.isClosed() {
+				_ = s.close()
+				return nil, net.ErrClosed
+			}
+			err = withContextDeadline(ctx, s.conn, func() error {
+				return s.writeConnectRequest(CommandConnectV2, d.userKey, host, port)
+			})
+			if err != nil {
+				_ = s.close()
+				return nil, err
+			}
+			if d.pool.isClosed() {
+				_ = s.close()
+				return nil, net.ErrClosed
+			}
+			return &reuseConn{s: s, pool: d.pool}, nil
+		}
+		s, err := d.dialRawSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		err = withContextDeadline(ctx, s.conn, func() error {
+			return s.writeConnectRequest(CommandConnect, d.userKey, host, port)
+		})
+		if err != nil {
+			_ = s.close()
+			return nil, err
+		}
+		return &streamConn{s: s}, nil
+
+	case "udp":
+		pc, err := d.ListenPacket(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &netproxy.BindPacketConn{
+			PacketConn: pc,
+			Address:    netproxy.NewAddr("udp", addr),
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
+	}
+}
+
+func (d *Dialer) ListenPacket(ctx context.Context, _ string) (net.PacketConn, error) {
+	s, err := d.dialRawSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = withContextDeadline(ctx, s.conn, func() error {
+		if err := s.writeUDPRequest(d.userKey); err != nil {
+			return err
+		}
+		// Wait for ReplyTunnel before returning so datagrams are never coalesced
+		// with CommandUDP (rejected by snell-server v6).
+		return s.readReply()
+	})
+	if err != nil {
+		_ = s.close()
+		return nil, err
+	}
+	return newPacketConn(s), nil
+}
