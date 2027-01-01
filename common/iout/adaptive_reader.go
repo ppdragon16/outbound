@@ -54,11 +54,6 @@ func NewAdaptiveReader(r io.Reader) *AdaptiveReader {
 	return &AdaptiveReader{conn: r, buf: pool.GetBuffer(minAdaptiveReadBufferSize)}
 }
 
-// release returns the buffer to the pool. Call exactly once when the reader
-// is done - i.e. when recvLoop exits. The buffer is pooled rather than
-// made because sessions churn (update-sub, reconnects) and recycled buffers
-// let a new session skip the cold allocation; the lifetime discipline is
-// simple because recvLoop is the only user.
 // Release returns the pooled buffer. Call exactly once when the reader is
 // done - i.e. when the owning loop exits. Reads after Release are invalid.
 func (r *AdaptiveReader) Release() {
@@ -66,6 +61,17 @@ func (r *AdaptiveReader) Release() {
 		pool.PutBuffer(r.buf)
 		r.buf = nil
 	}
+}
+
+// ReleaseIfEmpty returns the pooled buffer and reports true when no unread
+// bytes or deferred error remain buffered. Callers must stop using the reader
+// after a true return.
+func (r *AdaptiveReader) ReleaseIfEmpty() bool {
+	if r.start < r.end || r.pendingErr != nil {
+		return false
+	}
+	r.Release()
+	return true
 }
 
 func (r *AdaptiveReader) Read(p []byte) (n int, err error) {

@@ -205,3 +205,51 @@ func TestAdaptiveReaderPreservesTailBytesOnEOF(t *testing.T) {
 		t.Fatalf("read %d bytes (%q), want %d bytes (%q)", len(got), got, len(payload), payload)
 	}
 }
+
+func TestAdaptiveReaderReleaseIfEmpty(t *testing.T) {
+	// Empty reader releases its buffer.
+	rEmpty := NewAdaptiveReader(&chunkReader{})
+	if !rEmpty.ReleaseIfEmpty() {
+		t.Fatal("expected ReleaseIfEmpty to return true on empty reader")
+	}
+	if rEmpty.buf != nil {
+		t.Fatal("expected buf to be nil after ReleaseIfEmpty")
+	}
+
+	// Reader with unread buffered bytes does not release.
+	rUnread := NewAdaptiveReader(&chunkReader{data: []byte("abcdef")})
+	var one [1]byte
+	if n, err := rUnread.Read(one[:]); err != nil || n != 1 {
+		t.Fatalf("initial read got (%d, %v), want (1, nil)", n, err)
+	}
+	if rUnread.ReleaseIfEmpty() {
+		t.Fatal("expected ReleaseIfEmpty to return false with unread bytes")
+	}
+	if rUnread.buf == nil {
+		t.Fatal("expected buf to remain allocated with unread bytes")
+	}
+	rest, err := io.ReadAll(rUnread)
+	if err != nil || string(rest) != "bcdef" {
+		t.Fatalf("drain got (%q, %v), want (%q, nil)", rest, err, "bcdef")
+	}
+	if !rUnread.ReleaseIfEmpty() {
+		t.Fatal("expected ReleaseIfEmpty to return true after draining unread bytes")
+	}
+
+	// Reader with deferred pendingErr does not release.
+	sentinel := errors.New("deferred boom")
+	rErr := NewAdaptiveReader(&singleChunkEOFReader{data: []byte("hi"), err: sentinel})
+	rErr.pendingErr = sentinel
+	if rErr.ReleaseIfEmpty() {
+		t.Fatal("expected ReleaseIfEmpty to return false with pendingErr")
+	}
+	if rErr.buf == nil {
+		t.Fatal("expected buf to remain allocated with pendingErr")
+	}
+	if _, err := rErr.Read(one[:]); !errors.Is(err, sentinel) {
+		t.Fatalf("Read after ReleaseIfEmpty got err=%v, want %v", err, sentinel)
+	}
+	if !rErr.ReleaseIfEmpty() {
+		t.Fatal("expected ReleaseIfEmpty to return true after pendingErr consumed")
+	}
+}
