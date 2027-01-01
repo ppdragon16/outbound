@@ -100,6 +100,18 @@ func extractLinkQuery(link string) (url.Values, bool, error) {
 	return q, true, nil
 }
 
+func isNonTLSScheme(scheme string) bool {
+	switch strings.ToLower(scheme) {
+	case "wireguard", "wg", "awg", "amneziawg",
+		"socks", "socks5", "http",
+		"shadowsocksr", "ssr",
+		"smux", "h2mux", "yamux":
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseNodeOverridesFromLink parses and validates P1-4 per-node overrides from
 // a proxy URI's query string.
 func ParseNodeOverridesFromLink(link string) (NodeOverrides, error) {
@@ -108,7 +120,10 @@ func ParseNodeOverridesFromLink(link string) (NodeOverrides, error) {
 		return NodeOverrides{}, err
 	}
 	var o NodeOverrides
-	o.TLS = tlscert.ParseQuery(q)
+	scheme, _, _ := strings.Cut(link, "://")
+	if !isNonTLSScheme(scheme) {
+		o.TLS = tlscert.ParseQuery(q)
+	}
 	o.BindInterface = strings.TrimSpace(FirstNonEmptyQuery(q, "bind_interface", "bind-interface", "interface"))
 	if rawIPVer := FirstNonEmptyQuery(q, "ip_version", "ip-version"); rawIPVer != "" {
 		ipVer, err := direct.NormalizeIPVersion(rawIPVer)

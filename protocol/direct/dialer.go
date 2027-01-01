@@ -75,7 +75,6 @@ func parseDomainResolver(raw string) (network, addr string, err error) {
 	if raw == "" {
 		return "", "", nil
 	}
-	network = "udp"
 	hostPort := raw
 	if strings.Contains(raw, "://") {
 		u, perr := url.Parse(raw)
@@ -95,12 +94,18 @@ func parseDomainResolver(raw string) (network, addr string, err error) {
 		}
 		hostPort = u.Host
 	}
+	// Accept bracketed IPv6 literals without port, e.g. "[2001:db8::1]" or "udp://[2001:db8::1]".
+	if strings.HasPrefix(hostPort, "[") && strings.HasSuffix(hostPort, "]") {
+		if ap, perr := netip.ParseAddr(hostPort[1 : len(hostPort)-1]); perr == nil {
+			return network, net.JoinHostPort(ap.String(), "53"), nil
+		}
+	}
 	if ap, perr := netip.ParseAddr(hostPort); perr == nil {
 		return network, net.JoinHostPort(ap.String(), "53"), nil
 	}
 	host, portStr, serr := net.SplitHostPort(hostPort)
 	if serr != nil {
-		if strings.ContainsAny(hostPort, " /\\") {
+		if strings.ContainsAny(hostPort, " /\\:[]") {
 			return "", "", fmt.Errorf("invalid domain_resolver %q", raw)
 		}
 		return network, net.JoinHostPort(hostPort, "53"), nil
@@ -586,12 +591,149 @@ func (d *directDialer) resolveAndDial(ctx context.Context, network, addr string)
 	return d.raceIPs(ctx, network, addr, ips)
 }
 
+func splitPreferredFamily(ips []string, ipVer IPVersion) (pref, sec []string) {
+	for _, s := range ips {
+		host, _, err := net.SplitHostPort(s)
+		if err != nil {
+			pref = append(pref, s)
+			continue
+		}
+		ap, err := netip.ParseAddr(host)
+		if err != nil {
+			pref = append(pref, s)
+			continue
+		}
+		isV4 := ap.Unmap().Is4()
+		if (ipVer == IPVersionPrefer4 && isV4) || (ipVer == IPVersionPrefer6 && !isV4) {
+			pref = append(pref, s)
+		} else {
+			sec = append(sec, s)
+		}
+	}
+	return pref, sec
+}
+
+func (d *directDialer) raceStaggered(ctx context.Context, network string, pref, sec []string) (net.Conn, string, error) {
+	type dialRes struct {
+		conn net.Conn
+		addr string
+		err  error
+	}
+	prefCtx, prefCancel := context.WithCancel(ctx)
+	prefCh := make(chan dialRes, 1)
+	go func() {
+		conn, winner, err := d.raceIPsNoCache(prefCtx, network, pref)
+		prefCh <- dialRes{conn: conn, addr: winner, err: err}
+	}()
+
+	timer := getHappyEyeballsTimer(happyEyeballsDelay)
+	select {
+	case r := <-prefCh:
+		putHappyEyeballsTimer(timer)
+		prefCancel()
+		if r.err == nil {
+			return r.conn, r.addr, nil
+		}
+		return d.raceIPsNoCache(ctx, network, sec)
+	case <-timer.C:
+		putHappyEyeballsTimer(timer)
+	case <-ctx.Done():
+		putHappyEyeballsTimer(timer)
+		prefCancel()
+		go func() {
+			if pr := <-prefCh; pr.conn != nil {
+				_ = pr.conn.Close()
+			}
+		}()
+		return nil, "", ctx.Err()
+	}
+
+	secCtx, secCancel := context.WithCancel(ctx)
+	secCh := make(chan dialRes, 1)
+	go func() {
+		conn, winner, err := d.raceIPsNoCache(secCtx, network, sec)
+		secCh <- dialRes{conn: conn, addr: winner, err: err}
+	}()
+
+	var prefDone, secDone bool
+	var lastErr error
+	for !prefDone || !secDone {
+		select {
+		case r := <-prefCh:
+			prefDone = true
+			if r.err == nil {
+				secCancel()
+				prefCancel()
+				if !secDone {
+					go func() {
+						if sr := <-secCh; sr.conn != nil {
+							_ = sr.conn.Close()
+						}
+					}()
+				}
+				return r.conn, r.addr, nil
+			}
+			lastErr = r.err
+		case r := <-secCh:
+			secDone = true
+			if r.err == nil {
+				prefCancel()
+				secCancel()
+				if !prefDone {
+					go func() {
+						if pr := <-prefCh; pr.conn != nil {
+							_ = pr.conn.Close()
+						}
+					}()
+				}
+				return r.conn, r.addr, nil
+			}
+			lastErr = r.err
+		case <-ctx.Done():
+			prefCancel()
+			secCancel()
+			if !prefDone || !secDone {
+				go func(wp, ws bool) {
+					if wp {
+						if pr := <-prefCh; pr.conn != nil {
+							_ = pr.conn.Close()
+						}
+					}
+					if ws {
+						if sr := <-secCh; sr.conn != nil {
+							_ = sr.conn.Close()
+						}
+					}
+				}(!prefDone, !secDone)
+			}
+			return nil, "", ctx.Err()
+		}
+	}
+	prefCancel()
+	secCancel()
+	return nil, "", lastErr
+}
+
 // raceIPs races the TCP/UDP dial across all candidate ip:port addrs
 // concurrently (happy-eyeballs) and caches the winner first, so subsequent
 // dials of the same addr prefer the previously-working IP (important for mux
 // and connectivity-check consistency).
 func (d *directDialer) raceIPs(ctx context.Context, network, addr string, ips []string) (net.Conn, error) {
-	conn, winner, err := d.raceIPsNoCache(ctx, network, ips)
+	var (
+		conn   net.Conn
+		winner string
+		err    error
+	)
+	if d.option.IPVersion == IPVersionPrefer4 || d.option.IPVersion == IPVersionPrefer6 {
+		pref, sec := splitPreferredFamily(ips, d.option.IPVersion)
+		if len(pref) > 0 && len(sec) > 0 {
+			conn, winner, err = d.raceStaggered(ctx, network, pref, sec)
+		} else {
+			conn, winner, err = d.raceIPsNoCache(ctx, network, ips)
+		}
+	} else {
+		conn, winner, err = d.raceIPsNoCache(ctx, network, ips)
+	}
 	if err != nil {
 		return nil, err
 	}

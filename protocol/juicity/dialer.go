@@ -254,7 +254,14 @@ func (d *Dialer) Connect() error {
 	}
 	d.transportMu.Lock()
 	d.closed = false
+	old := d.sharedTransport.Swap(nil)
 	d.transportMu.Unlock()
+	if old != nil {
+		old.Close()
+		if old.Conn != nil {
+			_ = old.Conn.Close()
+		}
+	}
 	d.clientRing.Reopen()
 	return nil
 }

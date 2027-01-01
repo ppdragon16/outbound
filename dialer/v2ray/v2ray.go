@@ -12,6 +12,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -154,6 +155,18 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		if err != nil {
 			return nil, err
 		}
+		var stlsTLS tlscert.Options
+		if option != nil {
+			if security == "" || security == "none" {
+				stlsTLS = option.TLS
+			} else {
+				stlsTLS = tlscert.Options{
+					CA:                option.TLS.CA,
+					CAPath:            option.TLS.CAPath,
+					AppendSystemRoots: option.TLS.AppendSystemRoots,
+				}
+			}
+		}
 		d, err = shadowtls.WrapDialer(d, proxyAddr, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
 			Sni:           sni,
@@ -161,6 +174,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 			StrictMode:    bool(s.StlsStrict),
 			Fragment:      frag,
+			TLS:           stlsTLS,
 		})
 		if err != nil {
 			return nil, err
@@ -872,18 +886,20 @@ func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOpt
 
 	sni := s.effectiveSNI()
 	primary := xhttp.EndpointConfig{
-		Address:       net.JoinHostPort(s.Add, string(s.Port)),
-		Host:          s.Host,
-		Path:          s.Path,
-		Security:      s.TLS,
-		SNI:           sni,
-		ALPN:          dialer.SplitCSV(s.Alpn),
-		AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
-		Fingerprint:   s.Fingerprint,
-		PublicKey:     s.PublicKey,
-		ShortId:       s.ShortId,
-		SpiderX:       s.SpiderX,
-		ECH:           echOpts,
+		Address:        net.JoinHostPort(s.Add, string(s.Port)),
+		Host:           s.Host,
+		Path:           s.Path,
+		Security:       s.TLS,
+		SNI:            sni,
+		ALPN:           dialer.SplitCSV(s.Alpn),
+		AllowInsecure:  bool(s.AllowInsecure) || option.AllowInsecure,
+		Fingerprint:    s.Fingerprint,
+		PublicKey:      s.PublicKey,
+		ShortId:        s.ShortId,
+		SpiderX:        s.SpiderX,
+		ECH:            echOpts,
+		TLS:            option.TLS,
+		UseEndpointTLS: true,
 	}
 
 	xCfg := &xhttp.Config{
@@ -922,11 +938,17 @@ func (s *V2Ray) buildXHTTPDialer(parent netproxy.Dialer, option *dialer.ExtraOpt
 
 		var dlEP xhttp.EndpointConfig
 		if endpointChanged {
-			// Do not leak primary's SNI, ECH, REALITY, AllowInsecure, or
-			// KeepAlivePeriod onto a distinct download endpoint.
+			// Do not leak primary's SNI, ECH, REALITY, AllowInsecure, pins,
+			// VerifyName, or KeepAlivePeriod onto a distinct download endpoint.
 			dlEP = xhttp.EndpointConfig{
-				Address:  net.JoinHostPort(dlHost, dlPort),
-				Security: s.TLS,
+				Address:        net.JoinHostPort(dlHost, dlPort),
+				Security:       s.TLS,
+				UseEndpointTLS: true,
+				TLS: tlscert.Options{
+					CA:                option.TLS.CA,
+					CAPath:            option.TLS.CAPath,
+					AppendSystemRoots: option.TLS.AppendSystemRoots,
+				},
 			}
 			if ds.Security != "" {
 				dlEP.Security = strings.ToLower(ds.Security)

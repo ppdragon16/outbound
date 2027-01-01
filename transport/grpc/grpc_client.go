@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	proto "github.com/daeuniverse/outbound/pkg/gun_proto"
@@ -42,6 +43,7 @@ type grpcCCCacheKey struct {
 	tlsFragment   bool
 	tlsFragLen    string
 	tlsFragInt    string
+	tls           tlscert.Options
 }
 
 var (
@@ -333,6 +335,7 @@ func grpcCCKeyFull(parent netproxy.Dialer, address, serverName string, allowInse
 				key.tlsFragLen = tlsOpt.TlsFragmentLength
 				key.tlsFragInt = tlsOpt.TlsFragmentInterval
 			}
+			key.tls = tlsOpt.TLS
 		}
 	}
 	return key, true

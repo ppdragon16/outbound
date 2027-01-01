@@ -162,6 +162,7 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	if tlsOpt == nil {
 		tlsOpt = &dialer.ExtraOption{}
 	}
+	skipTLS := strings.EqualFold(s.Security, "none")
 	if s.Stls != "" {
 		stlsSni := s.StlsSni
 		if stlsSni == "" {
@@ -175,6 +176,16 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if err != nil {
 			return nil, err
 		}
+		var stlsTLS tlscert.Options
+		if skipTLS {
+			stlsTLS = tlsOpt.TLS
+		} else {
+			stlsTLS = tlscert.Options{
+				CA:                tlsOpt.TLS.CA,
+				CAPath:            tlsOpt.TLS.CAPath,
+				AppendSystemRoots: tlsOpt.TLS.AppendSystemRoots,
+			}
+		}
 		if parentDialer, err = shadowtls.WrapDialer(parentDialer, s.Host, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
 			Sni:           stlsSni,
@@ -182,6 +193,7 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			AllowInsecure: s.Insecure || tlsOpt.AllowInsecure,
 			StrictMode:    s.StlsStrict,
 			Fragment:      frag,
+			TLS:           stlsTLS,
 		}); err != nil {
 			return nil, err
 		}
@@ -191,8 +203,10 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		ServerName:         s.Sni,
 		InsecureSkipVerify: s.Insecure || tlsOpt.AllowInsecure,
 	}
-	if err := tlscert.ApplyUTLS(tlsCfg, tlsOpt.TLS); err != nil {
-		return nil, err
+	if !skipTLS {
+		if err := tlscert.ApplyUTLS(tlsCfg, tlsOpt.TLS); err != nil {
+			return nil, err
+		}
 	}
 	return protocol.NewDialer(
 		"anytls",

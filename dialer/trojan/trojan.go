@@ -11,6 +11,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -89,6 +90,18 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		if err != nil {
 			return nil, err
 		}
+		var stlsTLS tlscert.Options
+		if option != nil {
+			if isNone {
+				stlsTLS = option.TLS
+			} else {
+				stlsTLS = tlscert.Options{
+					CA:                option.TLS.CA,
+					CAPath:            option.TLS.CAPath,
+					AppendSystemRoots: option.TLS.AppendSystemRoots,
+				}
+			}
+		}
 		if parentDialer, err = shadowtls.WrapDialer(parentDialer, proxyAddr, s.Stls, shadowtls.Config{
 			Password:      s.StlsPass,
 			Sni:           stlsSni,
@@ -96,6 +109,7 @@ func (s *Trojan) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			AllowInsecure: s.AllowInsecure || option.AllowInsecure,
 			StrictMode:    s.StlsStrict,
 			Fragment:      frag,
+			TLS:           stlsTLS,
 		}); err != nil {
 			return nil, err
 		}

@@ -93,7 +93,9 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 	insecure := s.AllowInsecure || option.AllowInsecure
 	if s.DisableSni {
 		sni = ""
-		insecure = true
+		if strings.TrimSpace(option.TLS.VerifyName) == "" && option.TLS.CertPinSHA256 == "" && option.TLS.SPKIPinSHA256 == "" {
+			insecure = true
+		}
 	}
 	tlsCfg := &utls.Config{
 		NextProtos:         s.Alpn,
@@ -144,7 +146,6 @@ func ParseTuicURL(u string) (data *Tuic, err error) {
 	disableSni, _ := strconv.ParseBool(q.Get("disable_sni"))
 	if disableSni {
 		sni = ""
-		allowInsecure = true
 	}
 	port, err := strconv.Atoi(t.Port())
 	if err != nil {

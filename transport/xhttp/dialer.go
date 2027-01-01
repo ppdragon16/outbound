@@ -41,6 +41,8 @@ type EndpointConfig struct {
 	SpiderX         string
 	ECH             ech.Options
 	KeepAlivePeriod time.Duration
+	TLS             tlscert.Options
+	UseEndpointTLS  bool
 }
 
 // DialerConfig groups the primary endpoint, optional split download endpoint,
@@ -117,6 +119,10 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 	alpn := effectiveALPN(ep)
 	useH3 := isSingleALPN(alpn, "h3")
 	useH1 := isSingleALPN(alpn, "http/1.1")
+	effectiveTLS := baseOpt.TLS
+	if ep.UseEndpointTLS {
+		effectiveTLS = ep.TLS
+	}
 
 	if useH3 {
 		if sec != "tls" {
@@ -140,7 +146,7 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 			NextProtos:         []string{http3.NextProtoH3},
 			InsecureSkipVerify: ep.AllowInsecure || baseOpt.AllowInsecure,
 		}
-		if err := tlscert.ApplyUTLS(baseTLS, baseOpt.TLS); err != nil {
+		if err := tlscert.ApplyUTLS(baseTLS, effectiveTLS); err != nil {
 			return nil, false, err
 		}
 		dialQUIC := func(ctx context.Context, qcfg *quic.Config) (quic.EarlyConnection, error) {
@@ -209,6 +215,7 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 
 	case "tls":
 		optCopy := *baseOpt
+		optCopy.TLS = effectiveTLS
 		if ep.Fingerprint != "" {
 			optCopy.TlsImplementation = "utls"
 			optCopy.UtlsImitate = ep.Fingerprint
@@ -265,7 +272,9 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 				"alpn": []string{strings.Join(alpn, ",")},
 			}.Encode(),
 		}
-		realityDialer, err := transportTls.NewRealityWithOption(u.String(), parentDialer, baseOpt)
+		optCopy := *baseOpt
+		optCopy.TLS = effectiveTLS
+		realityDialer, err := transportTls.NewRealityWithOption(u.String(), parentDialer, &optCopy)
 		if err != nil {
 			return nil, false, err
 		}
