@@ -158,6 +158,11 @@ func withContextDeadline(ctx context.Context, conn net.Conn, fn func() error) er
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
+	// netpoller can wake conn.SetDeadline(dl) slightly before context.WithTimeout
+	// updates ctx.Err(); normalize that race to context.DeadlineExceeded.
+	if hasDeadline && isTimeoutErr(err) && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
+	}
 	if err == nil && (hasDeadline || !stopped) {
 		_ = conn.SetDeadline(time.Time{})
 	}

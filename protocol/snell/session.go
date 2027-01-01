@@ -16,6 +16,7 @@ import (
 
 const (
 	reusePoolMaxSize         = 10
+	reusePoolMaxDraining     = 32
 	MaxReusePoolIdle         = 1024
 	reusePoolMaxIdleAge      = 180 * time.Second
 	reusePoolExpireInterval  = 20 * time.Second
@@ -198,9 +199,11 @@ func encodeConnectHeader(dst []byte, cmd byte, userKey []byte, host string, port
 }
 
 func (s *snellSession) writeConnectLocked(cmd byte, userKey []byte, host string, port uint16) error {
-	var buf [3 + MaxClientIDLen + 1 + 255 + 2]byte
-	off := encodeConnectHeader(buf[:], cmd, userKey, host, port)
-	return s.w.writeStream(buf[:off])
+	hdrLen := connectHeaderLen(userKey, host)
+	pooled := pool.GetBuffer(hdrLen)
+	defer pool.PutBuffer(pooled)
+	off := encodeConnectHeader(pooled[:hdrLen], cmd, userKey, host, port)
+	return s.w.writeStream(pooled[:off])
 }
 
 func (s *snellSession) writeConnectWithPayloadLocked(cmd byte, userKey []byte, host string, port uint16, reqSent *atomic.Bool, p []byte) error {
@@ -228,12 +231,15 @@ func (s *snellSession) writeConnectWithPayloadLocked(cmd byte, userKey []byte, h
 }
 
 func (s *snellSession) writeUDPRequest(userKey []byte) error {
-	var buf [3 + MaxClientIDLen]byte
+	n := 3 + len(userKey)
+	pooled := pool.GetBuffer(n)
+	defer pool.PutBuffer(pooled)
+	buf := pooled[:n]
 	buf[0] = RequestVersion
 	buf[1] = CommandUDP
 	buf[2] = byte(len(userKey))
-	n := 3 + copy(buf[3:], userKey)
-	return s.writeStream(buf[:n])
+	copy(buf[3:], userKey)
+	return s.writeStream(buf)
 }
 
 func (s *snellSession) writeStream(p []byte) error {
@@ -626,7 +632,8 @@ func (p *sessionPool) startDrain(s *snellSession, gen uint64, needCloseWrite boo
 		return false
 	}
 	expired := p.pruneExpiredLocked(now)
-	if len(p.entries)+len(p.draining) >= p.maxSize {
+	maxDraining := min(p.maxSize, reusePoolMaxDraining)
+	if len(p.entries)+len(p.draining) >= p.maxSize || len(p.draining) >= maxDraining {
 		p.mu.Unlock()
 		closeAfterPoolOp(expired, nil, true)
 		return false

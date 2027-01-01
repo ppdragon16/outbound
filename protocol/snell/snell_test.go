@@ -2796,3 +2796,61 @@ func TestReusePoolConfigurableMaxIdle(t *testing.T) {
 		t.Fatalf("closed sessions = %d, want 5", closed)
 	}
 }
+
+func TestReuseDrainCappedIndependentlyOfLargeMaxIdle(t *testing.T) {
+	oldTimeout := reuseDrainTimeout
+	reuseDrainTimeout = 5 * time.Second
+	defer func() { reuseDrainTimeout = oldTimeout }()
+
+	psk := []byte("drain-cap-large-idle1")
+	release := make(chan struct{})
+	defer close(release)
+	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'x'})
+		<-release
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnsafeRaw,
+		Reuse:   true,
+		MaxIdle: reusePoolMaxDraining + 16,
+	})
+
+	total := reusePoolMaxDraining + 4
+	conns := make([]net.Conn, 0, total)
+	sessions := make([]*snellSession, 0, total)
+	for range total {
+		c, err := d.DialContext(context.Background(), "tcp", "cap-drain.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("q")); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		sessions = append(sessions, c.(*reuseConn).s)
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	d.pool.mu.Lock()
+	draining := len(d.pool.draining)
+	d.pool.mu.Unlock()
+	if draining != reusePoolMaxDraining {
+		t.Fatalf("draining = %d, want %d", draining, reusePoolMaxDraining)
+	}
+	for i := reusePoolMaxDraining; i < total; i++ {
+		if !sessions[i].closed.Load() {
+			t.Fatalf("overflow draining session %d was not closed", i)
+		}
+	}
+	_ = d.Disconnect()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+}
