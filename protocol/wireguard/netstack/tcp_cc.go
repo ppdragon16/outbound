@@ -27,6 +27,7 @@ type cubicCC struct {
 	k           float64
 	wTCP        float64
 	minRTT      time.Duration
+	lastSend    time.Time
 }
 
 func newCubicCC(mss int) cubicCC {
@@ -35,6 +36,18 @@ func newCubicCC(mss int) cubicCC {
 		cwnd:     float64(10 * mss), // RFC 6928 IW10
 		ssthresh: math.MaxFloat64,
 	}
+}
+
+// maybeRestartIdle resets cwnd toward IW10 after an idle period exceeding RTO (RFC 5681 §4.1).
+func (c *cubicCC) maybeRestartIdle(now time.Time, rto time.Duration) {
+	if c.lastSend.IsZero() || rto <= 0 || now.Sub(c.lastSend) <= rto {
+		return
+	}
+	iw := float64(10 * c.mss)
+	if c.cwnd > iw {
+		c.cwnd = iw
+	}
+	c.epochStart = time.Time{}
 }
 
 func (c *cubicCC) setMSS(mss int) {

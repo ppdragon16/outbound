@@ -160,25 +160,33 @@ func defaultMSSFor(mtu int, isV4 bool) int {
 
 // encodeSYNOptions writes MSS (4) + SACKPerm (2) + NOP+WS (4) + NOP+NOP+TS (12) = 22 bytes, padded to 24 bytes.
 func encodeSYNOptions(dst []byte, mss uint16, winScale uint8, tsVal uint32) int {
+	return encodeSYNACKOptions(dst, mss, winScale, true, true, true, tsVal, 0)
+}
+
+// encodeSYNACKOptions writes SYN/SYN-ACK options, only echoing options negotiated with the peer.
+func encodeSYNACKOptions(dst []byte, mss uint16, winScale uint8, wantWS, wantSACK, wantTS bool, tsVal, tsEcr uint32) int {
 	i := 0
 	// MSS
 	dst[i], dst[i+1] = tcpOptMSS, 4
 	binary.BigEndian.PutUint16(dst[i+2:i+4], mss)
 	i += 4
-	// SACK Permitted
-	dst[i], dst[i+1] = tcpOptSACKPerm, 2
-	i += 2
-	// NOP + Window Scale
-	dst[i] = tcpOptNOP
-	dst[i+1], dst[i+2], dst[i+3] = tcpOptWinScale, 3, winScale
-	i += 4
-	// NOP + NOP + Timestamp
-	dst[i], dst[i+1] = tcpOptNOP, tcpOptNOP
-	dst[i+2], dst[i+3] = tcpOptTimestamp, 10
-	binary.BigEndian.PutUint32(dst[i+4:i+8], tsVal)
-	binary.BigEndian.PutUint32(dst[i+8:i+12], 0)
-	i += 12
-	// Pad to 4-byte boundary (22 -> 24).
+	if wantSACK {
+		dst[i], dst[i+1] = tcpOptSACKPerm, 2
+		i += 2
+	}
+	if wantWS {
+		dst[i] = tcpOptNOP
+		dst[i+1], dst[i+2], dst[i+3] = tcpOptWinScale, 3, winScale
+		i += 4
+	}
+	if wantTS {
+		dst[i], dst[i+1] = tcpOptNOP, tcpOptNOP
+		dst[i+2], dst[i+3] = tcpOptTimestamp, 10
+		binary.BigEndian.PutUint32(dst[i+4:i+8], tsVal)
+		binary.BigEndian.PutUint32(dst[i+8:i+12], tsEcr)
+		i += 12
+	}
+	// Pad to 4-byte boundary.
 	for i%4 != 0 {
 		dst[i] = tcpOptEOL
 		i++

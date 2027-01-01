@@ -8,7 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"sort"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +30,7 @@ const (
 	tcpKeepaliveInterval = 15 * time.Second
 	tcpKeepaliveProbes   = 6
 	tcpTimeWaitDelay     = 5 * time.Second
+	tcpFinWait2Timeout   = 30 * time.Second
 	tcpMaxRetransmits    = 12
 )
 
@@ -62,12 +63,21 @@ type tcpFlowKey struct {
 
 type tcpSegOut struct {
 	seq           uint32
-	endSeq        uint32 // seq + len(data) + (1 if SYN) + (1 if FIN)
+	endSeq        uint32 // seq + len(rem()) + (1 if SYN) + (1 if FIN)
+	off           int    // bytes already cumulatively ACKed from head of data
 	flags         uint8
-	data          []byte // pooled when len > 0
+	data          []byte // original pooled buffer head; always pass u.data to pool.PutBuffer
 	sentAt        time.Time
 	retransmitted bool
 	sacked        bool
+	lost          bool
+}
+
+func (u *tcpSegOut) rem() []byte {
+	if u.off >= len(u.data) {
+		return nil
+	}
+	return u.data[u.off:]
 }
 
 type tcpOOOSeg struct {
@@ -374,12 +384,16 @@ type TCPConn struct {
 	synCounted   bool
 	acceptedSent bool
 
-	err        error
-	estCh      chan struct{}
-	estClosed  bool
-	done       chan struct{}
-	readNotify chan struct{}
-	wNotify    chan struct{}
+	err               error
+	estCh             chan struct{}
+	estClosed         bool
+	done              chan struct{}
+	readClosedCh      chan struct{}
+	readClosedChDone  bool
+	writeClosedCh     chan struct{}
+	writeClosedChDone bool
+	readNotify        chan struct{}
+	wNotify           chan struct{}
 
 	// Sequence & window state.
 	iss         uint32
@@ -393,8 +407,9 @@ type TCPConn struct {
 	sndWinScale uint8
 	rcvWinScale uint8
 	sackOK      bool
-	tsOK        bool
-	tsRecent    uint32
+	tsOK          bool
+	tsRecent      uint32
+	lastAckSent   uint32
 
 	irs           uint32
 	rcvNxt        uint32
@@ -409,6 +424,7 @@ type TCPConn struct {
 	finSent       bool
 	readClosed    bool
 	writeClosed   bool
+	localClosed   bool
 	peerClosed    bool
 	unregistered  bool
 	lastAckedWin  uint32
@@ -436,13 +452,16 @@ type TCPConn struct {
 	persistActive  bool
 	persistBackoff time.Duration
 	persistDue     time.Time
+	persistProbes  int
 	lastRecv       time.Time
 	kaProbes       int
 
-	// Single timer driving RTO, delayed ACK, persist, keepalive, and TIME_WAIT.
+	// Single timer driving RTO, delayed ACK, persist, keepalive, FIN_WAIT_2, and TIME_WAIT.
 	timer        *time.Timer
 	timerDue     time.Time
 	timerStopped bool
+	rtoDue       time.Time
+	finWait2Due  time.Time
 	timeWaitDue  time.Time
 }
 
@@ -456,6 +475,8 @@ func newTCPConn(s *Stack, key tcpFlowKey, initialState tcpState) *TCPConn {
 		writeDeadline: protocol.MakeDeadline(),
 		estCh:         make(chan struct{}),
 		done:          make(chan struct{}),
+		readClosedCh:  make(chan struct{}),
+		writeClosedCh: make(chan struct{}),
 		readNotify:    make(chan struct{}, 1),
 		wNotify:       make(chan struct{}, 1),
 		localMSS:      baseMSS,
@@ -537,7 +558,11 @@ func (c *TCPConn) updateEffMSSLocked() {
 		mss -= tcpTimestampOptLen
 	}
 	if mss < 256 {
-		mss = 256
+		if c.peerMSS >= 256 {
+			mss = min(256, c.peerMSS)
+		} else {
+			mss = max(c.peerMSS, 68)
+		}
 	}
 	c.effMSS = mss
 }
@@ -563,18 +588,28 @@ func (c *TCPConn) advertiseWindowLocked() uint16 {
 		w = 0xffff
 	}
 	c.rcvAdv = c.rcvNxt + uint32(avail)
-	c.lastAckedWin = uint32(avail)
+	if c.winScaleOK && c.state != tcpSynSent && c.state != tcpSynRcvd {
+		c.lastAckedWin = w << c.rcvWinScale
+	} else {
+		c.lastAckedWin = w
+	}
 	return uint16(w)
 }
 
 func (c *TCPConn) buildSYNLocked(flags uint8) []byte {
 	var opts [24]byte
-	n := encodeSYNOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, tcpNowTS())
+	var n int
+	if flags&tcpFlagACK != 0 {
+		n = encodeSYNACKOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, c.winScaleOK, c.sackOK, c.tsOK, tcpNowTS(), c.tsRecent)
+	} else {
+		n = encodeSYNOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, tcpNowTS())
+	}
 	win := uint16(min(tcpRecvBufMax, 0xffff))
 	seq := c.iss
 	var ack uint32
 	if flags&tcpFlagACK != 0 {
 		ack = c.rcvNxt
+		c.lastAckSent = ack
 	}
 	pkt := c.stack.buildTCPPacket(c.key.localIP, c.key.remoteIP, c.key.localPort, c.key.remotePort, seq, ack, flags, win, opts[:n], nil)
 	now := time.Now()
@@ -585,6 +620,9 @@ func (c *TCPConn) buildSYNLocked(flags uint8) []byte {
 		flags:  flags,
 		sentAt: now,
 	})
+	if c.rtoDue.IsZero() {
+		c.rtoDue = now.Add(c.rto.current())
+	}
 	return pkt
 }
 
@@ -613,6 +651,9 @@ func (c *TCPConn) buildDataOrCtrlLocked(seq, ack uint32, flags uint8, data []byt
 		optLen = encodeEstOptions(opts[:], c.tsOK, tcpNowTS(), c.tsRecent, sacks)
 	}
 	win := c.advertiseWindowLocked()
+	if flags&tcpFlagACK != 0 {
+		c.lastAckSent = ack
+	}
 	c.pendingACK = false
 	c.delACKDue = time.Time{}
 	c.fullSegsSince = 0
@@ -630,23 +671,28 @@ func (c *TCPConn) retransmitHeadLocked(now time.Time) []byte {
 	u.retransmitted = true
 	if u.flags&tcpFlagSYN != 0 {
 		var opts [24]byte
-		n := encodeSYNOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, tcpNowTS())
+		var n int
 		win := uint16(min(tcpRecvBufMax, 0xffff))
 		var ack uint32
 		if u.flags&tcpFlagACK != 0 {
 			ack = c.rcvNxt
+			c.lastAckSent = ack
+			n = encodeSYNACKOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, c.winScaleOK, c.sackOK, c.tsOK, tcpNowTS(), c.tsRecent)
+		} else {
+			n = encodeSYNOptions(opts[:], uint16(c.localMSS), tcpWinScaleShift, tcpNowTS())
 		}
 		return c.stack.buildTCPPacket(c.key.localIP, c.key.remoteIP, c.key.localPort, c.key.remotePort, u.seq, ack, u.flags, win, opts[:n], nil)
 	}
-	if len(u.data) > c.effMSS {
-		headData := u.data[:c.effMSS]
-		tailLen := len(u.data) - c.effMSS
-		tailData := pool.GetBuffer(tailLen)
-		copy(tailData, u.data[c.effMSS:])
+	rem := u.rem()
+	if len(rem) > c.effMSS {
+		headEnd := u.seq + uint32(c.effMSS)
+		tailData := pool.GetBuffer(len(rem) - c.effMSS)
+		copy(tailData, rem[c.effMSS:])
 		origFlags := u.flags
 		origEnd := u.endSeq
-		headEnd := u.seq + uint32(c.effMSS)
-		u.data = headData
+		origLost := u.lost
+		// Preserve u.data head for pool.PutBuffer; shrink visible endSeq and buffer cap slice.
+		u.data = u.data[:u.off+c.effMSS]
 		u.endSeq = headEnd
 		u.flags = tcpFlagACK
 		tail := tcpSegOut{
@@ -655,13 +701,15 @@ func (c *TCPConn) retransmitHeadLocked(now time.Time) []byte {
 			flags:  origFlags,
 			data:   tailData,
 			sentAt: now,
+			lost:   origLost,
 		}
 		c.unacked = append(c.unacked, tcpSegOut{})
 		copy(c.unacked[2:], c.unacked[1:])
 		c.unacked[1] = tail
 		u = &c.unacked[0]
+		rem = u.rem()
 	}
-	return c.buildDataOrCtrlLocked(u.seq, c.rcvNxt, u.flags, u.data)
+	return c.buildDataOrCtrlLocked(u.seq, c.rcvNxt, u.flags, rem)
 }
 
 func (c *TCPConn) sendPackets(pkts [][]byte) {
@@ -678,6 +726,20 @@ func (c *TCPConn) notifyEstablishedLocked() {
 	if !c.estClosed {
 		c.estClosed = true
 		close(c.estCh)
+	}
+}
+
+func (c *TCPConn) closeReadChLocked() {
+	if !c.readClosedChDone {
+		c.readClosedChDone = true
+		close(c.readClosedCh)
+	}
+}
+
+func (c *TCPConn) closeWriteChLocked() {
+	if !c.writeClosedChDone {
+		c.writeClosedChDone = true
+		close(c.writeClosedCh)
 	}
 }
 
@@ -754,13 +816,17 @@ func (c *TCPConn) closeLocked(err error) {
 		c.timer = nil
 	}
 	c.timerDue = time.Time{}
+	c.rtoDue = time.Time{}
+	c.finWait2Due = time.Time{}
 	c.freeUnackedLocked()
 	c.freeOOOLocked()
 	c.sendBuf.Reset()
-	if c.readClosed || (c.peerClosed && c.recvBuf.Len() == 0) || (err != nil && err != io.EOF) {
+	if c.localClosed || c.readClosed || (c.peerClosed && c.recvBuf.Len() == 0) || (err != nil && err != io.EOF) {
 		c.recvBuf.Reset()
 	}
 	c.notifyEstablishedLocked()
+	c.closeReadChLocked()
+	c.closeWriteChLocked()
 	close(c.done)
 }
 
@@ -784,9 +850,9 @@ func (c *TCPConn) abort(err error) {
 	c.unregister()
 }
 
-func (c *TCPConn) clampPathMTU(nextHopMTU int) {
+func (c *TCPConn) clampPathMTU(nextHopMTU int, icmpSeq uint32) {
 	c.mu.Lock()
-	if nextHopMTU < c.pathMTU {
+	if c.state != tcpClosed && seqAfterEq(icmpSeq, c.sndUna) && seqBeforeEq(icmpSeq, c.sndNxt) && nextHopMTU < c.pathMTU {
 		c.pathMTU = nextHopMTU
 		c.updateEffMSSLocked()
 		c.cc.setMSS(c.effMSS)
@@ -794,9 +860,13 @@ func (c *TCPConn) clampPathMTU(nextHopMTU int) {
 	c.mu.Unlock()
 }
 
-func (c *TCPConn) handleICMPUnreachable(err error) {
+func (c *TCPConn) handleICMPUnreachable(icmpSeq uint32, hasSeq bool, err error) {
 	c.mu.Lock()
 	if c.state != tcpSynSent {
+		c.mu.Unlock()
+		return
+	}
+	if hasSeq && (!seqAfterEq(icmpSeq, c.sndUna) || !seqBeforeEq(icmpSeq, c.sndNxt)) {
 		c.mu.Unlock()
 		return
 	}
@@ -829,8 +899,11 @@ func (c *TCPConn) rearmTimerLocked(now time.Time) {
 	if c.state == tcpTimeWait {
 		pick(c.timeWaitDue)
 	} else {
-		if len(c.unacked) > 0 {
-			pick(c.unacked[0].sentAt.Add(c.rto.current()))
+		if len(c.unacked) > 0 && !c.rtoDue.IsZero() {
+			pick(c.rtoDue)
+		}
+		if c.state == tcpFinWait2 {
+			pick(c.finWait2Due)
 		}
 		if c.persistActive {
 			pick(c.persistDue)
@@ -838,7 +911,7 @@ func (c *TCPConn) rearmTimerLocked(now time.Time) {
 		if c.pendingACK {
 			pick(c.delACKDue)
 		}
-		if c.state == tcpEstablished || c.state == tcpCloseWait {
+		if (c.state == tcpEstablished || c.state == tcpCloseWait) && len(c.unacked) == 0 {
 			var ka time.Time
 			if c.kaProbes == 0 {
 				ka = c.lastRecv.Add(tcpKeepaliveIdle)
@@ -893,8 +966,17 @@ func (c *TCPConn) onTimer() {
 		return
 	}
 
+	if c.state == tcpFinWait2 && !c.finWait2Due.IsZero() && !now.Before(c.finWait2Due) {
+		c.closeLocked(io.EOF)
+		c.mu.Unlock()
+		c.readDeadline.Close()
+		c.writeDeadline.Close()
+		c.unregister()
+		return
+	}
+
 	// 1. Retransmission Timeout (RTO).
-	if len(c.unacked) > 0 && !now.Before(c.unacked[0].sentAt.Add(c.rto.current())) {
+	if len(c.unacked) > 0 && !c.rtoDue.IsZero() && !now.Before(c.rtoDue) {
 		c.retransmits++
 		if c.retransmits > tcpMaxRetransmits {
 			c.closeLocked(errors.New("netstack: TCP retransmit timeout"))
@@ -905,9 +987,14 @@ func (c *TCPConn) onTimer() {
 			return
 		}
 		c.rto.bumpBackoff()
+		c.rtoDue = now.Add(c.rto.current())
 		c.cc.onTimeout()
 		c.inRecovery = false
 		c.dupACKs = 0
+		for i := range c.unacked {
+			c.unacked[i].sacked = false
+			c.unacked[i].lost = true
+		}
 		if pkt := c.retransmitHeadLocked(now); pkt != nil {
 			out = append(out, pkt)
 		}
@@ -918,7 +1005,12 @@ func (c *TCPConn) onTimer() {
 		if c.sndWnd > 0 || (c.sendBuf.Len() == 0 && !c.finQueued) {
 			c.persistActive = false
 			c.persistBackoff = 0
+			c.persistProbes = 0
+		} else if c.persistProbes >= tcpMaxRetransmits {
+			c.closeLocked(errors.New("netstack: TCP zero-window persist timeout"))
+			shouldUnreg = true
 		} else {
+			c.persistProbes++
 			probe := c.buildDataOrCtrlLocked(c.sndUna-1, c.rcvNxt, tcpFlagACK, nil)
 			if probe != nil {
 				out = append(out, probe)
@@ -938,8 +1030,8 @@ func (c *TCPConn) onTimer() {
 		}
 	}
 
-	// 4. Keepalive probes.
-	if c.state == tcpEstablished || c.state == tcpCloseWait {
+	// 4. Keepalive probes (only when nothing is in flight).
+	if (c.state == tcpEstablished || c.state == tcpCloseWait) && len(c.unacked) == 0 {
 		kaDue := c.lastRecv.Add(tcpKeepaliveIdle + time.Duration(c.kaProbes)*tcpKeepaliveInterval)
 		if !now.Before(kaDue) {
 			if c.kaProbes >= tcpKeepaliveProbes {
@@ -947,7 +1039,7 @@ func (c *TCPConn) onTimer() {
 				shouldUnreg = true
 			} else {
 				c.kaProbes++
-				pkt := c.buildDataOrCtrlLocked(c.sndNxt-1, c.rcvNxt, tcpFlagACK, nil)
+				pkt := c.buildDataOrCtrlLocked(c.sndUna-1, c.rcvNxt, tcpFlagACK, nil)
 				if pkt != nil {
 					out = append(out, pkt)
 				}
@@ -977,17 +1069,8 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 		c.mu.Unlock()
 		return
 	}
-	c.lastRecv = now
-	c.kaProbes = 0
 
-	// Timestamp echo check & update.
-	if c.tsOK && seg.opts.hasTimestamp {
-		if seqBeforeEq(seg.seq, c.rcvNxt) {
-			c.tsRecent = seg.opts.tsVal
-		}
-	}
-
-	// Handle RST.
+	// Handle RST first (RFC 9293).
 	if seg.flags&tcpFlagRST != 0 {
 		if c.state == tcpTimeWait {
 			// RFC 1337: ignore RST in TIME_WAIT.
@@ -1015,11 +1098,19 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 	// Handle SYN_SENT state.
 	if c.state == tcpSynSent {
 		if seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK != 0 && seg.ack == c.sndNxt {
+			var synRTT time.Duration
+			if len(c.unacked) > 0 && !c.unacked[0].retransmitted {
+				synRTT = now.Sub(c.unacked[0].sentAt)
+			}
 			c.irs = seg.seq
 			c.rcvNxt = seg.seq + 1
 			c.sndUna = seg.ack
 			c.retransmits = 0
+			c.rtoDue = time.Time{}
 			c.freeUnackedLocked()
+			if synRTT > 0 {
+				c.rto.sample(synRTT)
+			}
 			if seg.opts.hasMSS && int(seg.opts.mss) >= 68 && int(seg.opts.mss) < c.peerMSS {
 				c.peerMSS = int(seg.opts.mss)
 			}
@@ -1040,6 +1131,8 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 			c.lastPeerWin = seg.win
 			c.sndWL1 = seg.seq
 			c.sndWL2 = seg.ack
+			c.lastRecv = now
+			c.kaProbes = 0
 			if c.finQueued {
 				c.state = tcpFinWait1
 			} else {
@@ -1064,36 +1157,114 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 		return
 	}
 
-	// Retransmit SYN-ACK promptly on duplicate SYN in SYN_RCVD.
-	if c.state == tcpSynRcvd && seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK == 0 && seg.seq == c.irs {
-		if pkt := c.retransmitHeadLocked(now); pkt != nil {
-			out = append(out, pkt)
-		}
-		c.rearmTimerLocked(now)
-		c.mu.Unlock()
-		c.sendPackets(out)
-		return
-	}
-
-	// Process ACK for states past SYN_SENT.
-	if seg.flags&tcpFlagACK != 0 {
-		// Handle transition from SYN_RCVD -> ESTABLISHED.
-		if c.state == tcpSynRcvd && seg.ack == c.sndNxt {
-			c.sndUna = seg.ack
-			c.retransmits = 0
-			c.freeUnackedLocked()
-			c.sndWnd = c.scaledPeerWinLocked(seg.win)
-			c.lastPeerWin = seg.win
-			c.sndWL1 = seg.seq
-			c.sndWL2 = seg.ack
-			c.state = tcpEstablished
-			c.releaseSynCountLocked()
-			c.notifyEstablishedLocked()
-			if c.listener != nil && !c.acceptedSent {
-				c.acceptedSent = true
-				acceptL = c.listener
+	// Handle SYN_RCVD state strictly: duplicate SYN retransmits SYN-ACK,
+	// missing ACK drops, bad ACK sends RST, valid ACK transitions to ESTABLISHED.
+	if c.state == tcpSynRcvd {
+		if seg.flags&tcpFlagSYN != 0 && seg.flags&tcpFlagACK == 0 && seg.seq == c.irs {
+			if pkt := c.retransmitHeadLocked(now); pkt != nil {
+				out = append(out, pkt)
 			}
-		} else {
+			c.rearmTimerLocked(now)
+			c.mu.Unlock()
+			c.sendPackets(out)
+			return
+		}
+		if seg.flags&tcpFlagACK == 0 {
+			c.mu.Unlock()
+			return
+		}
+		if seg.ack != c.sndNxt {
+			if rst := c.stack.buildTCPPacket(c.key.localIP, c.key.remoteIP, c.key.localPort, c.key.remotePort, seg.ack, 0, tcpFlagRST, 0, nil, nil); rst != nil {
+				out = append(out, rst)
+			}
+			c.mu.Unlock()
+			c.sendPackets(out)
+			return
+		}
+		var synRTT time.Duration
+		if len(c.unacked) > 0 && !c.unacked[0].retransmitted {
+			synRTT = now.Sub(c.unacked[0].sentAt)
+		}
+		c.sndUna = seg.ack
+		c.retransmits = 0
+		c.rtoDue = time.Time{}
+		c.freeUnackedLocked()
+		if synRTT > 0 {
+			c.rto.sample(synRTT)
+		}
+		c.sndWnd = c.scaledPeerWinLocked(seg.win)
+		c.lastPeerWin = seg.win
+		c.sndWL1 = seg.seq
+		c.sndWL2 = seg.ack
+		c.lastRecv = now
+		c.kaProbes = 0
+		if c.tsOK && seg.opts.hasTimestamp {
+			c.tsRecent = seg.opts.tsVal
+		}
+		c.state = tcpEstablished
+		c.releaseSynCountLocked()
+		c.notifyEstablishedLocked()
+		if c.listener != nil && !c.acceptedSent {
+			c.acceptedSent = true
+			acceptL = c.listener
+		}
+		// Allow piggybacked data/FIN on the 3rd handshake packet below.
+	} else {
+		// RFC 9293 §3.10.7.4 Step-1 segment acceptability check.
+		segLen := uint32(len(seg.data))
+		if seg.flags&tcpFlagSYN != 0 {
+			segLen++
+		}
+		if seg.flags&tcpFlagFIN != 0 {
+			segLen++
+		}
+		rcvWnd := uint32(max(tcpRecvBufMax-c.recvBuf.Len(), 0))
+		var acceptable bool
+		if segLen == 0 && rcvWnd == 0 {
+			acceptable = seg.seq == c.rcvNxt
+		} else if segLen == 0 {
+			acceptable = seqAfterEq(seg.seq, c.rcvNxt) && seqBefore(seg.seq, c.rcvNxt+rcvWnd)
+		} else if rcvWnd > 0 {
+			end := seg.seq + segLen - 1
+			acceptable = (seqAfterEq(seg.seq, c.rcvNxt) && seqBefore(seg.seq, c.rcvNxt+rcvWnd)) ||
+				(seqAfterEq(end, c.rcvNxt) && seqBefore(end, c.rcvNxt+rcvWnd))
+		}
+		if !acceptable {
+			if c.state == tcpTimeWait && seg.flags&tcpFlagFIN != 0 {
+				c.timeWaitDue = now.Add(tcpTimeWaitDelay)
+			}
+			if pkt := c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil); pkt != nil {
+				out = append(out, pkt)
+			}
+			c.rearmTimerLocked(now)
+			c.mu.Unlock()
+			c.sendPackets(out)
+			return
+		}
+
+		c.lastRecv = now
+		c.kaProbes = 0
+
+		// RFC 7323 §4.3 timestamp update.
+		if c.tsOK && seg.opts.hasTimestamp {
+			if seqBeforeEq(seg.seq, c.lastAckSent) && (seg.seq == c.lastAckSent || seqAfter(seg.seq+segLen, c.lastAckSent)) {
+				c.tsRecent = seg.opts.tsVal
+			}
+		}
+
+		// Duplicate SYN in synchronized state gets an immediate challenge ACK.
+		if seg.flags&tcpFlagSYN != 0 {
+			if pkt := c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil); pkt != nil {
+				out = append(out, pkt)
+			}
+			c.rearmTimerLocked(now)
+			c.mu.Unlock()
+			c.sendPackets(out)
+			return
+		}
+
+		// Process ACK for states past SYN_RCVD.
+		if seg.flags&tcpFlagACK != 0 {
 			ackOut, unreg := c.processACKLocked(seg, now)
 			out = append(out, ackOut...)
 			if unreg {
@@ -1104,7 +1275,14 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 
 	// Process payload data and FIN (including retransmitted FIN in TIME_WAIT).
 	if c.state != tcpClosed {
-		if len(seg.data) > 0 || seg.flags&tcpFlagFIN != 0 {
+		if len(seg.data) > 0 && c.localClosed {
+			// RFC 9293: new data arriving after full Close() triggers RST.
+			if rst := c.stack.buildTCPPacket(c.key.localIP, c.key.remoteIP, c.key.localPort, c.key.remotePort, c.sndNxt, c.rcvNxt, tcpFlagRST|tcpFlagACK, 0, nil, nil); rst != nil {
+				out = append(out, rst)
+			}
+			c.closeLocked(net.ErrClosed)
+			shouldUnreg = true
+		} else if len(seg.data) > 0 || seg.flags&tcpFlagFIN != 0 {
 			c.processDataAndFINLocked(seg, now)
 		}
 	}
@@ -1126,12 +1304,18 @@ func (c *TCPConn) handleSegment(seg parsedTCPSeg) {
 
 	c.sendPackets(out)
 	if acceptL != nil {
-		select {
-		case acceptL.accept <- c:
-		case <-acceptL.done:
+		acceptL.mu.Lock()
+		if acceptL.closed {
+			acceptL.mu.Unlock()
 			_ = c.Close()
-		default:
-			c.abort(ErrConnReset)
+		} else {
+			select {
+			case acceptL.accept <- c:
+				acceptL.mu.Unlock()
+			default:
+				acceptL.mu.Unlock()
+				c.abort(ErrConnReset)
+			}
 		}
 	}
 	if shouldUnreg {
@@ -1151,6 +1335,15 @@ func (c *TCPConn) scaledPeerWinLocked(win uint16) uint32 {
 func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, bool) {
 	var out [][]byte
 	shouldUnreg := false
+
+	if seqAfter(seg.ack, c.sndNxt) {
+		// ACK for unsent data; send dup ACK with current rcvNxt without updating window.
+		if pkt := c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil); pkt != nil {
+			out = append(out, pkt)
+		}
+		return out, shouldUnreg
+	}
+
 	// Update send window if segment is newer or matches.
 	winUnchanged := seg.win == c.lastPeerWin
 	if seqBefore(c.sndWL1, seg.seq) || (c.sndWL1 == seg.seq && seqBeforeEq(c.sndWL2, seg.ack)) {
@@ -1161,6 +1354,7 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 		if c.sndWnd > 0 {
 			c.persistActive = false
 			c.persistBackoff = 0
+			c.persistProbes = 0
 		}
 	}
 
@@ -1179,14 +1373,6 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 		}
 	}
 
-	if seqAfter(seg.ack, c.sndNxt) {
-		// ACK for unsent data; send dup ACK with current rcvNxt.
-		if pkt := c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil); pkt != nil {
-			out = append(out, pkt)
-		}
-		return out, shouldUnreg
-	}
-
 	if seqAfter(seg.ack, c.sndUna) {
 		// Cumulative ACK advanced.
 		ackedBytes := int(seg.ack - c.sndUna)
@@ -1194,10 +1380,15 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 		c.retransmits = 0
 
 		var rttSample time.Duration
+		if c.tsOK && seg.opts.hasTimestamp && seg.opts.tsEcr != 0 {
+			if delta := int32(tcpNowTS() - seg.opts.tsEcr); delta > 0 {
+				rttSample = time.Duration(delta) * time.Millisecond
+			}
+		}
 		dropIdx := 0
 		for dropIdx < len(c.unacked) && seqBeforeEq(c.unacked[dropIdx].endSeq, seg.ack) {
 			u := &c.unacked[dropIdx]
-			if !u.retransmitted && rttSample == 0 {
+			if rttSample == 0 && !c.tsOK && !u.retransmitted && !c.inRecovery {
 				rttSample = now.Sub(u.sentAt)
 			}
 			if u.flags&tcpFlagFIN != 0 {
@@ -1205,6 +1396,7 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 				switch c.state {
 				case tcpFinWait1:
 					c.state = tcpFinWait2
+					c.finWait2Due = now.Add(tcpFinWait2Timeout)
 				case tcpClosing:
 					c.state = tcpTimeWait
 					c.timeWaitDue = now.Add(tcpTimeWaitDelay)
@@ -1225,6 +1417,21 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 				c.unacked[i] = tcpSegOut{}
 			}
 			c.unacked = c.unacked[:remaining]
+		}
+		// Trim partially-ACKed head segment without losing original pooled buffer head.
+		if len(c.unacked) > 0 && seqAfter(seg.ack, c.unacked[0].seq) && seqBefore(seg.ack, c.unacked[0].endSeq) && c.unacked[0].flags&tcpFlagSYN == 0 {
+			u := &c.unacked[0]
+			adv := int(seg.ack - u.seq)
+			u.seq = seg.ack
+			u.off += adv
+			if u.off > len(u.data) {
+				u.off = len(u.data)
+			}
+		}
+		if len(c.unacked) > 0 {
+			c.rtoDue = now.Add(c.rto.current())
+		} else {
+			c.rtoDue = time.Time{}
 		}
 
 		// Handle partial ACK vs full recovery exit.
@@ -1254,8 +1461,10 @@ func (c *TCPConn) processACKLocked(seg parsedTCPSeg, now time.Time) ([][]byte, b
 	}
 
 	// Duplicate ACK handling (Fast Retransmit + SACK loss detection, RFC 5681 §2).
-	if seg.ack == c.sndUna && winUnchanged && len(seg.data) == 0 && seg.flags&tcpFlagFIN == 0 && len(c.unacked) > 0 {
-		c.dupACKs++
+	if seg.ack == c.sndUna && (winUnchanged || sackAdded) && len(seg.data) == 0 && seg.flags&tcpFlagFIN == 0 && len(c.unacked) > 0 {
+		if winUnchanged {
+			c.dupACKs++
+		}
 		sackedAfterHole := 0
 		for i := 1; i < len(c.unacked); i++ {
 			if c.unacked[i].sacked {
@@ -1291,14 +1500,17 @@ func (c *TCPConn) processDataAndFINLocked(seg parsedTCPSeg, now time.Time) {
 	seq := seg.seq
 	hasFIN := seg.flags&tcpFlagFIN != 0
 
-	// Trim leading bytes already received.
+	// Trim leading bytes already received (uint32-safe against >2GiB wrap).
 	if seqBefore(seq, c.rcvNxt) {
-		trim := int(c.rcvNxt - seq)
-		if trim >= len(data) {
-			data = nil
+		trimU := c.rcvNxt - seq
+		if trimU < uint32(len(data)) {
+			data = data[int(trimU):]
 			seq = c.rcvNxt
 		} else {
-			data = data[trim:]
+			if trimU > uint32(len(data)) {
+				hasFIN = false
+			}
+			data = nil
 			seq = c.rcvNxt
 		}
 	}
@@ -1314,7 +1526,7 @@ func (c *TCPConn) processDataAndFINLocked(seg parsedTCPSeg, now time.Time) {
 		}
 	}
 
-	if hasFIN {
+	if hasFIN && !c.finReceived {
 		finSeq := seq + uint32(len(data))
 		if (rcvSpace == 0 && finSeq == c.rcvNxt) || (rcvSpace > 0 && seqAfterEq(finSeq, c.rcvNxt) && seqBeforeEq(finSeq, rcvEnd)) {
 			c.finReceived = true
@@ -1382,10 +1594,15 @@ func (c *TCPConn) insertOOOLocked(seq uint32, data []byte) {
 	}
 	buf := pool.GetBuffer(len(data))
 	copy(buf, data)
-	c.ooo = append(c.ooo, tcpOOOSeg{seq: seq, data: buf})
-	sort.Slice(c.ooo, func(i, j int) bool {
-		return seqBefore(c.ooo[i].seq, c.ooo[j].seq)
-	})
+	seg := tcpOOOSeg{seq: seq, data: buf}
+	// Insertion sort keeps c.ooo ordered with zero closure/reflect allocations.
+	c.ooo = append(c.ooo, seg)
+	i := len(c.ooo) - 1
+	for i > 0 && seqBefore(seg.seq, c.ooo[i-1].seq) {
+		c.ooo[i] = c.ooo[i-1]
+		i--
+	}
+	c.ooo[i] = seg
 	c.rebuildSACKsLocked(sackBlock{start: seq, end: end})
 }
 
@@ -1479,12 +1696,23 @@ func (c *TCPConn) flushSendLocked(now time.Time) [][]byte {
 	if c.state != tcpEstablished && c.state != tcpCloseWait && c.state != tcpFinWait1 && c.state != tcpClosing && c.state != tcpLastAck {
 		return nil
 	}
-	flight := int(c.sndNxt - c.sndUna)
-	if flight < 0 {
-		flight = 0
+	var inFlight int
+	for i := range c.unacked {
+		u := &c.unacked[i]
+		if !u.sacked && !u.lost {
+			inFlight += int(u.endSeq - u.seq)
+		}
 	}
-	win := min(int(c.sndWnd), c.cc.window())
-	avail := win - flight
+	seqFlight := int(c.sndNxt - c.sndUna)
+	if seqFlight < 0 {
+		seqFlight = 0
+	}
+	if inFlight == 0 {
+		c.cc.maybeRestartIdle(now, c.rto.current())
+	}
+	wndAvail := int(c.sndWnd) - seqFlight
+	ccAvail := c.cc.window() - inFlight
+	avail := min(wndAvail, ccAvail)
 
 	if c.sndWnd == 0 && (c.sendBuf.Len() > 0 || c.finQueued) {
 		if !c.persistActive {
@@ -1495,32 +1723,43 @@ func (c *TCPConn) flushSendLocked(now time.Time) [][]byte {
 		return nil
 	}
 
+	consumed := false
 	for avail > 0 && c.sendBuf.Len() > 0 {
 		chunkLen := min(c.sendBuf.Len(), c.effMSS, avail)
-		data := pool.GetBuffer(chunkLen)
-		n, _ := c.sendBuf.Read(data)
-		data = data[:n]
-
+		src := c.sendBuf.Bytes()[:chunkLen]
 		flags := tcpFlagACK
-		if c.sendBuf.Len() == 0 {
+		if chunkLen == c.sendBuf.Len() {
 			flags |= tcpFlagPSH
 		}
 		seq := c.sndNxt
-		pkt := c.buildDataOrCtrlLocked(seq, c.rcvNxt, flags, data)
+		pkt := c.buildDataOrCtrlLocked(seq, c.rcvNxt, flags, src)
 		if pkt == nil {
-			pool.PutBuffer(data)
 			break
 		}
-		c.sndNxt += uint32(n)
+		data := pool.GetBuffer(chunkLen)
+		copy(data, src)
+		c.sendBuf.Next(chunkLen)
+		if c.sendBuf.Len() == 0 {
+			c.sendBuf.Reset()
+		}
+		consumed = true
+		c.sndNxt += uint32(chunkLen)
 		c.unacked = append(c.unacked, tcpSegOut{
 			seq:    seq,
-			endSeq: seq + uint32(n),
+			endSeq: seq + uint32(chunkLen),
 			flags:  flags,
 			data:   data,
 			sentAt: now,
 		})
-		avail -= n
+		if c.rtoDue.IsZero() {
+			c.rtoDue = now.Add(c.rto.current())
+		}
+		c.cc.lastSend = now
+		avail -= chunkLen
 		out = append(out, pkt)
+	}
+	if consumed {
+		c.wakeWrite()
 	}
 
 	if c.finQueued && !c.finSent && c.sendBuf.Len() == 0 {
@@ -1535,14 +1774,18 @@ func (c *TCPConn) flushSendLocked(now time.Time) [][]byte {
 		if !alreadyQueued {
 			seq := c.sndNxt
 			pkt := c.buildDataOrCtrlLocked(seq, c.rcvNxt, tcpFlagFIN|tcpFlagACK, nil)
-			c.sndNxt++
-			c.unacked = append(c.unacked, tcpSegOut{
-				seq:    seq,
-				endSeq: seq + 1,
-				flags:  tcpFlagFIN | tcpFlagACK,
-				sentAt: now,
-			})
 			if pkt != nil {
+				c.sndNxt++
+				c.unacked = append(c.unacked, tcpSegOut{
+					seq:    seq,
+					endSeq: seq + 1,
+					flags:  tcpFlagFIN | tcpFlagACK,
+					sentAt: now,
+				})
+				if c.rtoDue.IsZero() {
+					c.rtoDue = now.Add(c.rto.current())
+				}
+				c.cc.lastSend = now
 				out = append(out, pkt)
 			}
 		}
@@ -1551,16 +1794,51 @@ func (c *TCPConn) flushSendLocked(now time.Time) [][]byte {
 }
 
 func (c *TCPConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.readDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	for {
 		var winUpdate []byte
 		c.mu.Lock()
+		if c.localClosed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
 		if c.recvBuf.Len() > 0 {
 			n, _ := c.recvBuf.Read(p)
+			if c.recvBuf.Len() == 0 {
+				c.recvBuf.Reset()
+			}
+			now := time.Now()
+			if len(c.ooo) > 0 && !c.readClosed {
+				c.drainOOOLocked()
+			}
+			if c.finReceived && c.rcvNxt == c.finSeq && !c.peerClosed {
+				c.peerClosed = true
+				c.rcvNxt++
+				c.pendingACK = true
+				c.delACKDue = now
+				switch c.state {
+				case tcpEstablished:
+					c.state = tcpCloseWait
+				case tcpFinWait1:
+					c.state = tcpClosing
+				case tcpFinWait2:
+					c.state = tcpTimeWait
+					c.timeWaitDue = now.Add(tcpTimeWaitDelay)
+				}
+			}
 			avail := tcpRecvBufMax - c.recvBuf.Len()
-			// Send an immediate window update when a significant chunk freed up.
-			if avail-int(c.lastAckedWin) >= max(2*c.effMSS, tcpRecvBufMax/4) && c.state != tcpClosed && c.state != tcpTimeWait {
+			prevAcked := c.lastAckedWin
+			minOpen := min(c.effMSS, tcpRecvBufMax/2)
+			reopenedZero := prevAcked == 0 && avail >= minOpen
+			bigIncrease := avail-int(prevAcked) >= max(2*c.effMSS, tcpRecvBufMax/4)
+			if (reopenedZero || bigIncrease || c.pendingACK && !c.delACKDue.IsZero() && !now.Before(c.delACKDue)) &&
+				c.state != tcpClosed && c.state != tcpTimeWait {
 				winUpdate = c.buildDataOrCtrlLocked(c.sndNxt, c.rcvNxt, tcpFlagACK, nil)
-				c.rearmTimerLocked(time.Now())
+				c.rearmTimerLocked(now)
 			}
 			c.mu.Unlock()
 			if winUpdate != nil {
@@ -1586,8 +1864,10 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 		dl := c.readDeadline.Wait()
 		select {
 		case <-dl:
-			return 0, errTimeout{}
+			return 0, os.ErrDeadlineExceeded
 		case <-c.done:
+			continue
+		case <-c.readClosedCh:
 			continue
 		case <-c.readNotify:
 		}
@@ -1595,6 +1875,11 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 }
 
 func (c *TCPConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.writeDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -1602,7 +1887,7 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 	for written < len(p) {
 		var out [][]byte
 		c.mu.Lock()
-		if c.writeClosed || c.state == tcpFinWait1 || c.state == tcpFinWait2 || c.state == tcpClosing || c.state == tcpLastAck || c.state == tcpTimeWait {
+		if c.localClosed || c.writeClosed || c.state == tcpFinWait1 || c.state == tcpFinWait2 || c.state == tcpClosing || c.state == tcpLastAck || c.state == tcpTimeWait {
 			c.mu.Unlock()
 			return written, net.ErrClosed
 		}
@@ -1631,8 +1916,10 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 		dl := c.writeDeadline.Wait()
 		select {
 		case <-dl:
-			return written, errTimeout{}
+			return written, os.ErrDeadlineExceeded
 		case <-c.done:
+			continue
+		case <-c.writeClosedCh:
 			continue
 		case <-c.wNotify:
 		}
@@ -1649,6 +1936,7 @@ func (c *TCPConn) CloseWrite() error {
 	}
 	c.writeClosed = true
 	c.finQueued = true
+	c.closeWriteChLocked()
 	switch c.state {
 	case tcpEstablished:
 		c.state = tcpFinWait1
@@ -1668,16 +1956,55 @@ func (c *TCPConn) CloseRead() error {
 	c.readClosed = true
 	c.recvBuf.Reset()
 	c.freeOOOLocked()
+	c.closeReadChLocked()
 	c.wakeRead()
 	c.mu.Unlock()
 	return nil
 }
 
 func (c *TCPConn) Close() error {
-	_ = c.CloseRead()
-	_ = c.CloseWrite()
+	var rst []byte
+	var out [][]byte
+	shouldUnreg := false
+	c.mu.Lock()
+	c.localClosed = true
+	c.readClosed = true
+	hasUnread := c.recvBuf.Len() > 0
+	c.recvBuf.Reset()
+	c.freeOOOLocked()
+	c.closeReadChLocked()
+	c.closeWriteChLocked()
+	if hasUnread && c.state != tcpClosed && c.state != tcpTimeWait {
+		if c.state != tcpSynSent {
+			rst = c.stack.buildTCPPacket(c.key.localIP, c.key.remoteIP, c.key.localPort, c.key.remotePort, c.sndNxt, c.rcvNxt, tcpFlagRST|tcpFlagACK, 0, nil, nil)
+		}
+		c.closeLocked(net.ErrClosed)
+		shouldUnreg = true
+	} else if !c.writeClosed && c.state != tcpClosed && c.state != tcpTimeWait {
+		c.writeClosed = true
+		c.finQueued = true
+		switch c.state {
+		case tcpEstablished:
+			c.state = tcpFinWait1
+		case tcpCloseWait:
+			c.state = tcpLastAck
+		}
+		now := time.Now()
+		out = c.flushSendLocked(now)
+		c.rearmTimerLocked(now)
+	}
+	c.mu.Unlock()
+
+	if rst != nil {
+		_ = c.stack.sendPacket(rst)
+		pool.PutBuffer(rst)
+	}
+	c.sendPackets(out)
 	c.readDeadline.Close()
 	c.writeDeadline.Close()
+	if shouldUnreg {
+		c.unregister()
+	}
 	return nil
 }
 

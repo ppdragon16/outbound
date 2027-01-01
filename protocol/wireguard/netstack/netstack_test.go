@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"io"
 	mrand "math/rand/v2"
+	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -412,4 +415,102 @@ func TestTCPSACKMultiOptionNoPanicAndEphemeralListeners(t *testing.T) {
 	}
 	cc.abort(nil)
 	<-done
+}
+
+func TestNetstackCloseDeadlinesPartialACKAndWrap(t *testing.T) {
+	wp := newWirePair(t, "10.0.0.1/32", "", "10.0.0.2/32", "", DefaultMTU, 0, 0, 0)
+
+	ln, err := wp.b.ListenTCP(7171)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srvDone := make(chan struct{})
+	var srvConn net.Conn
+	go func() {
+		defer close(srvDone)
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		srvConn = c
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cc, err := wp.a.DialTCP(ctx, netip.MustParseAddrPort("10.0.0.2:7171"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-srvDone
+	if srvConn != nil {
+		defer srvConn.Close()
+	}
+
+	// Expired deadline returns os.ErrDeadlineExceeded immediately (including Write(nil)).
+	past := time.Now().Add(-time.Second)
+	_ = cc.SetDeadline(past)
+	var buf [8]byte
+	if _, err := cc.Read(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("TCP Read expired deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if _, err := cc.Write(nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("TCP Write(nil) expired deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+	_ = cc.SetDeadline(time.Time{})
+
+	// UDP expired deadline returns os.ErrDeadlineExceeded immediately.
+	uc, err := wp.a.ListenUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	_ = uc.SetReadDeadline(past)
+	if _, _, err := uc.ReadFromAddrPort(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("UDP ReadFromAddrPort expired deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Partial ACK advances off while keeping original pooled buffer head intact.
+	cc.mu.Lock()
+	raw := pool.GetBuffer(1000)
+	copy(raw[:4], "test")
+	startSeq := cc.sndNxt
+	cc.unacked = append(cc.unacked, tcpSegOut{seq: startSeq, endSeq: startSeq + 1000, flags: tcpFlagACK, data: raw, sentAt: time.Now()})
+	cc.sndNxt += 1000
+	cc.processACKLocked(parsedTCPSeg{seq: cc.rcvNxt, ack: startSeq + 400, flags: tcpFlagACK, win: 1000}, time.Now())
+	if len(cc.unacked) != 1 || cc.unacked[0].off != 400 || len(cc.unacked[0].rem()) != 600 || len(cc.unacked[0].data) != 1000 {
+		cc.mu.Unlock()
+		t.Fatalf("unexpected partial ACK state: %+v", cc.unacked)
+	}
+	cc.processACKLocked(parsedTCPSeg{seq: cc.rcvNxt, ack: startSeq + 1000, flags: tcpFlagACK, win: 1000}, time.Now())
+	if len(cc.unacked) != 0 {
+		cc.mu.Unlock()
+		t.Fatalf("expected unacked cleared after full ACK, got %d", len(cc.unacked))
+	}
+
+	// Old duplicate segment with FIN must not set finReceived.
+	cc.finReceived = false
+	cc.processDataAndFINLocked(parsedTCPSeg{seq: cc.rcvNxt - 5, flags: tcpFlagFIN, data: []byte("ab")}, time.Now())
+	if cc.finReceived {
+		cc.mu.Unlock()
+		t.Fatal("stale FIN segment must not set finReceived")
+	}
+	cc.mu.Unlock()
+
+	// Concurrent Read unblocked by Close() returns net.ErrClosed (not io.EOF).
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := cc.Read(buf[:])
+		readErrCh <- rerr
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = cc.Close()
+	select {
+	case rerr := <-readErrCh:
+		if !errors.Is(rerr, net.ErrClosed) {
+			t.Fatalf("Read after local Close() = %v, want net.ErrClosed", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Read blocked after Close()")
+	}
 }

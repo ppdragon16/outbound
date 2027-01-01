@@ -454,7 +454,11 @@ func (s *Stack) handleICMPv4(src, dst netip.Addr, payload []byte) {
 			return
 		}
 		ihl := int(quoted[0]&0x0f) * 4
-		if len(quoted) < ihl+4 {
+		if ihl < ipv4HeaderLen || len(quoted) < ihl+4 {
+			return
+		}
+		// Reject fragmented inner IPv4 packets (non-zero fragment offset).
+		if binary.BigEndian.Uint16(quoted[6:8])&0x1fff != 0 {
 			return
 		}
 		if code == 4 { // Fragmentation Needed (PMTUD)
@@ -469,10 +473,14 @@ func (s *Stack) handleICMPv4(src, dst netip.Addr, payload []byte) {
 		switch code {
 		case 0, 1, 2, 3, 9, 10, 13:
 			if quoted[9] == ipProtoTCP && netip.AddrFrom4([4]byte(quoted[12:16])) == dst {
-				lPort := binary.BigEndian.Uint16(quoted[ihl : ihl+2])
-				rPort := binary.BigEndian.Uint16(quoted[ihl+2 : ihl+4])
+				l4 := quoted[ihl:]
+				if len(l4) < 8 {
+					return
+				}
+				lPort := binary.BigEndian.Uint16(l4[0:2])
+				rPort := binary.BigEndian.Uint16(l4[2:4])
 				rIP := netip.AddrFrom4([4]byte(quoted[16:20]))
-				s.notifyTCPUnreachable(dst, rIP, lPort, rPort, fmt.Errorf("netstack: ICMP unreachable (code %d)", code))
+				s.notifyTCPUnreachable(dst, rIP, lPort, rPort, l4, fmt.Errorf("netstack: ICMP unreachable (code %d)", code))
 			}
 		}
 	}
@@ -520,36 +528,43 @@ func (s *Stack) handleICMPv6(src, dst netip.Addr, payload []byte) {
 			return
 		}
 		if quoted[6] == ipProtoTCP && netip.AddrFrom16([16]byte(quoted[8:24])) == dst {
-			lPort := binary.BigEndian.Uint16(quoted[ipv6HeaderLen : ipv6HeaderLen+2])
-			rPort := binary.BigEndian.Uint16(quoted[ipv6HeaderLen+2 : ipv6HeaderLen+4])
+			l4 := quoted[ipv6HeaderLen:]
+			lPort := binary.BigEndian.Uint16(l4[0:2])
+			rPort := binary.BigEndian.Uint16(l4[2:4])
 			rIP := netip.AddrFrom16([16]byte(quoted[24:40]))
-			s.notifyTCPUnreachable(dst, rIP, lPort, rPort, fmt.Errorf("netstack: ICMPv6 unreachable (code %d)", code))
+			s.notifyTCPUnreachable(dst, rIP, lPort, rPort, l4, fmt.Errorf("netstack: ICMPv6 unreachable (code %d)", code))
 		}
 	}
 }
 
 func (s *Stack) handlePacketTooBig(proto uint8, localIP, remoteIP netip.Addr, l4 []byte, nextHopMTU int) {
-	if proto != ipProtoTCP || len(l4) < 4 {
+	if proto != ipProtoTCP || len(l4) < 8 {
 		return
 	}
 	lPort := binary.BigEndian.Uint16(l4[0:2])
 	rPort := binary.BigEndian.Uint16(l4[2:4])
+	icmpSeq := binary.BigEndian.Uint32(l4[4:8])
 	key := tcpFlowKey{localIP: localIP, remoteIP: remoteIP, localPort: lPort, remotePort: rPort}
 	s.mu.RLock()
 	c := s.tcpConns[key]
 	s.mu.RUnlock()
 	if c != nil {
-		c.clampPathMTU(nextHopMTU)
+		c.clampPathMTU(nextHopMTU, icmpSeq)
 	}
 }
 
-func (s *Stack) notifyTCPUnreachable(localIP, remoteIP netip.Addr, lPort, rPort uint16, err error) {
+func (s *Stack) notifyTCPUnreachable(localIP, remoteIP netip.Addr, lPort, rPort uint16, l4 []byte, err error) {
+	var icmpSeq uint32
+	hasSeq := len(l4) >= 8
+	if hasSeq {
+		icmpSeq = binary.BigEndian.Uint32(l4[4:8])
+	}
 	key := tcpFlowKey{localIP: localIP, remoteIP: remoteIP, localPort: lPort, remotePort: rPort}
 	s.mu.RLock()
 	c := s.tcpConns[key]
 	s.mu.RUnlock()
 	if c != nil {
-		c.handleICMPUnreachable(err)
+		c.handleICMPUnreachable(icmpSeq, hasSeq, err)
 	}
 }
 

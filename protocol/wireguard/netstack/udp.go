@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -129,6 +130,11 @@ func (u *UDPConn) deliver(src netip.AddrPort, data []byte) {
 }
 
 func (u *UDPConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	select {
+	case <-u.readDeadline.Wait():
+		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+	default:
+	}
 	for {
 		u.mu.Lock()
 		if u.head < len(u.queue) {
@@ -154,7 +160,7 @@ func (u *UDPConn) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 		dl := u.readDeadline.Wait()
 		select {
 		case <-dl:
-			return 0, netip.AddrPort{}, errTimeout{}
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 		case <-u.done:
 			return 0, netip.AddrPort{}, net.ErrClosed
 		case <-u.notify:
@@ -187,7 +193,7 @@ func (u *UDPConn) WriteToAddrPort(p []byte, dst netip.AddrPort) (int, error) {
 	}
 	select {
 	case <-u.writeDeadline.Wait():
-		return 0, errTimeout{}
+		return 0, os.ErrDeadlineExceeded
 	default:
 	}
 
@@ -283,9 +289,3 @@ func (u *UDPConn) closeNoUnregister() {
 	u.writeDeadline.Close()
 	close(u.done)
 }
-
-type errTimeout struct{}
-
-func (errTimeout) Error() string   { return "i/o timeout" }
-func (errTimeout) Timeout() bool   { return true }
-func (errTimeout) Temporary() bool { return true }
