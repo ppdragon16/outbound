@@ -13,6 +13,7 @@ import (
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -94,22 +95,26 @@ func (s *Tuic) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer) 
 		sni = ""
 		insecure = true
 	}
+	tlsCfg := &utls.Config{
+		NextProtos:         s.Alpn,
+		MinVersion:         utls.VersionTLS13,
+		ServerName:         sni,
+		InsecureSkipVerify: insecure,
+	}
+	if err := tlscert.ApplyUTLS(tlsCfg, option.TLS); err != nil {
+		return nil, err
+	}
 	if d, err = protocol.NewDialer("tuic", d, protocol.Header{
 		ProxyAddress:      net.JoinHostPort(s.Server, strconv.Itoa(s.Port)),
 		QuicRxBytesPerSec: rxBytesPerSec,
 		QuicRxRTT:         rtt,
 		Feature1:          s.CongestionControl,
 		Feature2:          s.Cwnd,
-		TlsConfig: &utls.Config{
-			NextProtos:         s.Alpn,
-			MinVersion:         utls.VersionTLS13,
-			ServerName:         sni,
-			InsecureSkipVerify: insecure,
-		},
-		User:     s.User,
-		Password: s.Password,
-		Flags:    flags,
-		ECH:      dialer.ResolveECH(s.ECH, option),
+		TlsConfig:         tlsCfg,
+		User:              s.User,
+		Password:          s.Password,
+		Flags:             flags,
+		ECH:               dialer.ResolveECH(s.ECH, option),
 	}); err != nil {
 		return nil, err
 	}

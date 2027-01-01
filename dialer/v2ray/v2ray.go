@@ -318,6 +318,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			ServerName:    s.SNI,
 			AllowInsecure: bool(s.AllowInsecure) || option.AllowInsecure,
 			ECH:           echOpts,
+			TLS:           option.TLS,
 		}, d)
 		if err != nil {
 			return nil, err

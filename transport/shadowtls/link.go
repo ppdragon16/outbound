@@ -182,5 +182,6 @@ func (l *LinkConfig) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Di
 		StrictMode:     l.StrictMode,
 		PassthroughUdp: l.PassthroughUdp,
 		Fragment:       frag,
+		TLS:            option.TLS,
 	})
 }

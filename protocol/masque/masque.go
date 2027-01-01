@@ -26,6 +26,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/protocol"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
@@ -55,14 +56,18 @@ type Client struct {
 	// (defaults to the proxy address).
 	authority string
 
-	tlsConf  *utls.Config
-	quicConf *quic.Config
-	echOpts  ech.Options
-	ech      *ech.State
+	tlsConf     *utls.Config
+	quicConf    *quic.Config
+	tlsOpts     tlscert.Options
+	compiledTLS *tlscert.Compiled
+	echOpts     ech.Options
+	ech         *ech.State
 
 	// dialUDP provides the underlying UDP packet conn for QUIC. When nil,
 	// a local UDP socket is created.
 	dialUDP func(ctx context.Context, addr string) (net.PacketConn, error)
+	// resolveUDP overrides DNS resolution for addr when non-nil.
+	resolveUDP func(ctx context.Context, addr string) (*net.UDPAddr, error)
 
 	// preferV2 offers QUIC v2 (RFC 9369) in the first packet, keeping v1 for
 	// version-negotiation fallback.
@@ -204,6 +209,22 @@ func WithECHState(state *ech.State) Option {
 	return func(c *Client) { c.ech = state }
 }
 
+// WithTLS applies unified TLS certificate/pin/mTLS/VerifyName options.
+func WithTLS(opts tlscert.Options) Option {
+	return func(c *Client) { c.tlsOpts = opts }
+}
+
+// WithCompiledTLS attaches a pre-compiled *tlscert.Compiled so MASQUE avoids
+// re-reading or re-parsing PEM files on reconnect.
+func WithCompiledTLS(compiled *tlscert.Compiled) Option {
+	return func(c *Client) { c.compiledTLS = compiled }
+}
+
+// WithResolver overrides UDP address resolution for the MASQUE proxy endpoint.
+func WithResolver(fn func(ctx context.Context, addr string) (*net.UDPAddr, error)) Option {
+	return func(c *Client) { c.resolveUDP = fn }
+}
+
 // NewClient creates a MASQUE client targeting addr ("host:port").
 func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Client, error) {
 	host, _, err := net.SplitHostPort(addr)
@@ -243,6 +264,11 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 		opt(c)
 	}
 
+	if c.compiledTLS != nil {
+		c.compiledTLS.ApplyToUTLS(c.tlsConf)
+	} else if err := tlscert.ApplyUTLS(c.tlsConf, c.tlsOpts); err != nil {
+		return nil, fmt.Errorf("masque: invalid tls options: %w", err)
+	}
 	if c.ech == nil {
 		echState, err := ech.NewState(c.echOpts)
 		if err != nil {
@@ -308,7 +334,11 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("masque: dial udp: %w", err)
 		}
-		udpAddr, err := direct.ResolveUDPAddrContext(ctx, c.addr)
+		resolve := c.resolveUDP
+		if resolve == nil {
+			resolve = direct.ResolveUDPAddrContext
+		}
+		udpAddr, err := resolve(ctx, c.addr)
 		if err != nil {
 			_ = pconn.Close()
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
@@ -336,7 +366,11 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 		// Resolve the proxy ourselves instead of leaving it to quic.DialAddr,
 		// so the lookup uses the dae mark and the configured fallback resolver
 		// (and the QUIC dial gets an IPv4-first address, as before).
-		udpAddr, err := direct.ResolveUDPAddrContext(ctx, c.addr)
+		resolve := c.resolveUDP
+		if resolve == nil {
+			resolve = direct.ResolveUDPAddrContext
+		}
+		udpAddr, err := resolve(ctx, c.addr)
 		if err != nil {
 			return nil, fmt.Errorf("masque: resolve proxy: %w", err)
 		}

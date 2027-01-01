@@ -10,6 +10,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -86,6 +87,9 @@ func (s *TLSConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Diale
 		return nil, err
 	}
 	if t.ech, err = ech.NewState(dialer.ResolveECH(s.ECH, option)); err != nil {
+		return nil, err
+	}
+	if err = tlscert.ApplyUTLS(t.tlsConfig, option.TLS); err != nil {
 		return nil, err
 	}
 	if impl == "utls" {

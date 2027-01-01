@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
+	"github.com/daeuniverse/outbound/netproxy"
 )
 
 // resolveAddrTimeout bounds a policy lookup for callers that cannot pass a
@@ -75,10 +76,44 @@ func ResolveUDPAddrContext(ctx context.Context, address string) (*net.UDPAddr, e
 	return addrs[0].(*net.UDPAddr), nil
 }
 
+// ResolveHostWithDialer resolves host using d's DNS and IPVersion policy when
+// d is a *directDialer, otherwise falling back to the package-level Direct dialer.
+func ResolveHostWithDialer(ctx context.Context, d netproxy.Dialer, host string) ([]string, error) {
+	if dd, ok := d.(*directDialer); ok && dd != nil {
+		return dd.resolveAllIPs(ctx, host)
+	}
+	return ResolveHost(ctx, host)
+}
+
+// ResolveIPAddrsWithDialer resolves address using d's DNS and IPVersion policy.
+func ResolveIPAddrsWithDialer(ctx context.Context, d netproxy.Dialer, address string) ([]net.IPAddr, error) {
+	return resolveIPAddrsWithDialerAndTimeout(ctx, d, address)
+}
+
+// ResolveUDPAddrsWithDialer resolves address (host:port) to UDP addresses using
+// d's DNS and IPVersion policy.
+func ResolveUDPAddrsWithDialer(ctx context.Context, d netproxy.Dialer, address string) ([]net.Addr, error) {
+	return resolveUDPAddrsWithDialerAndTimeout(ctx, d, address)
+}
+
+// ResolveUDPAddrWithDialer resolves address (host:port) to a single UDP address
+// using d's DNS and IPVersion policy.
+func ResolveUDPAddrWithDialer(ctx context.Context, d netproxy.Dialer, address string) (*net.UDPAddr, error) {
+	addrs, err := resolveUDPAddrsWithDialerAndTimeout(ctx, d, address)
+	if err != nil {
+		return nil, err
+	}
+	return addrs[0].(*net.UDPAddr), nil
+}
+
 // resolveIPAddrsWithTimeout resolves address through the policy. An address
 // literal never needs a lookup, which keeps a direct-IP configuration free of
 // DNS and of the mark that a lookup would carry.
 func resolveIPAddrsWithTimeout(ctx context.Context, address string) ([]net.IPAddr, error) {
+	return resolveIPAddrsWithDialerAndTimeout(ctx, nil, address)
+}
+
+func resolveIPAddrsWithDialerAndTimeout(ctx context.Context, d netproxy.Dialer, address string) ([]net.IPAddr, error) {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		// No port to strip (mirrors common.ResolveIPAddrs).
@@ -86,13 +121,18 @@ func resolveIPAddrsWithTimeout(ctx context.Context, address string) ([]net.IPAdd
 	}
 	if common.CouldBeIP(host) {
 		if addr, err := netip.ParseAddr(host); err == nil {
+			if dd, ok := d.(*directDialer); ok && dd != nil {
+				if err := dd.checkLiteralIPVersion(host, addr); err != nil {
+					return nil, err
+				}
+			}
 			return []net.IPAddr{{IP: net.IP(addr.AsSlice()), Zone: addr.Zone()}}, nil
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, resolveAddrTimeout)
 	defer cancel()
-	ips, err := ResolveHost(ctx, host)
+	ips, err := ResolveHostWithDialer(ctx, d, host)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +151,10 @@ func resolveIPAddrsWithTimeout(ctx context.Context, address string) ([]net.IPAdd
 }
 
 func resolveUDPAddrsWithTimeout(ctx context.Context, address string) ([]net.Addr, error) {
+	return resolveUDPAddrsWithDialerAndTimeout(ctx, nil, address)
+}
+
+func resolveUDPAddrsWithDialerAndTimeout(ctx context.Context, d netproxy.Dialer, address string) ([]net.Addr, error) {
 	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -119,7 +163,7 @@ func resolveUDPAddrsWithTimeout(ctx context.Context, address string) ([]net.Addr
 	if err != nil {
 		return nil, fmt.Errorf("invalid port: %v", portStr)
 	}
-	ips, err := resolveIPAddrsWithTimeout(ctx, host)
+	ips, err := resolveIPAddrsWithDialerAndTimeout(ctx, d, host)
 	if err != nil {
 		return nil, err
 	}

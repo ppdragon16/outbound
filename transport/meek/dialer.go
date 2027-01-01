@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -29,6 +30,7 @@ type Config struct {
 	ServerName    string
 	AllowInsecure bool
 	ECH           ech.Options
+	TLS           tlscert.Options
 }
 
 // NewFromConfig constructs a meek Dialer directly from structured config.
@@ -67,6 +69,9 @@ func NewFromConfig(cfg Config, d netproxy.Dialer) (*Dialer, error) {
 		ServerName:         serverName,
 		InsecureSkipVerify: cfg.AllowInsecure,
 		NextProtos:         alpn,
+	}
+	if err := tlscert.ApplyStdTLS(tlsCfg, cfg.TLS); err != nil {
+		return nil, fmt.Errorf("NewMeek: %w", err)
 	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

@@ -29,11 +29,19 @@ func ParseFragmentConfig(enabled bool, option *dialer.ExtraOption) (FragmentConf
 	if !enabled || option == nil || !option.TlsFragment {
 		return FragmentConfig{}, nil
 	}
-	minLen, maxLen, err := ParseFragmentRange(option.TlsFragmentLength)
+	fragLen := option.TlsFragmentLength
+	if fragLen == "" {
+		fragLen = "50-100"
+	}
+	minLen, maxLen, err := ParseFragmentRange(fragLen)
 	if err != nil {
 		return FragmentConfig{}, err
 	}
-	minInterval, maxInterval, err := ParseFragmentRange(option.TlsFragmentInterval)
+	fragInterval := option.TlsFragmentInterval
+	if fragInterval == "" {
+		fragInterval = "10-20"
+	}
+	minInterval, maxInterval, err := ParseFragmentRange(fragInterval)
 	if err != nil {
 		return FragmentConfig{}, err
 	}

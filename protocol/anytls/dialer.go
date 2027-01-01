@@ -140,28 +140,25 @@ func NewDialer(ParentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	// timeout window, clamped to [10s, 60s].
 	heartbeatInterval := max(10*time.Second, min(60*time.Second, idleTimeout/3))
 
-	var serverName string
-	var insecureSkipVerify bool
-	if header.TlsConfig != nil {
-		serverName = header.TlsConfig.ServerName
-		insecureSkipVerify = header.TlsConfig.InsecureSkipVerify
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 
-	tlsCfg := &utls.Config{
-		ServerName:         serverName,
-		InsecureSkipVerify: insecureSkipVerify,
-		// Only use X25519 for key exchange. The default includes
-		// X25519MLKEM768 which triggers expensive ML-KEM-768
-		// post-quantum key generation (~1184-byte key share and
-		// heavy lattice-based computation). For anytls, TLS is an
-		// obfuscation layer; security comes from the anytls key.
-		CurvePreferences: []utls.CurveID{utls.X25519},
+	var tlsCfg *utls.Config
+	if header.TlsConfig != nil {
+		tlsCfg = header.TlsConfig.Clone()
+	} else {
+		tlsCfg = &utls.Config{}
+	}
+	// Only use X25519 for key exchange. The default includes
+	// X25519MLKEM768 which triggers expensive ML-KEM-768
+	// post-quantum key generation (~1184-byte key share and
+	// heavy lattice-based computation). For anytls, TLS is an
+	// obfuscation layer; security comes from the anytls key.
+	if len(tlsCfg.CurvePreferences) == 0 {
+		tlsCfg.CurvePreferences = []utls.CurveID{utls.X25519}
 	}
 	// Only attach a session cache for standard TLS mode; uTLS presets carry
 	// static extensions that conflict with PSK resumption entries.
-	if !skipTLS && utlsID == nil {
+	if !skipTLS && utlsID == nil && tlsCfg.ClientSessionCache == nil {
 		tlsCfg.ClientSessionCache = utls.NewLRUClientSessionCache(32)
 	}
 

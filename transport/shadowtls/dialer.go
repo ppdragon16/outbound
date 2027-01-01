@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
 	utls "github.com/refraction-networking/utls"
@@ -48,6 +49,13 @@ func NewDialer(parent netproxy.Dialer, addr string, cfg Config) (*Dialer, error)
 	}
 	if len(cfg.ALPN) > 0 {
 		cfg.ALPN = append([]string(nil), cfg.ALPN...)
+	}
+	if !cfg.TLS.IsEmpty() {
+		compiled, err := tlscert.Compile(cfg.TLS)
+		if err != nil {
+			return nil, err
+		}
+		cfg.compiledTLS = compiled
 	}
 	return &Dialer{
 		StatelessDialer: protocol.StatelessDialer{

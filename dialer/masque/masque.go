@@ -144,5 +144,10 @@ func (s *Masque) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 			return nil, err
 		}
 	}
+	if option != nil && !option.TLS.IsEmpty() {
+		if err := d.SetTLS(option.TLS); err != nil {
+			return nil, err
+		}
+	}
 	return d, nil
 }

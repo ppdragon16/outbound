@@ -1,9 +1,6 @@
 package hysteria2
 
 import (
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -14,6 +11,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -117,38 +115,18 @@ func (s *Hysteria2) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dia
 	header.QuicRxRTT = rtt
 	header.Feature1 = feature1
 
-	if s.PinSHA256 != "" {
-		nHash := normalizeCertHash(s.PinSHA256)
-		var wantHash [sha256.Size]byte
-		raw, derr := hex.DecodeString(nHash)
-		validHex := derr == nil && len(raw) == sha256.Size
-		if validHex {
-			copy(wantHash[:], raw)
-		}
-		header.TlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if validHex {
-				for _, cert := range rawCerts {
-					if sha256.Sum256(cert) == wantHash {
-						return nil
-					}
-				}
-			}
-			certHashes := make([]string, 0, len(rawCerts))
-			for _, cert := range rawCerts {
-				hash := sha256.Sum256(cert)
-				certHashes = append(certHashes, hex.EncodeToString(hash[:]))
-			}
-			return fmt.Errorf("no matching certificate found, %s not in %v", nHash, certHashes)
+	tlsOpts := option.TLS
+	if s.PinSHA256 != "" && tlsOpts.CertPinSHA256 != s.PinSHA256 {
+		if tlsOpts.CertPinSHA256 != "" {
+			tlsOpts.CertPinSHA256 = s.PinSHA256 + "," + tlsOpts.CertPinSHA256
+		} else {
+			tlsOpts.CertPinSHA256 = s.PinSHA256
 		}
 	}
+	if err := tlscert.ApplyUTLS(header.TlsConfig, tlsOpts); err != nil {
+		return nil, err
+	}
 	return protocol.NewDialer("hysteria2", parentDialer, header)
-}
-
-func normalizeCertHash(hash string) string {
-	r := strings.ToLower(hash)
-	r = strings.ReplaceAll(r, ":", "")
-	r = strings.ReplaceAll(r, "-", "")
-	return r
 }
 
 // ref: https://v2.hysteria.network/zh/docs/developers/URI-Scheme/

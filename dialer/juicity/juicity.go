@@ -17,6 +17,7 @@ import (
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -85,6 +86,9 @@ func (s *Juicity) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Diale
 			}
 			return nil
 		}
+	}
+	if err := tlscert.ApplyUTLS(tlsConfig, option.TLS); err != nil {
+		return nil, err
 	}
 	var flags protocol.Flags
 	if s.QuicV2 {

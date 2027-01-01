@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
@@ -24,6 +25,7 @@ type ExtraOption struct {
 	BandwidthRTT        time.Duration
 	UDPHopInterval      time.Duration
 	ECHDNS              string
+	TLS                 tlscert.Options
 }
 
 // EffectiveFingerprint returns fp if non-empty, otherwise option.UtlsImitate.

@@ -77,14 +77,16 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	// Pre-resolve proxy addresses (IPv4-first) to seed the candidate cache;
 	// the cache re-resolves when stale or after a failed connect and races
 	// the QUIC handshake across the candidates.
-	proxyAddrs, err := direct.ResolveUDPAddrs(header.ProxyAddress)
+	proxyAddrs, err := direct.ResolveUDPAddrsWithDialer(context.Background(), nextDialer, header.ProxyAddress)
 	if err != nil {
 		return nil, fmt.Errorf("resolve proxy address: %w", err)
 	}
 	d := &Dialer{
 		proxyAddress: header.ProxyAddress,
-		addrs:        C.NewAddrCache(proxyAddrs, func() ([]net.Addr, error) { return direct.ResolveUDPAddrs(header.ProxyAddress) }),
-		nextDialer:   nextDialer,
+		addrs: C.NewAddrCache(proxyAddrs, func() ([]net.Addr, error) {
+			return direct.ResolveUDPAddrsWithDialer(context.Background(), nextDialer, header.ProxyAddress)
+		}),
+		nextDialer: nextDialer,
 	}
 	// Pre-create the dial function to avoid per-call closure allocation.
 	// The first call creates a UDP socket + Transport; subsequent calls return the

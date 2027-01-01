@@ -187,7 +187,7 @@ func (p *Peer) resolveEndpoint(ctx context.Context, forceRotate bool) (netip.Add
 	}
 	p.epMu.Unlock()
 
-	addrs, err := direct.ResolveUDPAddrsContext(ctx, raw)
+	addrs, err := direct.ResolveUDPAddrsWithDialer(ctx, p.dev.parentDialer, raw)
 	p.epMu.Lock()
 	defer p.epMu.Unlock()
 	if err != nil || len(addrs) == 0 {

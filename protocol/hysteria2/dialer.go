@@ -1,6 +1,7 @@
 package hysteria2
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -51,6 +52,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		config.TLSConfig.InsecureSkipVerify = header.TlsConfig.InsecureSkipVerify
 		config.TLSConfig.VerifyPeerCertificate = header.TlsConfig.VerifyPeerCertificate
 		config.TLSConfig.RootCAs = header.TlsConfig.RootCAs
+		config.TLSConfig.Certificates = header.TlsConfig.Certificates
 	}
 	// hysteria2's auth round trip is HTTP/3, and quic-go's http3 dialer refuses
 	// multi-version configs, so preferring v2 pins it (no v1 fallback).
@@ -95,9 +97,9 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	serverAddr := net.JoinHostPort(host, port)
 	portHopping := isPortHoppingPort(port)
 	if portHopping {
-		config.Addrs, err = udphop.ResolveUDPHopAddrs(serverAddr)
+		config.Addrs, err = udphop.ResolveUDPHopAddrsWithDialer(context.Background(), nextDialer, serverAddr)
 	} else {
-		config.Addrs, err = direct.ResolveUDPAddrs(serverAddr)
+		config.Addrs, err = direct.ResolveUDPAddrsWithDialer(context.Background(), nextDialer, serverAddr)
 	}
 	if err != nil {
 		return nil, err

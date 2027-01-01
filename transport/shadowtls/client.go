@@ -13,6 +13,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/daeuniverse/outbound/common/tlscert"
 	tlsx "github.com/daeuniverse/outbound/transport/tls"
 )
 
@@ -29,6 +30,8 @@ type Config struct {
 	StrictMode     bool
 	PassthroughUdp bool
 	Fragment       tlsx.FragmentConfig
+	TLS            tlscert.Options
+	compiledTLS    *tlscert.Compiled
 }
 
 func validateConfig(cfg Config) (*utls.ClientHelloID, error) {
@@ -77,6 +80,11 @@ func newConnWithID(ctx context.Context, conn net.Conn, cfg Config, clientHelloID
 	}
 	if len(cfg.ALPN) > 0 {
 		tlsConfig.NextProtos = cfg.ALPN
+	}
+	if cfg.compiledTLS != nil {
+		cfg.compiledTLS.ApplyToUTLS(tlsConfig)
+	} else if err := tlscert.ApplyUTLS(tlsConfig, cfg.TLS); err != nil {
+		return nil, err
 	}
 
 	// Fragment only during the TLS handshake using TCP-level chunk splitting so

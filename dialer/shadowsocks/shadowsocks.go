@@ -144,6 +144,7 @@ func (s *Shadowsocks) Dialer(option *dialer.ExtraOption, parentDialer netproxy.D
 			StrictMode:     s.Plugin.Opts.Strict,
 			PassthroughUdp: true,
 			Fragment:       frag,
+			TLS:            option.TLS,
 		})
 		if err != nil {
 			return nil, err

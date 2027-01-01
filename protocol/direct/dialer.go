@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +38,89 @@ func InitDirectDialers(fallbackDNS string, mptcp bool, mark int) {
 	ech.SetDefaultDNS(fallbackDNS)
 }
 
+// IPVersion controls address family selection and enforcement for direct dials
+// and DNS resolution.
+type IPVersion string
+
+const (
+	IPVersionDual    IPVersion = ""
+	IPVersionPrefer4 IPVersion = "prefer_ipv4"
+	IPVersionPrefer6 IPVersion = "prefer_ipv6"
+	IPVersionOnly4   IPVersion = "ipv4_only"
+	IPVersionOnly6   IPVersion = "ipv6_only"
+)
+
+// NormalizeIPVersion validates and canonicalizes an ip_version setting.
+func NormalizeIPVersion(raw string) (IPVersion, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	v = strings.ReplaceAll(v, "-", "_")
+	switch v {
+	case "", "dual", "auto":
+		return IPVersionDual, nil
+	case "prefer_ipv4", "prefer_v4", "ipv4_prefer":
+		return IPVersionPrefer4, nil
+	case "prefer_ipv6", "prefer_v6", "ipv6_prefer":
+		return IPVersionPrefer6, nil
+	case "ipv4_only", "only_ipv4", "ipv4", "v4", "4":
+		return IPVersionOnly4, nil
+	case "ipv6_only", "only_ipv6", "ipv6", "v6", "6":
+		return IPVersionOnly6, nil
+	default:
+		return "", fmt.Errorf("invalid ip_version %q (want dual, prefer_ipv4, prefer_ipv6, ipv4_only, or ipv6_only)", raw)
+	}
+}
+
+func parseDomainResolver(raw string) (network, addr string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", nil
+	}
+	network = "udp"
+	hostPort := raw
+	if strings.Contains(raw, "://") {
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			return "", "", fmt.Errorf("invalid domain_resolver %q: %w", raw, perr)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "udp":
+			network = "udp"
+		case "tcp":
+			network = "tcp"
+		default:
+			return "", "", fmt.Errorf("unsupported domain_resolver scheme %q (want udp or tcp)", u.Scheme)
+		}
+		if u.Host == "" || u.Path != "" && u.Path != "/" {
+			return "", "", fmt.Errorf("invalid domain_resolver %q", raw)
+		}
+		hostPort = u.Host
+	}
+	if ap, perr := netip.ParseAddr(hostPort); perr == nil {
+		return network, net.JoinHostPort(ap.String(), "53"), nil
+	}
+	host, portStr, serr := net.SplitHostPort(hostPort)
+	if serr != nil {
+		if strings.ContainsAny(hostPort, " /\\") {
+			return "", "", fmt.Errorf("invalid domain_resolver %q", raw)
+		}
+		return network, net.JoinHostPort(hostPort, "53"), nil
+	}
+	if host == "" {
+		return "", "", fmt.Errorf("invalid domain_resolver %q: empty host", raw)
+	}
+	p, perr := strconv.Atoi(portStr)
+	if perr != nil || p < 1 || p > 65535 {
+		return "", "", fmt.Errorf("invalid domain_resolver port %q", portStr)
+	}
+	return network, net.JoinHostPort(host, strconv.Itoa(p)), nil
+}
+
+// ValidateDomainResolver validates a per-node domain_resolver value.
+func ValidateDomainResolver(raw string) error {
+	_, _, err := parseDomainResolver(raw)
+	return err
+}
+
 type Option struct {
 	FallbackDNS string
 	Mptcp       bool
@@ -45,11 +130,28 @@ type Option struct {
 	// The connection establishment is deferred to the first write, which rides
 	// the SYN. Requires the server side to have TFO enabled on its listener.
 	TFO bool
+	// BindInterface binds outbound TCP/UDP and DNS sockets to this network
+	// interface via SO_BINDTODEVICE (Linux/Android).
+	BindInterface string
+	// IPVersion controls address family selection/enforcement for this dialer.
+	IPVersion IPVersion
+	// DomainResolver overrides DNS resolution for this dialer (e.g.
+	// "1.1.1.1", "1.1.1.1:53", "udp://1.1.1.1:53", or "tcp://1.1.1.1:53").
+	DomainResolver string
+}
+
+// BaseOptionOf returns the underlying Option when d is a *directDialer.
+func BaseOptionOf(d netproxy.Dialer) (Option, bool) {
+	if dd, ok := d.(*directDialer); ok && dd != nil {
+		return dd.option, true
+	}
+	return Option{}, false
 }
 
 type directDialer struct {
 	resolver         *net.Resolver
 	fallbackResolver *net.Resolver
+	domainResolver   *net.Resolver
 	dialer           *net.Dialer
 	listenConfig     net.ListenConfig
 	option           Option
@@ -66,24 +168,34 @@ func NewDirectDialer(option Option) netproxy.Dialer {
 	if option.CacheTTL == 0 {
 		option.CacheTTL = 30 * time.Minute
 	}
-	resolver := createResolver(option.Mark, "")
-	// createResolver(mark, "") is the system DNS view, so an unset
+	resolver := createResolver(option.Mark, option.BindInterface, "", "")
+	// createResolver(mark, iface, "", "") is the system DNS view, so an unset
 	// fallback_resolver must not become a second, identical resolution leg:
 	// the field means "the configured fallback resolver" and stays nil without
 	// one, whatever the mark is.
 	var fallbackResolver *net.Resolver
 	if option.FallbackDNS != "" {
-		fallbackResolver = createResolver(option.Mark, option.FallbackDNS)
+		fallbackResolver = createResolver(option.Mark, option.BindInterface, "", option.FallbackDNS)
+	}
+	var domainResolver *net.Resolver
+	if option.DomainResolver != "" {
+		if netName, addr, err := parseDomainResolver(option.DomainResolver); err == nil && addr != "" {
+			domainResolver = createResolver(option.Mark, option.BindInterface, netName, addr)
+		}
 	}
 	dialer := &net.Dialer{Resolver: resolver}
 	if option.Mptcp {
 		dialer.SetMultipathTCP(true)
 	}
-	if option.Mark != 0 || option.TFO {
+	if option.Mark != 0 || option.BindInterface != "" || option.TFO {
 		control := func(network, _ string, c syscall.RawConn) (err error) {
 			if option.Mark != 0 {
-				err = netproxy.SoMarkControl(c, option.Mark)
-				if err != nil {
+				if err = netproxy.SoMarkControl(c, option.Mark); err != nil {
+					return err
+				}
+			}
+			if option.BindInterface != "" {
+				if err = netproxy.BindToDeviceControl(c, option.BindInterface); err != nil {
 					return err
 				}
 			}
@@ -96,15 +208,24 @@ func NewDirectDialer(option Option) netproxy.Dialer {
 	}
 
 	var listenConfig net.ListenConfig
-	if option.Mark != 0 {
+	if option.Mark != 0 || option.BindInterface != "" {
 		listenConfig.Control = func(_, _ string, c syscall.RawConn) error {
-			return netproxy.SoMarkControl(c, option.Mark)
+			if option.Mark != 0 {
+				if err := netproxy.SoMarkControl(c, option.Mark); err != nil {
+					return err
+				}
+			}
+			if option.BindInterface != "" {
+				return netproxy.BindToDeviceControl(c, option.BindInterface)
+			}
+			return nil
 		}
 	}
 
 	return &directDialer{
 		resolver:         resolver,
 		fallbackResolver: fallbackResolver,
+		domainResolver:   domainResolver,
 		dialer:           dialer,
 		listenConfig:     listenConfig,
 		option:           option,
@@ -112,21 +233,32 @@ func NewDirectDialer(option Option) netproxy.Dialer {
 	}
 }
 
-func createResolver(mark int, dnsAddress string) *net.Resolver {
-	if mark == 0 && dnsAddress == "" {
+func createResolver(mark int, bindInterface, dnsNet, dnsAddress string) *net.Resolver {
+	if mark == 0 && bindInterface == "" && dnsAddress == "" {
 		return nil
 	}
 
 	var dialer net.Dialer
-	if mark != 0 {
+	if mark != 0 || bindInterface != "" {
 		dialer.Control = func(_, _ string, c syscall.RawConn) error {
-			return netproxy.SoMarkControl(c, mark)
+			if mark != 0 {
+				if err := netproxy.SoMarkControl(c, mark); err != nil {
+					return err
+				}
+			}
+			if bindInterface != "" {
+				return netproxy.BindToDeviceControl(c, bindInterface)
+			}
+			return nil
 		}
 	}
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if dnsAddress != "" {
+				if dnsNet != "" {
+					network = dnsNet
+				}
 				return dialer.DialContext(ctx, network, dnsAddress)
 			}
 			return dialer.DialContext(ctx, network, address)
@@ -150,10 +282,48 @@ func (d *directDialer) Disconnect() error {
 // resolves all IPs and races them concurrently (happy-eyeballs) until one
 // succeeds. The winning IP is cached first so subsequent calls prefer it
 // (important for mux and for consistency with connectivity checks).
+func (d *directDialer) effectiveNetwork(network string) string {
+	switch d.option.IPVersion {
+	case IPVersionOnly4:
+		if network == "tcp" {
+			return "tcp4"
+		}
+		if network == "udp" {
+			return "udp4"
+		}
+	case IPVersionOnly6:
+		if network == "tcp" {
+			return "tcp6"
+		}
+		if network == "udp" {
+			return "udp6"
+		}
+	}
+	return network
+}
+
+func (d *directDialer) checkLiteralIPVersion(host string, ip netip.Addr) error {
+	isV4 := ip.Is4() || ip.Is4In6()
+	switch d.option.IPVersion {
+	case IPVersionOnly4:
+		if !isV4 {
+			return fmt.Errorf("direct: IPv6 address %s rejected by ip_version=%s", host, d.option.IPVersion)
+		}
+	case IPVersionOnly6:
+		if isV4 {
+			return fmt.Errorf("direct: IPv4 address %s rejected by ip_version=%s", host, d.option.IPVersion)
+		}
+	}
+	return nil
+}
+
 func (d *directDialer) DialContext(ctx context.Context, network, addr string) (c net.Conn, err error) {
-	if network != "tcp" && network != "udp" {
+	switch network {
+	case "tcp", "udp", "tcp4", "tcp6", "udp4", "udp6":
+	default:
 		return nil, fmt.Errorf("%w: %v", netproxy.UnsupportedTunnelTypeError, network)
 	}
+	network = d.effectiveNetwork(network)
 
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -162,7 +332,10 @@ func (d *directDialer) DialContext(ctx context.Context, network, addr string) (c
 
 	// If the host is already an IP, dial directly — no DNS needed.
 	if common.CouldBeIP(host) {
-		if _, err := netip.ParseAddr(host); err == nil {
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			if err := d.checkLiteralIPVersion(host, ip); err != nil {
+				return nil, err
+			}
 			return d.dialer.DialContext(ctx, network, addr)
 		}
 	}
@@ -428,8 +601,8 @@ func (d *directDialer) raceIPs(ctx context.Context, network, addr string, ips []
 
 // lookupIP resolves host through one resolver. An empty answer is reported as
 // an error so a caller racing several resolvers never picks it as the winner.
-func lookupIP(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
-	addrs, err := resolver.LookupIP(ctx, "ip", host)
+func lookupIP(ctx context.Context, resolver *net.Resolver, ipNetwork, host string) ([]net.IP, error) {
+	addrs, err := resolver.LookupIP(ctx, ipNetwork, host)
 	if err != nil {
 		return nil, err
 	}
@@ -448,10 +621,10 @@ func lookupIP(ctx context.Context, resolver *net.Resolver, host string) ([]net.I
 var resolveLegTimeout = 10 * time.Second
 
 // lookupIPBounded is lookupIP with that per-leg bound.
-func lookupIPBounded(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
+func lookupIPBounded(ctx context.Context, resolver *net.Resolver, ipNetwork, host string) ([]net.IP, error) {
 	legCtx, cancel := context.WithTimeout(ctx, resolveLegTimeout)
 	defer cancel()
-	return lookupIP(legCtx, resolver, host)
+	return lookupIP(legCtx, resolver, ipNetwork, host)
 }
 
 // raceIPLookups resolves host through every resolver concurrently and returns
@@ -465,9 +638,9 @@ func lookupIPBounded(ctx context.Context, resolver *net.Resolver, host string) (
 // resolver's per-attempt deadline) and the buffered channel lets it publish its
 // result and exit without a receiver. Failures are joined in resolver order, so
 // the system view's diagnosis keeps its position when both legs fail.
-func raceIPLookups(ctx context.Context, host string, resolvers []*net.Resolver) ([]net.IP, error) {
+func raceIPLookups(ctx context.Context, ipNetwork, host string, resolvers []*net.Resolver) ([]net.IP, error) {
 	if len(resolvers) == 1 {
-		return lookupIPBounded(ctx, resolvers[0], host)
+		return lookupIPBounded(ctx, resolvers[0], ipNetwork, host)
 	}
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
@@ -482,7 +655,7 @@ func raceIPLookups(ctx context.Context, host string, resolvers []*net.Resolver) 
 	results := make(chan result, len(resolvers))
 	for i, resolver := range resolvers {
 		go func(i int, resolver *net.Resolver) {
-			addrs, err := lookupIPBounded(raceCtx, resolver, host)
+			addrs, err := lookupIPBounded(raceCtx, resolver, ipNetwork, host)
 			results <- result{leg: i, addrs: addrs, err: err}
 		}(i, resolver)
 	}
@@ -502,44 +675,64 @@ func raceIPLookups(ctx context.Context, host string, resolvers []*net.Resolver) 
 	return nil, errors.Join(errs...)
 }
 
-// splitIPs orders a resolution answer IPv4 first.
-func splitIPs(host string, addrs []net.IP) ([]string, error) {
+// orderIPs filters and orders resolved IP addresses according to ipVer.
+func orderIPs(host string, addrs []net.IP, ipVer IPVersion) ([]string, error) {
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("no IP found for domain: %s", host)
 	}
-
-	var ips []string
+	var v4, v6 []string
 	for _, ip := range addrs {
 		if ip.To4() != nil {
-			ips = append(ips, ip.String())
+			if ipVer != IPVersionOnly6 {
+				v4 = append(v4, ip.String())
+			}
+		} else {
+			if ipVer != IPVersionOnly4 {
+				v6 = append(v6, ip.String())
+			}
 		}
 	}
-	for _, ip := range addrs {
-		if ip.To4() == nil {
-			ips = append(ips, ip.String())
-		}
+	var ips []string
+	if ipVer == IPVersionPrefer6 || ipVer == IPVersionOnly6 {
+		ips = append(v6, v4...)
+	} else {
+		ips = append(v4, v6...)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no matching IP (%s) found for domain: %s", ipVer, host)
 	}
 	return ips, nil
 }
 
-// resolveAllIPs resolves host to all IP addresses, preferring IPv4 first. The
-// system DNS view and the configured fallback resolver are raced, so a
-// blackholed system resolver does not hide a healthy fallback resolver.
+// resolveAllIPs resolves host to all IP addresses honoring the dialer's
+// DomainResolver and IPVersion policy.
 func (d *directDialer) resolveAllIPs(ctx context.Context, host string) ([]string, error) {
-	systemResolver := d.resolver
-	if systemResolver == nil {
-		systemResolver = net.DefaultResolver
+	ipNetwork := "ip"
+	switch d.option.IPVersion {
+	case IPVersionOnly4:
+		ipNetwork = "ip4"
+	case IPVersionOnly6:
+		ipNetwork = "ip6"
 	}
-	resolvers := []*net.Resolver{systemResolver}
-	if d.fallbackResolver != nil {
-		resolvers = append(resolvers, d.fallbackResolver)
+	var resolvers []*net.Resolver
+	if d.domainResolver != nil {
+		resolvers = []*net.Resolver{d.domainResolver}
+	} else {
+		systemResolver := d.resolver
+		if systemResolver == nil {
+			systemResolver = net.DefaultResolver
+		}
+		resolvers = []*net.Resolver{systemResolver}
+		if d.fallbackResolver != nil {
+			resolvers = append(resolvers, d.fallbackResolver)
+		}
 	}
 
-	addrs, err := raceIPLookups(ctx, host, resolvers)
+	addrs, err := raceIPLookups(ctx, ipNetwork, host, resolvers)
 	if err != nil {
 		return nil, err
 	}
-	return splitIPs(host, addrs)
+	return orderIPs(host, addrs, d.option.IPVersion)
 }
 
 // ResolveHost resolves host with the package-level Direct dialer's policy: the
@@ -565,11 +758,12 @@ func (d *directDialer) invalidateCache(addr string) {
 
 // TODO: Resolver fallback
 func (d *directDialer) ListenPacket(ctx context.Context, _ string) (c net.PacketConn, err error) {
-	if d.option.Mark == 0 {
-		c, err = net.ListenUDP("udp", nil)
+	network := d.effectiveNetwork("udp")
+	if d.option.Mark == 0 && d.option.BindInterface == "" {
+		c, err = net.ListenUDP(network, nil)
 	} else {
-		// With mark
-		c, err = d.listenConfig.ListenPacket(ctx, "udp", "")
+		// With mark and/or SO_BINDTODEVICE
+		c, err = d.listenConfig.ListenPacket(ctx, network, "")
 	}
 	if err != nil {
 		return nil, err

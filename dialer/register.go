@@ -39,6 +39,16 @@ func NewFromLink(link string) (dialers []Dialer, property *Property, err error) 
 		if err != nil {
 			return nil, nil, fmt.Errorf("create %v: %w", link, err)
 		}
+		overrides, err := ParseNodeOverridesFromLink(link)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse overrides for %v: %w", link, err)
+		}
+		if !overrides.IsEmpty() {
+			s = wrapWithNodeOverrides(s, overrides)
+			if currentProperty != nil {
+				currentProperty.Link = currentProperty.Link + "|" + overrides.CanonicalKey()
+			}
+		}
 		dialers = append(dialers, s)
 		if property == nil {
 			property = currentProperty

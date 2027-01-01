@@ -1,6 +1,7 @@
 package udphop
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/direct"
 )
 
@@ -98,11 +100,16 @@ func ResolveUDPHopAddr(addr string) (*UDPHopAddr, error) {
 // UDPHopAddr candidates, sorted IPv4-first. Used for happy-eyeballs racing of
 // a port-hopping dialer: each candidate races its own random-port handshake.
 func ResolveUDPHopAddrs(addr string) ([]net.Addr, error) {
+	return ResolveUDPHopAddrsWithDialer(context.Background(), nil, addr)
+}
+
+// ResolveUDPHopAddrsWithDialer resolves addr using d's DNS and IPVersion policy.
+func ResolveUDPHopAddrsWithDialer(ctx context.Context, d netproxy.Dialer, addr string) ([]net.Addr, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	ips, err := direct.ResolveIPAddrs(host)
+	ips, err := direct.ResolveIPAddrsWithDialer(ctx, d, host)
 	if err != nil {
 		return nil, err
 	}

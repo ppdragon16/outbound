@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/common/ua"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -248,13 +249,25 @@ func (s *WsConfig) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer
 		}
 	}
 	ws.tlsClientConfig.NextProtos = ws.alpn
+	origSkip := ws.tlsClientConfig.InsecureSkipVerify
+	origRoots := ws.tlsClientConfig.RootCAs
+	var compiledTLS *tlscert.Compiled
+	if ws.wssScheme && !option.TLS.IsEmpty() {
+		var cerr error
+		compiledTLS, cerr = tlscert.Compile(option.TLS)
+		if cerr != nil {
+			return nil, cerr
+		}
+		compiledTLS.ApplyToStdTLS(ws.tlsClientConfig)
+	}
 	if ws.utlsEnabled {
 		ws.utlsConfig = &utls.Config{
 			ServerName:         ws.tlsClientConfig.ServerName,
 			NextProtos:         ws.alpn,
-			InsecureSkipVerify: ws.tlsClientConfig.InsecureSkipVerify,
-			RootCAs:            ws.tlsClientConfig.RootCAs,
+			InsecureSkipVerify: origSkip,
+			RootCAs:            origRoots,
 		}
+		compiledTLS.ApplyToUTLS(ws.utlsConfig)
 	}
 	var err error
 	if ws.fragment, err = transportTls.ParseFragmentConfig(ws.wssScheme, option); err != nil {

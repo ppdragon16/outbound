@@ -12,6 +12,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -186,6 +187,13 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 		}
 		tlsOpt = tlsOpt.WithoutTLSFragment()
 	}
+	tlsCfg := &utls.Config{
+		ServerName:         s.Sni,
+		InsecureSkipVerify: s.Insecure || tlsOpt.AllowInsecure,
+	}
+	if err := tlscert.ApplyUTLS(tlsCfg, tlsOpt.TLS); err != nil {
+		return nil, err
+	}
 	return protocol.NewDialer(
 		"anytls",
 		parentDialer,
@@ -200,10 +208,7 @@ func (s *Anytls) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 				TlsOption:                tlsOpt,
 				SkipTLS:                  strings.EqualFold(s.Security, "none"),
 			},
-			TlsConfig: &utls.Config{
-				ServerName:         s.Sni,
-				InsecureSkipVerify: s.Insecure || tlsOpt.AllowInsecure,
-			},
-			ECH: dialer.ResolveECH(s.ECH, tlsOpt),
+			TlsConfig: tlsCfg,
+			ECH:       dialer.ResolveECH(s.ECH, tlsOpt),
 		})
 }

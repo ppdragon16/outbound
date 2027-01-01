@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"net"
 	"time"
 
@@ -112,9 +113,13 @@ func (c *Config) verifyAndFill() error {
 // the single-port / port-hopping split of the initial Addrs snapshot.
 func (c *Config) addrResolver() func() ([]net.Addr, error) {
 	if c.PortHopping {
-		return func() ([]net.Addr, error) { return udphop.ResolveUDPHopAddrs(c.ServerAddr) }
+		return func() ([]net.Addr, error) {
+			return udphop.ResolveUDPHopAddrsWithDialer(context.Background(), c.NextDialer, c.ServerAddr)
+		}
 	}
-	return func() ([]net.Addr, error) { return direct.ResolveUDPAddrs(c.ServerAddr) }
+	return func() ([]net.Addr, error) {
+		return direct.ResolveUDPAddrsWithDialer(context.Background(), c.NextDialer, c.ServerAddr)
+	}
 }
 
 // BandwidthConfig describes the maximum bandwidth that the server can use, in bytes per second.

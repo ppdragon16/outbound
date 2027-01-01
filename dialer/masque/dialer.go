@@ -11,8 +11,10 @@ import (
 	"sync"
 
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/direct"
 	masque "github.com/daeuniverse/outbound/protocol/masque"
 )
 
@@ -31,6 +33,7 @@ type Dialer struct {
 	strict            bool
 	bandwidth         uint64
 	echState          *ech.State
+	compiledTLS       *tlscert.Compiled
 
 	lifecycleMu sync.Mutex
 	mu          sync.Mutex
@@ -80,6 +83,21 @@ func (d *Dialer) SetECH(opts ech.Options) error {
 	return nil
 }
 
+// SetTLS validates and attaches unified TLS certificate/pin/mTLS/VerifyName options.
+func (d *Dialer) SetTLS(opts tlscert.Options) error {
+	var compiled *tlscert.Compiled
+	if !opts.IsEmpty() {
+		var err error
+		if compiled, err = tlscert.Compile(opts); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	d.compiledTLS = compiled
+	d.mu.Unlock()
+	return nil
+}
+
 // client lazily builds the shared MASQUE client (one H3 connection).
 func (d *Dialer) client() (*masque.Client, error) {
 	d.mu.Lock()
@@ -92,7 +110,15 @@ func (d *Dialer) client() (*masque.Client, error) {
 	}
 	opts := []masque.Option{masque.WithQuicV2(d.preferV2)}
 	if d.ParentDialer != nil {
-		opts = append(opts, masque.WithPacketConnDialer(d.ParentDialer.ListenPacket))
+		opts = append(opts,
+			masque.WithPacketConnDialer(d.ParentDialer.ListenPacket),
+			masque.WithResolver(func(ctx context.Context, addr string) (*net.UDPAddr, error) {
+				return direct.ResolveUDPAddrWithDialer(ctx, d.ParentDialer, addr)
+			}),
+		)
+	}
+	if d.compiledTLS != nil {
+		opts = append(opts, masque.WithCompiledTLS(d.compiledTLS))
 	}
 	if d.zeroRTT {
 		opts = append(opts, masque.WithZeroRTT())

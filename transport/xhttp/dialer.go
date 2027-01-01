@@ -13,6 +13,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/quicwin"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -139,8 +140,11 @@ func buildEndpointTransportMaker(parentDialer netproxy.Dialer, ep EndpointConfig
 			NextProtos:         []string{http3.NextProtoH3},
 			InsecureSkipVerify: ep.AllowInsecure || baseOpt.AllowInsecure,
 		}
+		if err := tlscert.ApplyUTLS(baseTLS, baseOpt.TLS); err != nil {
+			return nil, false, err
+		}
 		dialQUIC := func(ctx context.Context, qcfg *quic.Config) (quic.EarlyConnection, error) {
-			udpAddr, err := direct.ResolveUDPAddrContext(ctx, ep.Address)
+			udpAddr, err := direct.ResolveUDPAddrWithDialer(ctx, parentDialer, ep.Address)
 			if err != nil {
 				return nil, fmt.Errorf("xhttp h3 resolve %s: %w", ep.Address, err)
 			}
