@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -369,15 +370,6 @@ func TestReuseStaleRetryAndDirtyDrop(t *testing.T) {
 			// Close before handling next request to make pooled session stale.
 			return
 		}
-		if n == 3 {
-			// Request 3 triggers an abrupt server error / dirty drop.
-			_, err := sc.readRequest()
-			if err != nil {
-				return
-			}
-			_ = sc.w.writeStream([]byte{ReplyError, 0x65, 3, 'b', 'a', 'd'})
-			return
-		}
 		_, err := sc.readRequest()
 		if err != nil {
 			return
@@ -393,6 +385,11 @@ func TestReuseStaleRetryAndDirtyDrop(t *testing.T) {
 		}
 		_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k', '2'})
 		_ = sc.w.writeZeroChunk()
+		// Stay open on conn 2 to deterministically serve c3's ReplyError on the reused session.
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		_ = sc.w.writeStream([]byte{ReplyError, 0x65, 3, 'b', 'a', 'd'})
 	})
 
 	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
@@ -442,12 +439,15 @@ func TestReuseStaleRetryAndDirtyDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c3.(netproxy.CloseWriter).CloseWrite()
-	if _, err := io.ReadAll(c3); err == nil {
-		t.Fatal("expected error from ReplyError stream")
+	if _, err := io.ReadAll(c3); err == nil || !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("expected ReplyError 'bad' from c3, got %v", err)
 	}
 	_ = c3.Close()
-	if got := len(d.pool.entries); got != 0 {
-		t.Fatalf("dirty conn leaked back into pool: len=%d", got)
+	d.pool.mu.Lock()
+	poolLen := len(d.pool.entries)
+	d.pool.mu.Unlock()
+	if poolLen != 0 {
+		t.Fatalf("dirty conn leaked back into pool: len=%d", poolLen)
 	}
 	if parent.dialCnt.Load() < 2 {
 		t.Fatalf("expected >= 2 dials, got %d", parent.dialCnt.Load())
@@ -2847,6 +2847,152 @@ func TestReuseDrainCappedIndependentlyOfLargeMaxIdle(t *testing.T) {
 	for i := reusePoolMaxDraining; i < total; i++ {
 		if !sessions[i].closed.Load() {
 			t.Fatalf("overflow draining session %d was not closed", i)
+		}
+	}
+	_ = d.Disconnect()
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+}
+
+func TestReplyErrorTruncatedZeroChunkAndCleanEOFBeforeReply(t *testing.T) {
+	t.Run("truncated-reply-error-zero-chunk", func(t *testing.T) {
+		psk := []byte("trunc-err-zc-psk-1234")
+		ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			// Send truncated ReplyError opcode followed by zero-chunk.
+			_ = sc.w.writeStream([]byte{ReplyError})
+			_ = sc.w.writeZeroChunk()
+		})
+
+		d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+			Version: Version6,
+			PSK:     psk,
+			Mode:    V6ModeUnshaped,
+			Reuse:   true,
+		})
+		c, err := d.DialContext(context.Background(), "tcp", "trunc.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("hi")); err != nil {
+			t.Fatal(err)
+		}
+		s := c.(*reuseConn).s
+		var buf [16]byte
+		if _, err := c.Read(buf[:]); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated ReplyError+zeroChunk err = %v, want ErrUnexpectedEOF", err)
+		}
+		_ = c.Close()
+		if !s.closed.Load() {
+			t.Fatal("expected poisoned session to be closed instead of pooled")
+		}
+		d.pool.mu.Lock()
+		entries, draining := len(d.pool.entries), len(d.pool.draining)
+		d.pool.mu.Unlock()
+		if entries != 0 || draining != 0 {
+			t.Fatalf("poisoned session entered pool: entries=%d draining=%d", entries, draining)
+		}
+	})
+
+	t.Run("clean-eof-before-reply", func(t *testing.T) {
+		psk := []byte("clean-eof-reply-psk12")
+		ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+			if _, err := sc.readRequest(); err != nil {
+				return
+			}
+			// Close cleanly at record boundary without sending ReplyTunnel.
+		})
+
+		for _, reuse := range []bool{false, true} {
+			d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+				Version: Version6,
+				PSK:     psk,
+				Mode:    V6ModeUnshaped,
+				Reuse:   reuse,
+			})
+			c, err := d.DialContext(context.Background(), "tcp", "eof.test:80")
+			if err != nil {
+				t.Fatalf("reuse=%v dial: %v", reuse, err)
+			}
+			if _, err := c.Write([]byte("hi")); err != nil {
+				t.Fatalf("reuse=%v write: %v", reuse, err)
+			}
+			var buf [16]byte
+			if _, err := c.Read(buf[:]); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("reuse=%v clean EOF before reply err = %v, want ErrUnexpectedEOF", reuse, err)
+			}
+			_ = c.Close()
+			if reuse {
+				d.pool.mu.Lock()
+				entries, draining := len(d.pool.entries), len(d.pool.draining)
+				d.pool.mu.Unlock()
+				if entries != 0 || draining != 0 {
+					t.Fatalf("early-EOF session entered pool: entries=%d draining=%d", entries, draining)
+				}
+			}
+		}
+	})
+}
+
+func TestReuseConnSetDeadlineConcurrentWithCloseDoesNotStrandRead(t *testing.T) {
+	psk := []byte("deadline-close-race12")
+	release := make(chan struct{})
+	defer close(release)
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		<-release
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	for range 20 {
+		c, err := d.DialContext(context.Background(), "tcp", "race-dl.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			var buf [32]byte
+			_, _ = c.Read(buf[:])
+		}()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				if err := c.SetReadDeadline(time.Now().Add(time.Hour)); err != nil {
+					return
+				}
+				if err := c.SetDeadline(time.Time{}); err != nil {
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(1 * time.Millisecond)
+			_ = c.Close()
+		}()
+		wg.Wait()
+		select {
+		case <-readDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight Read remained stranded after concurrent SetDeadline and Close")
 		}
 	}
 	_ = d.Disconnect()

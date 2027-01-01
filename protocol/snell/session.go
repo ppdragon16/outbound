@@ -326,6 +326,15 @@ func (s *snellSession) readReplyByteLocked() (byte, error) {
 	return b, nil
 }
 
+func (s *snellSession) normalizeReplyErr(err error) error {
+	s.rBuf = nil
+	if errors.Is(err, errZeroChunk) || errors.Is(err, io.EOF) {
+		s.replyErrSeen.Store(true)
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 func (s *snellSession) readReplyLocked() error {
 	if s.replyErrSeen.Load() {
 		return errUnexpectedReply
@@ -335,12 +344,7 @@ func (s *snellSession) readReplyLocked() error {
 	}
 	opcode, err := s.readReplyByteLocked()
 	if err != nil {
-		s.rBuf = nil
-		if errors.Is(err, errZeroChunk) {
-			s.replyErrSeen.Store(true)
-			return io.ErrUnexpectedEOF
-		}
-		return err
+		return s.normalizeReplyErr(err)
 	}
 	switch opcode {
 	case ReplyTunnel:
@@ -350,13 +354,11 @@ func (s *snellSession) readReplyLocked() error {
 		s.replyErrSeen.Store(true)
 		code, err := s.readReplyByteLocked()
 		if err != nil {
-			s.rBuf = nil
-			return err
+			return s.normalizeReplyErr(err)
 		}
 		msgLen, err := s.readReplyByteLocked()
 		if err != nil {
-			s.rBuf = nil
-			return err
+			return s.normalizeReplyErr(err)
 		}
 		var msgBuf [255]byte
 		msg := msgBuf[:msgLen]
@@ -365,8 +367,7 @@ func (s *snellSession) readReplyLocked() error {
 			if len(s.rBuf) == 0 {
 				next, err := s.r.readRecord()
 				if err != nil {
-					s.rBuf = nil
-					return err
+					return s.normalizeReplyErr(err)
 				}
 				s.rBuf = next
 			}
@@ -833,7 +834,7 @@ func (c *reuseConn) Read(b []byte) (int, error) {
 	if err == nil {
 		return n, nil
 	}
-	if errors.Is(err, errZeroChunk) {
+	if errors.Is(err, errZeroChunk) && !c.s.replyErrSeen.Load() {
 		c.peerEOF.Store(true)
 		return n, io.EOF
 	}
@@ -946,25 +947,28 @@ func (c *reuseConn) LocalAddr() net.Addr  { return c.s.conn.LocalAddr() }
 func (c *reuseConn) RemoteAddr() net.Addr { return c.s.conn.RemoteAddr() }
 
 func (c *reuseConn) SetDeadline(t time.Time) error {
-	if !c.enter() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closedAtomic.Load() {
 		return net.ErrClosed
 	}
-	defer c.leave()
 	return c.s.conn.SetDeadline(t)
 }
 
 func (c *reuseConn) SetReadDeadline(t time.Time) error {
-	if !c.enter() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closedAtomic.Load() {
 		return net.ErrClosed
 	}
-	defer c.leave()
 	return c.s.conn.SetReadDeadline(t)
 }
 
 func (c *reuseConn) SetWriteDeadline(t time.Time) error {
-	if !c.enter() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closedAtomic.Load() {
 		return net.ErrClosed
 	}
-	defer c.leave()
 	return c.s.conn.SetWriteDeadline(t)
 }
