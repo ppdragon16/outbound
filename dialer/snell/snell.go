@@ -30,6 +30,7 @@ type Snell struct {
 	Version       int
 	Mode          string // v6 only: ""/"default", "unshaped", "unsafe-raw"
 	Reuse         bool
+	MaxIdle       int
 	ObfsMode      string // v4 only: "", "none", "http", "tls"
 	ObfsHost      string
 	ObfsURI       string
@@ -152,6 +153,15 @@ func ParseSnellURL(link string) (*Snell, error) {
 		return nil, fmt.Errorf("%w: shadow-tls and obfs mode %q are mutually exclusive", dialer.InvalidParameterErr, obfsMode)
 	}
 
+	var maxIdle int
+	if rawMaxIdle := strings.TrimSpace(dialer.FirstNonEmptyQuery(q, "max_idle", "max-idle")); rawMaxIdle != "" {
+		n, err := strconv.Atoi(rawMaxIdle)
+		if err != nil || n < 0 || n > snellproto.MaxReusePoolIdle || strings.HasPrefix(rawMaxIdle, "+") {
+			return nil, fmt.Errorf("%w: invalid snell max_idle %q", dialer.InvalidParameterErr, rawMaxIdle)
+		}
+		maxIdle = n
+	}
+
 	name := u.Fragment
 	if name == "" {
 		name = "snell"
@@ -165,6 +175,7 @@ func ParseSnellURL(link string) (*Snell, error) {
 		Version:       version,
 		Mode:          mode,
 		Reuse:         dialer.ParseBoolQuery(q, "reuse"),
+		MaxIdle:       maxIdle,
 		ObfsMode:      obfsMode,
 		ObfsHost:      obfsHost,
 		ObfsURI:       obfsURI,
@@ -194,6 +205,9 @@ func (s *Snell) ExportToURL() string {
 	}
 	if s.Reuse {
 		q.Set("reuse", "1")
+	}
+	if s.MaxIdle > 0 {
+		q.Set("max_idle", strconv.Itoa(s.MaxIdle))
 	}
 	if s.ObfsMode != "" {
 		q.Set("obfs", s.ObfsMode)
@@ -300,6 +314,7 @@ func (s *Snell) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer)
 			UserKey: []byte(s.UserKey),
 			Mode:    mode,
 			Reuse:   s.Reuse,
+			MaxIdle: s.MaxIdle,
 		},
 	})
 }

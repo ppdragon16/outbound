@@ -45,6 +45,8 @@ func (to *TLSObfs) CloseWrite() error {
 	return netproxy.ForwardCloseWrite(to.Conn)
 }
 
+func (to *TLSObfs) Upstream() any { return to.Conn }
+
 func (to *TLSObfs) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil

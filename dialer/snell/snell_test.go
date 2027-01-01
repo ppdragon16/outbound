@@ -45,9 +45,9 @@ func TestParseSnellURLAndRoundTrip(t *testing.T) {
 		},
 		{
 			name: "v6 shaped with userkey and ipv6 host",
-			link: "snell://strong-secret-psk@[2001:db8::1]:9443?version=6&userkey=u1&reuse=true#v6",
+			link: "snell://strong-secret-psk@[2001:db8::1]:9443?version=6&userkey=u1&reuse=true&max_idle=4#v6",
 			want: func(t *testing.T, s *Snell) {
-				if s.Version != 6 || s.Mode != "" || s.UserKey != "u1" || !s.Reuse || s.Server != "2001:db8::1" || s.Port != 9443 {
+				if s.Version != 6 || s.Mode != "" || s.UserKey != "u1" || !s.Reuse || s.MaxIdle != 4 || s.Server != "2001:db8::1" || s.Port != 9443 {
 					t.Fatalf("unexpected v6 parse: %+v", s)
 				}
 			},
@@ -97,7 +97,7 @@ func TestParseSnellURLAndRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("round-trip parse %q failed: %v", exported, err)
 			}
-			if s2.Version != s.Version || s2.PSK != s.PSK || s2.Mode != s.Mode || s2.UserKey != s.UserKey || s2.Reuse != s.Reuse || s2.ObfsMode != s.ObfsMode || s2.Stls != s.Stls {
+			if s2.Version != s.Version || s2.PSK != s.PSK || s2.Mode != s.Mode || s2.UserKey != s.UserKey || s2.Reuse != s.Reuse || s2.MaxIdle != s.MaxIdle || s2.ObfsMode != s.ObfsMode || s2.Stls != s.Stls {
 				t.Fatalf("round-trip mismatch: %+v vs %+v", s, s2)
 			}
 
@@ -127,6 +127,10 @@ func TestParseSnellURLInvalid(t *testing.T) {
 		"snell://psk@1.2.3.4:8388?version=4&obfs=http&stls=3&stlspass=p",
 		"snell://foo:bar@1.2.3.4:8388?version=4",
 		"snell://psk@1.2.3.4:8388?userkey=" + strings.Repeat("a", snellproto.MaxClientIDLen+1),
+		"snell://psk@1.2.3.4:8388?reuse=1&max_idle=-1",
+		"snell://psk@1.2.3.4:8388?reuse=1&max_idle=abc",
+		"snell://psk@1.2.3.4:8388?reuse=1&max_idle=1025",
+		"snell://psk@1.2.3.4:8388?reuse=1&max_idle=%2B2",
 	}
 	for _, raw := range invalids {
 		if _, err := ParseSnellURL(raw); !errors.Is(err, dialer.InvalidParameterErr) {

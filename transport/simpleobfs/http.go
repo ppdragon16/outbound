@@ -37,6 +37,8 @@ type HTTPObfs struct {
 	rMu           sync.Mutex
 }
 
+func (ho *HTTPObfs) Upstream() any { return ho.Conn }
+
 // maxResponseHeaderSize bounds how many terminator-less bytes the first
 // response may accumulate before the peer is declared misbehaving.
 const maxResponseHeaderSize = 8192

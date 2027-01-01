@@ -369,6 +369,15 @@ func TestReuseStaleRetryAndDirtyDrop(t *testing.T) {
 			// Close before handling next request to make pooled session stale.
 			return
 		}
+		if n == 3 {
+			// Request 3 triggers an abrupt server error / dirty drop.
+			_, err := sc.readRequest()
+			if err != nil {
+				return
+			}
+			_ = sc.w.writeStream([]byte{ReplyError, 0x65, 3, 'b', 'a', 'd'})
+			return
+		}
 		_, err := sc.readRequest()
 		if err != nil {
 			return
@@ -424,10 +433,17 @@ func TestReuseStaleRetryAndDirtyDrop(t *testing.T) {
 	}
 	_ = c2.Close()
 
-	// Abort before peer EOF must NOT put session back in pool.
+	// Dirty conn (ReplyError) must NOT put session back in pool.
 	c3, err := d.DialContext(context.Background(), "tcp", "c.test:80")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := c3.Write([]byte("trigger-err")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c3.(netproxy.CloseWriter).CloseWrite()
+	if _, err := io.ReadAll(c3); err == nil {
+		t.Fatal("expected error from ReplyError stream")
 	}
 	_ = c3.Close()
 	if got := len(d.pool.entries); got != 0 {
@@ -773,6 +789,7 @@ func TestReuseConnConcurrentReadWriteCloseAndEOFGuards(t *testing.T) {
 			if err != nil {
 				return
 			}
+			sc.rBuf = nil
 			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
 			_ = sc.w.writeZeroChunk()
 			for {
@@ -1569,6 +1586,7 @@ func TestReuseDrainUnreadTailAndTrailingRecords(t *testing.T) {
 			if err != nil {
 				return
 			}
+			sc.rBuf = nil
 			n := reqSeq.Add(1)
 			if n == 1 {
 				// Reply with extra unread bytes inside the same record.
@@ -1873,6 +1891,7 @@ func TestReuseDrainSkippedWithoutReplyAndWorksAfterCloseWrite(t *testing.T) {
 			if _, err := sc.readRequest(); err != nil {
 				return
 			}
+			sc.rBuf = nil
 			_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
 			for {
 				_, err := sc.r.readRecord()
@@ -1894,15 +1913,21 @@ func TestReuseDrainSkippedWithoutReplyAndWorksAfterCloseWrite(t *testing.T) {
 		Reuse:   true,
 	})
 
-	// Closing without reading reply must NOT enter drain.
+	// Closing after sending a request but before reading reply must drain and recycle cleanly.
 	c0, err := d.DialContext(context.Background(), "tcp", "noreply.test:80")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c0.Write([]byte("early")); err != nil {
+		t.Fatal(err)
+	}
 	s0 := c0.(*reuseConn).s
 	_ = c0.Close()
-	if !s0.closed.Load() {
-		t.Fatal("expected session without replyRead to close immediately instead of draining")
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+	if s0.closed.Load() {
+		t.Fatal("expected session closed before replyRead to drain and return to pool")
 	}
 
 	// Explicit CloseWrite() before Close() (without reading EOF) must still drain cleanly.
@@ -1932,8 +1957,8 @@ func TestReuseDrainSkippedWithoutReplyAndWorksAfterCloseWrite(t *testing.T) {
 		t.Fatalf("c2 got (%q, %v)", got, err)
 	}
 	_ = c2.Close()
-	if parent.dialCnt.Load() != 2 {
-		t.Fatalf("expected 2 total dials (c0 closed, c1->c2 reused), got %d", parent.dialCnt.Load())
+	if parent.dialCnt.Load() != 1 {
+		t.Fatalf("expected 1 total dial (c0->c1->c2 all reused), got %d", parent.dialCnt.Load())
 	}
 }
 
@@ -1951,6 +1976,7 @@ func TestReuseReadyPutNotStarvedByFullDraining(t *testing.T) {
 			if err != nil {
 				return
 			}
+			sc.rBuf = nil
 			if req.host == "stall.test" {
 				_ = sc.w.writeStream([]byte{ReplyTunnel, 's'})
 				<-release
@@ -2157,5 +2183,616 @@ func TestReusePoolGenerationRejectsPreReopenActiveConns(t *testing.T) {
 	d.pool.mu.Unlock()
 	if entries != 0 || draining != 0 {
 		t.Fatalf("expected empty pool after closing pre-reopen conns, got entries=%d draining=%d", entries, draining)
+	}
+}
+
+func TestCoalescedConnectFirstWriteAndServerSpeaksFirst(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "coalesce-v4-psk", V6ModeDefault},
+		{"v6-default", Version6, "coalesce-v6-def-1234", V6ModeDefault},
+		{"v6-unshaped", Version6, "coalesce-v6-unsh-123", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "coalesce-v6-raw-1234", V6ModeUnsafeRaw},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, reuse := range []bool{false, true} {
+				var firstBody atomic.Value
+				ms := startMockServer(t, tc.version, []byte(tc.psk), tc.mode, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+					for {
+						req, err := sc.readRequest()
+						if err != nil {
+							return
+						}
+						if req.host == "banner.test" {
+							_ = sc.w.writeStream([]byte{ReplyTunnel, 'S', 'S', 'H'})
+							for {
+								_, err := sc.r.readRecord()
+								if errors.Is(err, errZeroChunk) {
+									break
+								}
+								if err != nil {
+									return
+								}
+							}
+							_ = sc.w.writeZeroChunk()
+							if req.cmd != CommandConnectV2 {
+								return
+							}
+							continue
+						}
+						// Capture whatever was coalesced in the very first record.
+						firstBody.Store(string(sc.rBuf))
+						var body bytes.Buffer
+						body.Write(sc.rBuf)
+						sc.rBuf = nil
+						for {
+							rec, err := sc.r.readRecord()
+							if errors.Is(err, errZeroChunk) {
+								break
+							}
+							if err != nil {
+								return
+							}
+							body.Write(rec)
+						}
+						_ = sc.w.writeStream(append([]byte{ReplyTunnel}, body.Bytes()...))
+						_ = sc.w.writeZeroChunk()
+						if req.cmd != CommandConnectV2 {
+							return
+						}
+					}
+				})
+
+				var cc *writeCountingConn
+				parent := &fakeNetDialer{
+					addr: ms.ln.Addr().String(),
+					dialHook: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						var nd net.Dialer
+						c, err := nd.DialContext(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						cc = &writeCountingConn{Conn: c}
+						return cc, nil
+					},
+				}
+				dl, err := NewDialer(parent, protocol.Header{
+					ProxyAddress: ms.ln.Addr().String(),
+					Feature1: &Config{
+						Version: tc.version,
+						PSK:     []byte(tc.psk),
+						Mode:    tc.mode,
+						Reuse:   reuse,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dl.Disconnect()
+
+				c, err := dl.DialContext(context.Background(), "tcp", "echo.test:443")
+				if err != nil {
+					t.Fatalf("reuse=%v DialContext: %v", reuse, err)
+				}
+				if got := cc.writes.Load(); got != 0 {
+					t.Fatalf("reuse=%v DialContext performed %d writes, want 0", reuse, got)
+				}
+				payload := []byte("client-hello-payload")
+				if _, err := c.Write(payload); err != nil {
+					t.Fatalf("reuse=%v Write: %v", reuse, err)
+				}
+				if got := cc.writes.Load(); got != 1 {
+					t.Fatalf("reuse=%v first Write performed %d underlying writes, want 1", reuse, got)
+				}
+				if err := c.(netproxy.CloseWriter).CloseWrite(); err != nil {
+					t.Fatalf("reuse=%v CloseWrite: %v", reuse, err)
+				}
+				got, err := io.ReadAll(c)
+				if err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("reuse=%v echo got (%q, %v), want %q", reuse, got, err, payload)
+				}
+				if fb, _ := firstBody.Load().(string); fb != string(payload) {
+					t.Fatalf("reuse=%v coalesced first record payload = %q, want %q", reuse, fb, payload)
+				}
+				_ = c.Close()
+
+				// Server-speaks-first: Read without prior Write must flush connect header.
+				bc, err := dl.DialContext(context.Background(), "tcp", "banner.test:22")
+				if err != nil {
+					t.Fatalf("reuse=%v banner dial: %v", reuse, err)
+				}
+				var banner [3]byte
+				if _, err := io.ReadFull(bc, banner[:]); err != nil || string(banner[:]) != "SSH" {
+					t.Fatalf("reuse=%v banner got (%q, %v), want SSH", reuse, banner[:], err)
+				}
+				_ = bc.(netproxy.CloseWriter).CloseWrite()
+				_, _ = io.ReadAll(bc)
+				_ = bc.Close()
+			}
+		})
+	}
+}
+
+func TestReuseRaceLoserSetDeadlineCloseDrainsAndReuses(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "race-loser-v4-psk", V6ModeDefault},
+		{"v6-default", Version6, "race-loser-v6-def-1234", V6ModeDefault},
+		{"v6-unshaped", Version6, "race-loser-v6-unsh-123", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "race-loser-v6-raw-1234", V6ModeUnsafeRaw},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqReady := make(chan struct{}, 1)
+			releaseReply := make(chan struct{})
+			ms := startMockServer(t, tc.version, []byte(tc.psk), tc.mode, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+				reqIdx := 0
+				for {
+					_, err := sc.readRequest()
+					if err != nil {
+						return
+					}
+					sc.rBuf = nil
+					reqIdx++
+					if reqIdx == 1 {
+						select {
+						case reqReady <- struct{}{}:
+						default:
+						}
+						<-releaseReply
+						if err := sc.w.writeStream([]byte{ReplyTunnel, 'S', 'H'}); err != nil {
+							return
+						}
+						for {
+							_, err := sc.r.readRecord()
+							if errors.Is(err, errZeroChunk) {
+								break
+							}
+							if err != nil {
+								return
+							}
+						}
+						_ = sc.w.writeZeroChunk()
+						continue
+					}
+					for {
+						_, err := sc.r.readRecord()
+						if errors.Is(err, errZeroChunk) {
+							break
+						}
+						if err != nil {
+							return
+						}
+					}
+					_ = sc.w.writeStream([]byte{ReplyTunnel, 'O', 'K'})
+					_ = sc.w.writeZeroChunk()
+				}
+			})
+
+			d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+				Version: tc.version,
+				PSK:     []byte(tc.psk),
+				Mode:    tc.mode,
+				Reuse:   true,
+			})
+
+			c1, err := d.DialContext(context.Background(), "tcp", "race.test:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c1.Write([]byte("client-hello")); err != nil {
+				t.Fatal(err)
+			}
+			<-reqReady
+
+			readErrCh := make(chan error, 1)
+			go func() {
+				var buf [64]byte
+				_, rerr := c1.Read(buf[:])
+				readErrCh <- rerr
+			}()
+			time.Sleep(20 * time.Millisecond)
+
+			// Simulate exact dialAndRaceTLS loser cancellation.
+			_ = c1.SetDeadline(time.Now())
+			_ = c1.Close()
+
+			select {
+			case rerr := <-readErrCh:
+				if !isTimeoutErr(rerr) && !errors.Is(rerr, net.ErrClosed) {
+					t.Fatalf("expected timeout or closed error on interrupted Read, got %v", rerr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("interrupted Read did not unblock promptly")
+			}
+
+			// Now let server finish replying to the losing TLS request.
+			close(releaseReply)
+			waitForPoolState(t, d.pool, func(entries, draining int) bool {
+				return entries == 1 && draining == 0
+			})
+
+			c2, err := d.DialContext(context.Background(), "tcp", "after-race.test:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c2.Write([]byte("dns")); err != nil {
+				t.Fatal(err)
+			}
+			_ = c2.(netproxy.CloseWriter).CloseWrite()
+			got, err := io.ReadAll(c2)
+			if err != nil || string(got) != "OK" {
+				t.Fatalf("c2 got (%q, %v), want (OK, nil)", got, err)
+			}
+			_ = c2.Close()
+			if parent.dialCnt.Load() != 1 {
+				t.Fatalf("expected 1 reused TCP conn after race loser drain, got %d", parent.dialCnt.Load())
+			}
+		})
+	}
+}
+
+func TestReadTimeoutMidRecordResumesCleanly(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		psk     string
+		mode    V6Mode
+	}{
+		{"v4", Version4, "drip-v4-psk", V6ModeDefault},
+		{"v6-default", Version6, "drip-v6-def-12345", V6ModeDefault},
+		{"v6-unshaped", Version6, "drip-v6-unsh-1234", V6ModeUnshaped},
+		{"v6-unsafe-raw", Version6, "drip-v6-raw-12345", V6ModeUnsafeRaw},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			payload := bytes.Repeat([]byte("R"), 64)
+
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				rawConn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer rawConn.Close()
+				dc := &dripConn{Conn: rawConn}
+				dc.drip.Store(true)
+				sc := newServerCodec(dc, tc.version, []byte(tc.psk), tc.mode)
+				defer sc.release()
+
+				// Read first request.
+				if _, err := sc.readRequest(); err != nil {
+					return
+				}
+				sc.rBuf = nil
+
+				// Drip reply + zero-chunk directly through sc.w so salt/nonce/seq stay intact.
+				_ = sc.w.writeStream(append([]byte{ReplyTunnel}, payload...))
+				_ = sc.w.writeZeroChunk()
+				dc.drip.Store(false)
+
+				// Drain client zero-chunk and serve a second reused request normally.
+				for {
+					_, err := sc.r.readRecord()
+					if errors.Is(err, errZeroChunk) {
+						break
+					}
+					if err != nil {
+						return
+					}
+				}
+				if _, err := sc.readRequest(); err != nil {
+					return
+				}
+				sc.rBuf = nil
+				for {
+					_, err := sc.r.readRecord()
+					if errors.Is(err, errZeroChunk) {
+						break
+					}
+					if err != nil {
+						return
+					}
+				}
+				_ = sc.w.writeStream([]byte{ReplyTunnel, '2'})
+				_ = sc.w.writeZeroChunk()
+			}()
+
+			d, parent := newTestDialer(t, ln.Addr().String(), Config{
+				Version: tc.version,
+				PSK:     []byte(tc.psk),
+				Mode:    tc.mode,
+				Reuse:   true,
+			})
+
+			c1, err := d.DialContext(context.Background(), "tcp", "drip.test:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c1.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			var got []byte
+			var tmpBuf [16]byte
+			timeouts := 0
+			for {
+				_ = c1.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+				n, rerr := c1.Read(tmpBuf[:])
+				if n > 0 {
+					got = append(got, tmpBuf[:n]...)
+				}
+				if rerr == nil {
+					continue
+				}
+				if isTimeoutErr(rerr) {
+					timeouts++
+					continue
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				t.Fatalf("unexpected read error: %v", rerr)
+			}
+			_ = c1.SetReadDeadline(time.Time{})
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("got %d bytes, want %d bytes", len(got), len(payload))
+			}
+			if timeouts == 0 {
+				t.Log("warning: no timeouts triggered during drip test")
+			}
+			_ = c1.Close()
+
+			c2, err := d.DialContext(context.Background(), "tcp", "after-drip.test:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c2.(netproxy.CloseWriter).CloseWrite()
+			got2, err := io.ReadAll(c2)
+			if err != nil || string(got2) != "2" {
+				t.Fatalf("c2 got (%q, %v), want (2, nil)", got2, err)
+			}
+			_ = c2.Close()
+			if parent.dialCnt.Load() != 1 {
+				t.Fatalf("expected 1 reused TCP conn after mid-record timeouts, got %d", parent.dialCnt.Load())
+			}
+			<-srvDone
+		})
+	}
+}
+
+type dripConn struct {
+	net.Conn
+	drip atomic.Bool
+}
+
+func (d *dripConn) Write(p []byte) (int, error) {
+	if !d.drip.Load() {
+		return d.Conn.Write(p)
+	}
+	written := 0
+	for written < len(p) {
+		end := min(written+5, len(p))
+		n, err := d.Conn.Write(p[written:end])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	return written, nil
+}
+
+func TestReuseUnusedCloseReturnsImmediatelyAndPeerFINDetected(t *testing.T) {
+	psk := []byte("unused-fin-psk-12345")
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(conn net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		sc.rBuf = nil
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+		_ = sc.w.writeZeroChunk()
+		for {
+			_, err := sc.r.readRecord()
+			if errors.Is(err, errZeroChunk) {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+		// Return to close the TCP conn (peer FIN while idle in client pool).
+		_ = conn.Close()
+	})
+
+	d, parent := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+
+	// Unused DialContext -> Close() returns to pool with 0 wire writes.
+	c0, err := d.DialContext(context.Background(), "tcp", "unused.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 1 && draining == 0
+	})
+
+	// Next borrower reuses that exact conn.
+	c1, err := d.DialContext(context.Background(), "tcp", "use.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got1, err := io.ReadAll(c1)
+	if err != nil || string(got1) != "ok" {
+		t.Fatalf("c1 got (%q, %v)", got1, err)
+	}
+	_ = c1.Close()
+	if parent.dialCnt.Load() != 1 {
+		t.Fatalf("expected 1 dial after unused close reuse, got %d", parent.dialCnt.Load())
+	}
+
+	// Wait for server FIN to arrive in client socket buffer.
+	time.Sleep(50 * time.Millisecond)
+
+	// Next DialContext must detect peer FIN via MSG_PEEK and dial a fresh conn transparently.
+	c2, err := d.DialContext(context.Background(), "tcp", "after-fin.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := io.ReadAll(c2)
+	if err != nil || string(got2) != "ok" {
+		t.Fatalf("c2 got (%q, %v)", got2, err)
+	}
+	_ = c2.Close()
+	if parent.dialCnt.Load() != 2 {
+		t.Fatalf("expected 2 dials after peer FIN detection, got %d", parent.dialCnt.Load())
+	}
+}
+
+func TestReuseDrainReplyErrorBeforeReplyClosesSession(t *testing.T) {
+	psk := []byte("reply-err-drain-psk-1")
+	release := make(chan struct{})
+	ms := startMockServer(t, Version6, psk, V6ModeUnshaped, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		<-release
+		msg := "refused"
+		reply := append([]byte{ReplyError, 0x65, byte(len(msg))}, msg...)
+		_ = sc.w.writeStream(reply)
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnshaped,
+		Reuse:   true,
+	})
+	c, err := d.DialContext(context.Background(), "tcp", "err.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	s := c.(*reuseConn).s
+	_ = c.Close()
+	close(release)
+	waitForPoolState(t, d.pool, func(entries, draining int) bool {
+		return entries == 0 && draining == 0
+	})
+	if !s.closed.Load() {
+		t.Fatal("expected session receiving ReplyError during drain to be closed")
+	}
+}
+
+func TestReusePoolConfigurableMaxIdle(t *testing.T) {
+	psk := []byte("max-idle-psk-12345678")
+	if _, err := NewDialer(&fakeNetDialer{}, protocol.Header{
+		ProxyAddress: "127.0.0.1:1",
+		Feature1: &Config{
+			Version: Version6,
+			PSK:     psk,
+			Reuse:   true,
+			MaxIdle: -1,
+		},
+	}); err == nil {
+		t.Fatal("expected negative MaxIdle to fail NewDialer")
+	}
+	if _, err := NewDialer(&fakeNetDialer{}, protocol.Header{
+		ProxyAddress: "127.0.0.1:1",
+		Feature1: &Config{
+			Version: Version6,
+			PSK:     psk,
+			Reuse:   true,
+			MaxIdle: MaxReusePoolIdle + 1,
+		},
+	}); err == nil {
+		t.Fatal("expected oversized MaxIdle to fail NewDialer")
+	}
+
+	ms := startMockServer(t, Version6, psk, V6ModeUnsafeRaw, func(_ net.Conn, sc *serverCodec, _ *mockServer) {
+		if _, err := sc.readRequest(); err != nil {
+			return
+		}
+		sc.rBuf = nil
+		_ = sc.w.writeStream([]byte{ReplyTunnel, 'o', 'k'})
+		_ = sc.w.writeZeroChunk()
+		for {
+			_, err := sc.r.readRecord()
+			if errors.Is(err, errZeroChunk) {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+
+	d, _ := newTestDialer(t, ms.ln.Addr().String(), Config{
+		Version: Version6,
+		PSK:     psk,
+		Mode:    V6ModeUnsafeRaw,
+		Reuse:   true,
+		MaxIdle: 3,
+	})
+
+	var conns []net.Conn
+	for range 8 {
+		c, err := d.DialContext(context.Background(), "tcp", "burst.test:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	sessions := make([]*snellSession, len(conns))
+	for i, c := range conns {
+		sessions[i] = c.(*reuseConn).s
+		if _, err := io.ReadAll(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	d.pool.mu.Lock()
+	entries := len(d.pool.entries)
+	d.pool.mu.Unlock()
+	if entries != 3 {
+		t.Fatalf("pool entries = %d, want 3", entries)
+	}
+	closed := 0
+	for _, s := range sessions {
+		if s.closed.Load() {
+			closed++
+		}
+	}
+	if closed != 5 {
+		t.Fatalf("closed sessions = %d, want 5", closed)
 	}
 }

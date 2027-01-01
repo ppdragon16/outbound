@@ -23,6 +23,7 @@ type Config struct {
 	UserKey []byte
 	Mode    V6Mode
 	Reuse   bool
+	MaxIdle int
 }
 
 // Dialer implements netproxy.Dialer for Snell v4 (compatible with v5 TCP) and v6.
@@ -60,6 +61,9 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 	if len(cfg.UserKey) > MaxClientIDLen {
 		return nil, fmt.Errorf("snell: userkey exceeds %d bytes", MaxClientIDLen)
 	}
+	if cfg.MaxIdle < 0 || cfg.MaxIdle > MaxReusePoolIdle {
+		return nil, fmt.Errorf("snell: invalid max_idle %d (want 0..%d)", cfg.MaxIdle, MaxReusePoolIdle)
+	}
 	var profile *v6Profile
 	if ver == Version6 {
 		if err := ValidateV6PSK(cfg.PSK); err != nil {
@@ -93,7 +97,7 @@ func NewDialer(parentDialer netproxy.Dialer, header protocol.Header) (netproxy.D
 		profile:      profile,
 	}
 	if cfg.Reuse {
-		d.pool = newSessionPool()
+		d.pool = newSessionPool(cfg.MaxIdle)
 	}
 	return d, nil
 }
@@ -173,6 +177,9 @@ func (d *Dialer) dialRawSession(ctx context.Context) (*snellSession, error) {
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	switch network {
 	case "tcp":
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		host, port, err := parseTarget(addr)
 		if err != nil {
 			return nil, err
@@ -183,20 +190,22 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 				return nil, net.ErrClosed
 			}
 			for s, sGen := d.pool.take(); s != nil; s, sGen = d.pool.take() {
-				err := withContextDeadline(ctx, s.conn, func() error {
-					return s.writeConnectRequest(CommandConnectV2, d.userKey, host, port)
-				})
-				if err == nil {
-					if d.pool.isClosed() {
-						_ = s.close()
-						return nil, net.ErrClosed
-					}
-					return &reuseConn{s: s, pool: d.pool, poolGen: sGen}, nil
+				if !isIdleConnAlive(s.conn) {
+					_ = s.close()
+					continue
 				}
-				_ = s.close()
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+				if d.pool.isClosed() {
+					_ = s.close()
+					return nil, net.ErrClosed
 				}
+				return &reuseConn{
+					s:       s,
+					pool:    d.pool,
+					poolGen: sGen,
+					userKey: d.userKey,
+					host:    host,
+					port:    port,
+				}, nil
 			}
 			gen, open = d.pool.generation()
 			if !open {
@@ -210,31 +219,25 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 				_ = s.close()
 				return nil, net.ErrClosed
 			}
-			err = withContextDeadline(ctx, s.conn, func() error {
-				return s.writeConnectRequest(CommandConnectV2, d.userKey, host, port)
-			})
-			if err != nil {
-				_ = s.close()
-				return nil, err
-			}
-			if d.pool.isClosed() {
-				_ = s.close()
-				return nil, net.ErrClosed
-			}
-			return &reuseConn{s: s, pool: d.pool, poolGen: gen}, nil
+			return &reuseConn{
+				s:       s,
+				pool:    d.pool,
+				poolGen: gen,
+				userKey: d.userKey,
+				host:    host,
+				port:    port,
+			}, nil
 		}
 		s, err := d.dialRawSession(ctx)
 		if err != nil {
 			return nil, err
 		}
-		err = withContextDeadline(ctx, s.conn, func() error {
-			return s.writeConnectRequest(CommandConnect, d.userKey, host, port)
-		})
-		if err != nil {
-			_ = s.close()
-			return nil, err
-		}
-		return &streamConn{s: s}, nil
+		return &streamConn{
+			s:       s,
+			userKey: d.userKey,
+			host:    host,
+			port:    port,
+		}, nil
 
 	case "udp":
 		pc, err := d.ListenPacket(ctx, addr)

@@ -11,13 +11,16 @@ import (
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
 	reusePoolMaxSize         = 10
+	MaxReusePoolIdle         = 1024
 	reusePoolMaxIdleAge      = 180 * time.Second
 	reusePoolExpireInterval  = 20 * time.Second
 	reuseWaitingDiscardLimit = 0x80001
+	maxCoalescePayload       = 4096
 )
 
 var (
@@ -30,9 +33,10 @@ type snellSession struct {
 	r    recordReader
 	w    recordWriter
 
-	rMu       sync.Mutex
-	rBuf      []byte
-	replyRead bool
+	rMu          sync.Mutex
+	rBuf         []byte
+	replyRead    bool
+	replyErrSeen atomic.Bool
 
 	wMu sync.Mutex
 
@@ -104,6 +108,16 @@ func (s *snellSession) drainToEOF(limit int, deadline time.Time) error {
 	if !s.lockRead() {
 		return net.ErrClosed
 	}
+	if s.replyErrSeen.Load() {
+		s.unlockRead()
+		return errUnexpectedReply
+	}
+	if !s.replyRead {
+		if err := s.readReplyLocked(); err != nil {
+			s.unlockRead()
+			return err
+		}
+	}
 	discarded := len(s.rBuf)
 	s.rBuf = nil
 	s.r.releaseLargeBuf()
@@ -164,20 +178,53 @@ func (s *snellSession) unlockRead() {
 	}
 }
 
-func (s *snellSession) writeConnectRequest(cmd byte, userKey []byte, host string, port uint16) error {
-	var buf [3 + MaxClientIDLen + 1 + 255 + 2]byte
+func connectHeaderLen(userKey []byte, host string) int {
+	return 3 + len(userKey) + 1 + len(host) + 2
+}
+
+func encodeConnectHeader(dst []byte, cmd byte, userKey []byte, host string, port uint16) int {
 	off := 0
-	buf[off] = RequestVersion
-	buf[off+1] = cmd
-	buf[off+2] = byte(len(userKey))
+	dst[off] = RequestVersion
+	dst[off+1] = cmd
+	dst[off+2] = byte(len(userKey))
 	off += 3
-	off += copy(buf[off:], userKey)
-	buf[off] = byte(len(host))
+	off += copy(dst[off:], userKey)
+	dst[off] = byte(len(host))
 	off++
-	off += copy(buf[off:], host)
-	binary.BigEndian.PutUint16(buf[off:off+2], port)
+	off += copy(dst[off:], host)
+	binary.BigEndian.PutUint16(dst[off:off+2], port)
 	off += 2
-	return s.writeStream(buf[:off])
+	return off
+}
+
+func (s *snellSession) writeConnectLocked(cmd byte, userKey []byte, host string, port uint16) error {
+	var buf [3 + MaxClientIDLen + 1 + 255 + 2]byte
+	off := encodeConnectHeader(buf[:], cmd, userKey, host, port)
+	return s.w.writeStream(buf[:off])
+}
+
+func (s *snellSession) writeConnectWithPayloadLocked(cmd byte, userKey []byte, host string, port uint16, reqSent *atomic.Bool, p []byte) error {
+	hdrLen := connectHeaderLen(userKey, host)
+	chunk := min(len(p), maxCoalescePayload)
+	pooled := pool.GetBuffer(hdrLen + chunk)
+	out := pooled[:hdrLen+chunk]
+	encodeConnectHeader(out[:hdrLen], cmd, userKey, host, port)
+	copy(out[hdrLen:], p[:chunk])
+	err := s.w.writeStream(out)
+	pool.PutBuffer(pooled)
+	if err != nil {
+		return err
+	}
+	// Mark reqSent immediately once the first record containing the connect
+	// header has been sent so a failure on the remainder never emits a second
+	// connect header mid-stream.
+	if reqSent != nil {
+		reqSent.Store(true)
+	}
+	if chunk < len(p) {
+		return s.w.writeStream(p[chunk:])
+	}
+	return nil
 }
 
 func (s *snellSession) writeUDPRequest(userKey []byte) error {
@@ -198,19 +245,38 @@ func (s *snellSession) writeStream(p []byte) error {
 	return s.w.writeStream(p)
 }
 
-func (s *snellSession) writeStreamChecked(writeClosed *atomic.Bool, p []byte) (attempted bool, err error) {
+func (s *snellSession) writeStreamOrConnectChecked(closed, writeClosed, reqSent *atomic.Bool, cmd byte, userKey []byte, host string, port uint16, p []byte) (attempted bool, err error) {
 	s.wMu.Lock()
 	defer s.wMu.Unlock()
-	if s.closed.Load() || writeClosed.Load() {
+	if s.closed.Load() || (closed != nil && closed.Load()) || writeClosed.Load() {
 		return false, net.ErrClosed
 	}
 	if len(p) == 0 {
 		return false, nil
 	}
+	if reqSent != nil && !reqSent.Load() {
+		return true, s.writeConnectWithPayloadLocked(cmd, userKey, host, port, reqSent, p)
+	}
 	return true, s.w.writeStream(p)
 }
 
-func (s *snellSession) closeWrite(writeClosed *atomic.Bool) error {
+func (s *snellSession) writeConnectOnlyChecked(closed, writeClosed, reqSent *atomic.Bool, cmd byte, userKey []byte, host string, port uint16) (attempted bool, err error) {
+	s.wMu.Lock()
+	defer s.wMu.Unlock()
+	if reqSent != nil && reqSent.Load() {
+		return false, nil
+	}
+	if s.closed.Load() || (closed != nil && closed.Load()) || writeClosed.Load() {
+		return false, net.ErrClosed
+	}
+	err = s.writeConnectLocked(cmd, userKey, host, port)
+	if err == nil && reqSent != nil {
+		reqSent.Store(true)
+	}
+	return true, err
+}
+
+func (s *snellSession) closeWriteWithConnect(writeClosed, reqSent *atomic.Bool, cmd byte, userKey []byte, host string, port uint16) error {
 	s.wMu.Lock()
 	defer s.wMu.Unlock()
 	if writeClosed != nil {
@@ -219,7 +285,17 @@ func (s *snellSession) closeWrite(writeClosed *atomic.Bool) error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
+	if reqSent != nil && !reqSent.Load() {
+		if err := s.writeConnectLocked(cmd, userKey, host, port); err != nil {
+			return err
+		}
+		reqSent.Store(true)
+	}
 	return s.w.writeZeroChunk()
+}
+
+func (s *snellSession) closeWrite(writeClosed *atomic.Bool) error {
+	return s.closeWriteWithConnect(writeClosed, nil, 0, nil, "", 0)
 }
 
 func (s *snellSession) writePacket(p []byte) error {
@@ -245,12 +321,19 @@ func (s *snellSession) readReplyByteLocked() (byte, error) {
 }
 
 func (s *snellSession) readReplyLocked() error {
+	if s.replyErrSeen.Load() {
+		return errUnexpectedReply
+	}
 	if s.replyRead {
 		return nil
 	}
 	opcode, err := s.readReplyByteLocked()
 	if err != nil {
 		s.rBuf = nil
+		if errors.Is(err, errZeroChunk) {
+			s.replyErrSeen.Store(true)
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	switch opcode {
@@ -258,6 +341,7 @@ func (s *snellSession) readReplyLocked() error {
 		s.replyRead = true
 		return nil
 	case ReplyError:
+		s.replyErrSeen.Store(true)
 		code, err := s.readReplyByteLocked()
 		if err != nil {
 			s.rBuf = nil
@@ -287,6 +371,7 @@ func (s *snellSession) readReplyLocked() error {
 		s.rBuf = nil
 		return fmt.Errorf("snell: server error %d: %s", code, string(msg))
 	default:
+		s.replyErrSeen.Store(true)
 		s.rBuf = nil
 		return fmt.Errorf("%w: 0x%02x", errUnexpectedReply, opcode)
 	}
@@ -328,6 +413,10 @@ func (s *snellSession) readStream(b []byte) (n int, err error) {
 
 type streamConn struct {
 	s              *snellSession
+	userKey        []byte
+	host           string
+	port           uint16
+	reqSent        atomic.Bool
 	peerEOF        atomic.Bool
 	writeClosed    atomic.Bool
 	closeWriteOnce sync.Once
@@ -339,6 +428,11 @@ type streamConn struct {
 func (c *streamConn) Read(b []byte) (int, error) {
 	if c.peerEOF.Load() {
 		return 0, io.EOF
+	}
+	if !c.reqSent.Load() {
+		if _, err := c.s.writeConnectOnlyChecked(nil, &c.writeClosed, &c.reqSent, CommandConnect, c.userKey, c.host, c.port); err != nil {
+			return 0, err
+		}
 	}
 	n, err := c.s.readStream(b)
 	if errors.Is(err, errZeroChunk) || errors.Is(err, io.EOF) {
@@ -355,7 +449,7 @@ func (c *streamConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if _, err := c.s.writeStreamChecked(&c.writeClosed, b); err != nil {
+	if _, err := c.s.writeStreamOrConnectChecked(nil, &c.writeClosed, &c.reqSent, CommandConnect, c.userKey, c.host, c.port, b); err != nil {
 		return 0, err
 	}
 	return len(b), nil
@@ -363,7 +457,7 @@ func (c *streamConn) Write(b []byte) (int, error) {
 
 func (c *streamConn) CloseWrite() error {
 	c.closeWriteOnce.Do(func() {
-		c.closeWriteErr = c.s.closeWrite(&c.writeClosed)
+		c.closeWriteErr = c.s.closeWriteWithConnect(&c.writeClosed, &c.reqSent, CommandConnect, c.userKey, c.host, c.port)
 		if ferr := netproxy.ForwardCloseWrite(c.s.conn); c.closeWriteErr == nil {
 			c.closeWriteErr = ferr
 		}
@@ -394,6 +488,7 @@ type poolEntry struct {
 
 type sessionPool struct {
 	mu       sync.Mutex
+	maxSize  int
 	closed   bool
 	gen      uint64
 	entries  []poolEntry
@@ -402,9 +497,13 @@ type sessionPool struct {
 	ticking  bool
 }
 
-func newSessionPool() *sessionPool {
+func newSessionPool(maxSize int) *sessionPool {
+	if maxSize <= 0 {
+		maxSize = reusePoolMaxSize
+	}
 	return &sessionPool{
-		stop: make(chan struct{}),
+		maxSize: maxSize,
+		stop:    make(chan struct{}),
 	}
 }
 
@@ -430,7 +529,7 @@ func (p *sessionPool) canAcceptReady(gen uint64) bool {
 		return false
 	}
 	expired := p.pruneExpiredLocked(now)
-	ok := len(p.entries) < reusePoolMaxSize
+	ok := len(p.entries) < p.maxSize
 	p.mu.Unlock()
 	closeAfterPoolOp(expired, nil, true)
 	return ok
@@ -484,7 +583,7 @@ func (p *sessionPool) pruneExpiredLocked(now time.Time) []*snellSession {
 
 func (p *sessionPool) insertReadyLocked(s *snellSession, now time.Time) (expired []*snellSession, keep bool) {
 	expired = p.pruneExpiredLocked(now)
-	if len(p.entries) < reusePoolMaxSize {
+	if len(p.entries) < p.maxSize {
 		p.entries = append(p.entries, poolEntry{session: s, idleFrom: now})
 		keep = true
 		if !p.ticking {
@@ -527,7 +626,7 @@ func (p *sessionPool) startDrain(s *snellSession, gen uint64, needCloseWrite boo
 		return false
 	}
 	expired := p.pruneExpiredLocked(now)
-	if len(p.entries)+len(p.draining) >= reusePoolMaxSize {
+	if len(p.entries)+len(p.draining) >= p.maxSize {
 		p.mu.Unlock()
 		closeAfterPoolOp(expired, nil, true)
 		return false
@@ -660,52 +759,96 @@ type reuseConn struct {
 	s       *snellSession
 	pool    *sessionPool
 	poolGen uint64
+	userKey []byte
+	host    string
+	port    uint16
 
-	inflight       atomic.Int32
-	closed         atomic.Bool
+	stateMu        sync.Mutex
+	active         int
+	released       bool
+	closedAtomic   atomic.Bool
+	reqSent        atomic.Bool
 	writeClosed    atomic.Bool
 	peerEOF        atomic.Bool
 	dirty          atomic.Bool
-	replyRead      atomic.Bool
 	closeWriteOnce sync.Once
 	closeWriteErr  error
 	closeOnce      sync.Once
 	closeErr       error
 }
 
+func (c *reuseConn) enter() bool {
+	c.stateMu.Lock()
+	if c.closedAtomic.Load() {
+		c.stateMu.Unlock()
+		return false
+	}
+	c.active++
+	c.stateMu.Unlock()
+	return true
+}
+
+func (c *reuseConn) leaveAcquireRelease() bool {
+	c.stateMu.Lock()
+	c.active--
+	shouldRelease := c.closedAtomic.Load() && c.active == 0 && !c.released
+	if shouldRelease {
+		c.released = true
+	}
+	c.stateMu.Unlock()
+	return shouldRelease
+}
+
+func (c *reuseConn) leave() {
+	if c.leaveAcquireRelease() {
+		_ = c.releaseSession()
+	}
+}
+
 func (c *reuseConn) Read(b []byte) (int, error) {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() {
+	if !c.enter() {
 		return 0, net.ErrClosed
 	}
+	defer c.leave()
 	if c.peerEOF.Load() {
 		return 0, io.EOF
 	}
+	if !c.reqSent.Load() {
+		attempted, err := c.s.writeConnectOnlyChecked(&c.closedAtomic, &c.writeClosed, &c.reqSent, CommandConnectV2, c.userKey, c.host, c.port)
+		if err != nil {
+			if attempted {
+				c.dirty.Store(true)
+			}
+			return 0, err
+		}
+	}
 	n, err := c.s.readStream(b)
 	if err == nil {
-		c.replyRead.Store(true)
 		return n, nil
 	}
 	if errors.Is(err, errZeroChunk) {
-		c.replyRead.Store(true)
 		c.peerEOF.Store(true)
 		return n, io.EOF
+	}
+	if isTimeoutErr(err) && !c.s.replyErrSeen.Load() {
+		return n, err
 	}
 	c.dirty.Store(true)
 	return n, err
 }
 
 func (c *reuseConn) Write(b []byte) (int, error) {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() || c.writeClosed.Load() {
+	if !c.enter() {
+		return 0, net.ErrClosed
+	}
+	defer c.leave()
+	if c.writeClosed.Load() {
 		return 0, net.ErrClosed
 	}
 	if len(b) == 0 {
 		return 0, nil
 	}
-	attempted, err := c.s.writeStreamChecked(&c.writeClosed, b)
+	attempted, err := c.s.writeStreamOrConnectChecked(&c.closedAtomic, &c.writeClosed, &c.reqSent, CommandConnectV2, c.userKey, c.host, c.port, b)
 	if err != nil {
 		if attempted {
 			c.dirty.Store(true)
@@ -717,7 +860,7 @@ func (c *reuseConn) Write(b []byte) (int, error) {
 
 func (c *reuseConn) closeWriteDirect() error {
 	c.closeWriteOnce.Do(func() {
-		c.closeWriteErr = c.s.closeWrite(&c.writeClosed)
+		c.closeWriteErr = c.s.closeWriteWithConnect(&c.writeClosed, &c.reqSent, CommandConnectV2, c.userKey, c.host, c.port)
 		if c.closeWriteErr != nil {
 			c.dirty.Store(true)
 		}
@@ -726,41 +869,68 @@ func (c *reuseConn) closeWriteDirect() error {
 }
 
 func (c *reuseConn) CloseWrite() error {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() {
+	if !c.enter() {
 		return net.ErrClosed
 	}
+	defer c.leave()
 	return c.closeWriteDirect()
+}
+
+func (c *reuseConn) releaseSession() error {
+	if c.dirty.Load() {
+		return c.s.close()
+	}
+	if !c.reqSent.Load() {
+		if c.pool.canAcceptReady(c.poolGen) {
+			if err := c.s.resetForReuse(); err == nil {
+				c.pool.put(c.s, c.poolGen)
+				return nil
+			}
+		}
+		return c.s.close()
+	}
+	if c.peerEOF.Load() {
+		if c.pool.canAcceptReady(c.poolGen) {
+			canCloseWrite := c.writeClosed.Load()
+			if !canCloseWrite {
+				wt := min(reuseDrainTimeout, 2*time.Second)
+				canCloseWrite = c.s.conn.SetWriteDeadline(time.Now().Add(wt)) == nil
+			}
+			if canCloseWrite && c.closeWriteDirect() == nil {
+				if err := c.s.resetForReuse(); err == nil {
+					c.pool.put(c.s, c.poolGen)
+					return nil
+				}
+			}
+		}
+		return c.s.close()
+	}
+	needCloseWrite := !c.writeClosed.Load()
+	c.writeClosed.Store(true)
+	if c.pool.startDrain(c.s, c.poolGen, needCloseWrite) {
+		return nil
+	}
+	return c.s.close()
 }
 
 func (c *reuseConn) Close() error {
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		if c.inflight.Load() == 0 && !c.dirty.Load() && c.replyRead.Load() {
-			if c.peerEOF.Load() {
-				if c.pool.canAcceptReady(c.poolGen) {
-					canCloseWrite := c.writeClosed.Load()
-					if !canCloseWrite {
-						wt := min(reuseDrainTimeout, 2*time.Second)
-						canCloseWrite = c.s.conn.SetWriteDeadline(time.Now().Add(wt)) == nil
-					}
-					if canCloseWrite && c.closeWriteDirect() == nil {
-						if err := c.s.resetForReuse(); err == nil {
-							c.pool.put(c.s, c.poolGen)
-							return
-						}
-					}
-				}
-			} else {
-				needCloseWrite := !c.writeClosed.Load()
-				c.writeClosed.Store(true)
-				if c.pool.startDrain(c.s, c.poolGen, needCloseWrite) {
-					return
-				}
-			}
+		c.stateMu.Lock()
+		c.closedAtomic.Store(true)
+		if c.active == 0 && !c.released {
+			c.released = true
+			c.stateMu.Unlock()
+			c.closeErr = c.releaseSession()
+			return
 		}
-		c.closeErr = c.s.close()
+		// Pin active while interrupting blocked I/O so releaseSession cannot
+		// return the session to the pool before SetDeadline returns.
+		c.active++
+		c.stateMu.Unlock()
+		_ = c.s.conn.SetDeadline(time.Now())
+		if c.leaveAcquireRelease() {
+			c.closeErr = c.releaseSession()
+		}
 	})
 	return c.closeErr
 }
@@ -769,28 +939,25 @@ func (c *reuseConn) LocalAddr() net.Addr  { return c.s.conn.LocalAddr() }
 func (c *reuseConn) RemoteAddr() net.Addr { return c.s.conn.RemoteAddr() }
 
 func (c *reuseConn) SetDeadline(t time.Time) error {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() {
+	if !c.enter() {
 		return net.ErrClosed
 	}
+	defer c.leave()
 	return c.s.conn.SetDeadline(t)
 }
 
 func (c *reuseConn) SetReadDeadline(t time.Time) error {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() {
+	if !c.enter() {
 		return net.ErrClosed
 	}
+	defer c.leave()
 	return c.s.conn.SetReadDeadline(t)
 }
 
 func (c *reuseConn) SetWriteDeadline(t time.Time) error {
-	c.inflight.Add(1)
-	defer c.inflight.Add(-1)
-	if c.closed.Load() {
+	if !c.enter() {
 		return net.ErrClosed
 	}
+	defer c.leave()
 	return c.s.conn.SetWriteDeadline(t)
 }

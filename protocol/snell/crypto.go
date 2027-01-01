@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
@@ -117,10 +118,22 @@ type recordWriter interface {
 	maxPacketPayload() int
 }
 
+type readStage uint8
+
+const (
+	readStageIdle readStage = iota
+	readStageSalt
+	readStageHeader
+	readStageBody
+	readStageDiscardPad
+)
+
 type baseReader struct {
 	upstream io.Reader
 	ar       *iout.AdaptiveReader
 	buf      []byte
+	stage    readStage
+	pos      int
 }
 
 func (b *baseReader) ensureAR() *iout.AdaptiveReader {
@@ -130,33 +143,54 @@ func (b *baseReader) ensureAR() *iout.AdaptiveReader {
 	return b.ar
 }
 
-func (b *baseReader) initSaltAEAD(ar *iout.AdaptiveReader, psk []byte) (cipher.AEAD, error) {
-	var salt [SaltLen]byte
-	if _, err := io.ReadFull(ar, salt[:]); err != nil {
-		return nil, err
-	}
-	return deriveAEAD(psk, salt[:])
-}
-
 func (b *baseReader) release() {
 	if b.ar != nil {
 		b.ar.Release()
 		b.ar = nil
 	}
 	releasePooledBuf(&b.buf)
+	b.stage = readStageIdle
+	b.pos = 0
 }
 
 func (b *baseReader) releaseForReuse() {
 	releasePooledBuf(&b.buf)
+	b.stage = readStageIdle
+	b.pos = 0
 	if b.ar != nil && b.ar.ReleaseIfEmpty() {
 		b.ar = nil
 	}
 }
 
 func (b *baseReader) releaseLargeBuf() {
+	if b.stage == readStageBody {
+		return
+	}
 	if cap(b.buf) > maxRetainedReadBuf {
 		releasePooledBuf(&b.buf)
 	}
+}
+
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func readFullResumable(r io.Reader, dst []byte, progress *int, allowCleanEOF bool) error {
+	for *progress < len(dst) {
+		n, err := r.Read(dst[*progress:])
+		*progress += n
+		if err != nil {
+			if *progress == len(dst) {
+				return nil
+			}
+			if errors.Is(err, io.EOF) && (!allowCleanEOF || *progress > 0) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func deriveAEAD(psk, salt []byte) (cipher.AEAD, error) {

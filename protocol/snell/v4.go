@@ -27,10 +27,13 @@ const (
 
 type v4RecordReader struct {
 	baseReader
-	psk    []byte
-	aead   cipher.AEAD
-	nonce  [NonceLen]byte
-	hdrBuf [HeaderCipherLen]byte
+	psk        []byte
+	aead       cipher.AEAD
+	nonce      [NonceLen]byte
+	saltBuf    [SaltLen]byte
+	hdrBuf     [HeaderCipherLen]byte
+	padLen     int
+	payloadLen int
 }
 
 func newV4RecordReader(conn net.Conn, psk []byte) *v4RecordReader {
@@ -43,42 +46,62 @@ func newV4RecordReader(conn net.Conn, psk []byte) *v4RecordReader {
 func (r *v4RecordReader) readRecord() ([]byte, error) {
 	ar := r.ensureAR()
 	if r.aead == nil {
-		aead, err := r.initSaltAEAD(ar, r.psk)
+		r.stage = readStageSalt
+		if err := readFullResumable(ar, r.saltBuf[:], &r.pos, true); err != nil {
+			return nil, err
+		}
+		aead, err := deriveAEAD(r.psk, r.saltBuf[:])
 		if err != nil {
+			r.stage = readStageIdle
+			r.pos = 0
 			return nil, err
 		}
 		r.aead = aead
+		r.stage = readStageIdle
+		r.pos = 0
 	}
-	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
-		return nil, err
-	}
-	hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
-	incrementNonce(&r.nonce)
-	if err != nil {
-		return nil, err
-	}
-	paddingLen, payloadLen, err := parseRecordHeader(hdr, false)
-	if err != nil {
-		return nil, err
-	}
-	if payloadLen == 0 {
-		if paddingLen != 0 {
-			return nil, errUnexpectedPad
+	if r.stage != readStageBody {
+		r.stage = readStageHeader
+		if err := readFullResumable(ar, r.hdrBuf[:], &r.pos, true); err != nil {
+			return nil, err
 		}
-		return nil, errZeroChunk
-	}
-	if payloadLen > V4MaxPayload || paddingLen > V4MaxPayload {
-		return nil, errPayloadTooLarge
+		hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
+		incrementNonce(&r.nonce)
+		r.stage = readStageIdle
+		r.pos = 0
+		if err != nil {
+			return nil, err
+		}
+		paddingLen, payloadLen, err := parseRecordHeader(hdr, false)
+		if err != nil {
+			return nil, err
+		}
+		if payloadLen == 0 {
+			if paddingLen != 0 {
+				return nil, errUnexpectedPad
+			}
+			return nil, errZeroChunk
+		}
+		if payloadLen > V4MaxPayload || paddingLen > V4MaxPayload {
+			return nil, errPayloadTooLarge
+		}
+		r.padLen = paddingLen
+		r.payloadLen = payloadLen
+		ensurePooledBuf(&r.buf, paddingLen+payloadLen+AEADTagLen)
+		r.stage = readStageBody
+		r.pos = 0
 	}
 
-	cipherLen := payloadLen + AEADTagLen
-	frame := ensurePooledBuf(&r.buf, paddingLen+cipherLen)
-	if _, err := io.ReadFull(ar, frame); err != nil {
+	cipherLen := r.payloadLen + AEADTagLen
+	frame := r.buf[:r.padLen+cipherLen]
+	if err := readFullResumable(ar, frame, &r.pos, false); err != nil {
 		return nil, err
 	}
-	padding := frame[:paddingLen]
-	payloadCipher := frame[paddingLen:]
-	if paddingLen > 0 {
+	r.stage = readStageIdle
+	r.pos = 0
+	padding := frame[:r.padLen]
+	payloadCipher := frame[r.padLen:]
+	if r.padLen > 0 {
 		swapV4Padding(padding, payloadCipher)
 	}
 	payload, err := r.aead.Open(payloadCipher[:0], r.nonce[:], payloadCipher, nil)

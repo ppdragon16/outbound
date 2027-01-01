@@ -3,6 +3,7 @@ package snell
 import (
 	"crypto/cipher"
 	cryptorand "crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -15,7 +16,8 @@ import (
 
 type v6RawReader struct {
 	baseReader
-	hdrBuf [HeaderPlainLen]byte
+	hdrBuf     [HeaderPlainLen]byte
+	payloadLen int
 }
 
 func newV6RawReader(conn net.Conn) *v6RawReader {
@@ -24,23 +26,34 @@ func newV6RawReader(conn net.Conn) *v6RawReader {
 
 func (r *v6RawReader) readRecord() ([]byte, error) {
 	ar := r.ensureAR()
-	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
+	if r.stage != readStageBody {
+		r.stage = readStageHeader
+		if err := readFullResumable(ar, r.hdrBuf[:], &r.pos, true); err != nil {
+			return nil, err
+		}
+		r.stage = readStageIdle
+		r.pos = 0
+		paddingLen, payloadLen, err := parseRecordHeader(r.hdrBuf[:], true)
+		if err != nil {
+			return nil, err
+		}
+		if paddingLen != 0 {
+			return nil, errUnexpectedPad
+		}
+		if payloadLen == 0 {
+			return nil, errZeroChunk
+		}
+		r.payloadLen = payloadLen
+		ensurePooledBuf(&r.buf, payloadLen)
+		r.stage = readStageBody
+		r.pos = 0
+	}
+	payload := r.buf[:r.payloadLen]
+	if err := readFullResumable(ar, payload, &r.pos, false); err != nil {
 		return nil, err
 	}
-	paddingLen, payloadLen, err := parseRecordHeader(r.hdrBuf[:], true)
-	if err != nil {
-		return nil, err
-	}
-	if paddingLen != 0 {
-		return nil, errUnexpectedPad
-	}
-	if payloadLen == 0 {
-		return nil, errZeroChunk
-	}
-	payload := ensurePooledBuf(&r.buf, payloadLen)
-	if _, err := io.ReadFull(ar, payload); err != nil {
-		return nil, err
-	}
+	r.stage = readStageIdle
+	r.pos = 0
 	return payload, nil
 }
 
@@ -84,10 +97,12 @@ func (w *v6RawWriter) maxPacketPayload() int      { return V6MaxPayload }
 
 type v6UnshapedReader struct {
 	baseReader
-	psk    []byte
-	aead   cipher.AEAD
-	nonce  [NonceLen]byte
-	hdrBuf [HeaderCipherLen]byte
+	psk        []byte
+	aead       cipher.AEAD
+	nonce      [NonceLen]byte
+	saltBuf    [SaltLen]byte
+	hdrBuf     [HeaderCipherLen]byte
+	payloadLen int
 }
 
 func newV6UnshapedReader(conn net.Conn, psk []byte) *v6UnshapedReader {
@@ -100,34 +115,53 @@ func newV6UnshapedReader(conn net.Conn, psk []byte) *v6UnshapedReader {
 func (r *v6UnshapedReader) readRecord() ([]byte, error) {
 	ar := r.ensureAR()
 	if r.aead == nil {
-		aead, err := r.initSaltAEAD(ar, r.psk)
+		r.stage = readStageSalt
+		if err := readFullResumable(ar, r.saltBuf[:], &r.pos, true); err != nil {
+			return nil, err
+		}
+		aead, err := deriveAEAD(r.psk, r.saltBuf[:])
 		if err != nil {
+			r.stage = readStageIdle
+			r.pos = 0
 			return nil, err
 		}
 		r.aead = aead
+		r.stage = readStageIdle
+		r.pos = 0
 	}
-	if _, err := io.ReadFull(ar, r.hdrBuf[:]); err != nil {
+	if r.stage != readStageBody {
+		r.stage = readStageHeader
+		if err := readFullResumable(ar, r.hdrBuf[:], &r.pos, true); err != nil {
+			return nil, err
+		}
+		hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
+		incrementNonce(&r.nonce)
+		r.stage = readStageIdle
+		r.pos = 0
+		if err != nil {
+			return nil, err
+		}
+		paddingLen, payloadLen, err := parseRecordHeader(hdr, true)
+		if err != nil {
+			return nil, err
+		}
+		if paddingLen != 0 {
+			return nil, errUnexpectedPad
+		}
+		if payloadLen == 0 {
+			return nil, errZeroChunk
+		}
+		r.payloadLen = payloadLen
+		ensurePooledBuf(&r.buf, payloadLen+AEADTagLen)
+		r.stage = readStageBody
+		r.pos = 0
+	}
+	body := r.buf[:r.payloadLen+AEADTagLen]
+	if err := readFullResumable(ar, body, &r.pos, false); err != nil {
 		return nil, err
 	}
-	hdr, err := r.aead.Open(r.hdrBuf[:0], r.nonce[:], r.hdrBuf[:], nil)
-	incrementNonce(&r.nonce)
-	if err != nil {
-		return nil, err
-	}
-	paddingLen, payloadLen, err := parseRecordHeader(hdr, true)
-	if err != nil {
-		return nil, err
-	}
-	if paddingLen != 0 {
-		return nil, errUnexpectedPad
-	}
-	if payloadLen == 0 {
-		return nil, errZeroChunk
-	}
-	body := ensurePooledBuf(&r.buf, payloadLen+AEADTagLen)
-	if _, err := io.ReadFull(ar, body); err != nil {
-		return nil, err
-	}
+	r.stage = readStageIdle
+	r.pos = 0
 	payload, err := r.aead.Open(body[:0], r.nonce[:], body, nil)
 	incrementNonce(&r.nonce)
 	if err != nil {
@@ -266,12 +300,15 @@ func (w *v6UnshapedWriter) maxPacketPayload() int      { return V6MaxPayload }
 
 type v6ShapedReader struct {
 	baseReader
-	psk     []byte
-	profile *v6Profile
-	aead    cipher.AEAD
-	nonce   [NonceLen]byte
-	seq     uint32
-	headBuf [v6MaxSaltBlockLen + HeaderCipherLen]byte // reused for saltBlock (<=144B) and prefix+hdr (<=151B)
+	psk        []byte
+	profile    *v6Profile
+	aead       cipher.AEAD
+	nonce      [NonceLen]byte
+	seq        uint32
+	curSeq     uint32
+	padLen     int
+	payloadLen int
+	headBuf    [v6MaxSaltBlockLen + HeaderCipherLen]byte // reused for saltBlock (<=144B) and prefix+hdr (<=151B)
 }
 
 func newV6ShapedReader(conn net.Conn, psk []byte, profile *v6Profile) *v6ShapedReader {
@@ -285,55 +322,88 @@ func newV6ShapedReader(conn net.Conn, psk []byte, profile *v6Profile) *v6ShapedR
 func (r *v6ShapedReader) readRecord() ([]byte, error) {
 	ar := r.ensureAR()
 	if r.aead == nil {
+		r.stage = readStageSalt
 		block := r.headBuf[:r.profile.saltBlockLen]
-		if _, err := io.ReadFull(ar, block); err != nil {
+		if err := readFullResumable(ar, block, &r.pos, true); err != nil {
 			return nil, err
 		}
 		salt := r.profile.extractSalt(block)
 		aead, err := deriveAEAD(r.psk, salt[:])
 		if err != nil {
+			r.stage = readStageIdle
+			r.pos = 0
 			return nil, err
 		}
 		r.aead = aead
+		r.stage = readStageIdle
+		r.pos = 0
 	}
-	prefixLen := r.profile.recordPrefixLen(r.seq)
-	head := r.headBuf[:prefixLen+HeaderCipherLen]
-	if _, err := io.ReadFull(ar, head); err != nil {
-		return nil, err
+	if r.stage == readStageIdle || r.stage == readStageHeader {
+		r.stage = readStageHeader
+		prefixLen := r.profile.recordPrefixLen(r.seq)
+		head := r.headBuf[:prefixLen+HeaderCipherLen]
+		if err := readFullResumable(ar, head, &r.pos, true); err != nil {
+			return nil, err
+		}
+		prefix := head[:prefixLen]
+		hdrCipher := head[prefixLen:]
+		hdr, err := r.aead.Open(hdrCipher[:0], r.nonce[:], hdrCipher, prefix)
+		incrementNonce(&r.nonce)
+		r.stage = readStageIdle
+		r.pos = 0
+		if err != nil {
+			return nil, err
+		}
+		// Official snell-server v6 ignores the two reserved bytes in default mode.
+		paddingLen, payloadLen, err := parseRecordHeader(hdr, false)
+		if err != nil {
+			return nil, err
+		}
+		r.curSeq = r.seq
+		r.seq++
+		r.padLen = paddingLen
+		r.payloadLen = payloadLen
+		if payloadLen == 0 {
+			if paddingLen == 0 {
+				return nil, errZeroChunk
+			}
+			r.stage = readStageDiscardPad
+			r.pos = 0
+		} else {
+			ensurePooledBuf(&r.buf, paddingLen+payloadLen+AEADTagLen)
+			r.stage = readStageBody
+			r.pos = 0
+		}
 	}
-	prefix := head[:prefixLen]
-	hdrCipher := head[prefixLen:]
-	hdr, err := r.aead.Open(hdrCipher[:0], r.nonce[:], hdrCipher, prefix)
-	incrementNonce(&r.nonce)
-	if err != nil {
-		return nil, err
-	}
-	// Official snell-server v6 ignores the two reserved bytes in default mode.
-	paddingLen, payloadLen, err := parseRecordHeader(hdr, false)
-	if err != nil {
-		return nil, err
-	}
-	seq := r.seq
-	r.seq++
-
-	if payloadLen == 0 {
+	if r.stage == readStageDiscardPad {
 		var discard [512]byte
-		for rem := paddingLen; rem > 0; {
-			n := min(rem, len(discard))
-			if _, err := io.ReadFull(ar, discard[:n]); err != nil {
+		for r.pos < r.padLen {
+			want := min(r.padLen-r.pos, len(discard))
+			n, err := ar.Read(discard[:want])
+			r.pos += n
+			if err != nil {
+				if r.pos == r.padLen {
+					break
+				}
+				if errors.Is(err, io.EOF) {
+					return nil, io.ErrUnexpectedEOF
+				}
 				return nil, err
 			}
-			rem -= n
 		}
+		r.stage = readStageIdle
+		r.pos = 0
 		return nil, errZeroChunk
 	}
-	body := ensurePooledBuf(&r.buf, paddingLen+payloadLen+AEADTagLen)
-	if _, err := io.ReadFull(ar, body); err != nil {
+	body := r.buf[:r.padLen+r.payloadLen+AEADTagLen]
+	if err := readFullResumable(ar, body, &r.pos, false); err != nil {
 		return nil, err
 	}
-	padding := body[:paddingLen]
-	payloadCipher := body[paddingLen:]
-	r.profile.mixPaddingPayload(seq, padding, payloadCipher)
+	r.stage = readStageIdle
+	r.pos = 0
+	padding := body[:r.padLen]
+	payloadCipher := body[r.padLen:]
+	r.profile.mixPaddingPayload(r.curSeq, padding, payloadCipher)
 	payload, err := r.aead.Open(payloadCipher[:0], r.nonce[:], payloadCipher, padding)
 	incrementNonce(&r.nonce)
 	if err != nil {
