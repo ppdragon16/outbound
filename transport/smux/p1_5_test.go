@@ -30,6 +30,8 @@ type testSingMuxServerOpts struct {
 	brutalEnabled bool
 	brutalRecvBPS uint64
 	streamErrMsg  string
+	tcpBanner     []byte
+	deferH2Header bool
 }
 
 type testH2ServerConn struct {
@@ -216,6 +218,11 @@ func serveTestSingMux(conn net.Conn, opts testSingMuxServerOpts, seenProto, seen
 		if _, err := st.Write([]byte{statusSuccess}); err != nil {
 			return
 		}
+		if len(opts.tcpBanner) > 0 {
+			if _, err := st.Write(opts.tcpBanner); err != nil {
+				return
+			}
+		}
 		_, _ = io.Copy(st, st)
 	}
 
@@ -250,9 +257,11 @@ func serveTestSingMux(conn net.Conn, opts testSingMuxServerOpts, seenProto, seen
 		h2s.MaxReadFrameSize = 32768
 		h2s.ServeConn(conn, &http2.ServeConnOpts{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
 				fl := w.(http.Flusher)
-				fl.Flush()
+				if !opts.deferH2Header {
+					w.WriteHeader(http.StatusOK)
+					fl.Flush()
+				}
 				sc := &testH2ServerConn{
 					reader: r.Body,
 					writer: w,

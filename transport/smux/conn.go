@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -15,6 +17,15 @@ import (
 )
 
 const maxResponseErrorLen = 4096
+
+// defaultInitialFlushDelay bounds how long a newly opened TCP stream waits for
+// initial client payload to coalesce with the sing-mux StreamRequest header
+// before flushing the header on its own (required for server-speaks-first
+// protocols such as SSH/SMTP and idle/preconnect sockets).
+const defaultInitialFlushDelay = 100 * time.Millisecond
+
+// smuxInitialFlushDelay overrides defaultInitialFlushDelay in tests when > 0.
+var smuxInitialFlushDelay atomic.Int64
 
 func readUvarint(r io.Reader) (uint64, error) {
 	var b [1]byte
@@ -51,15 +62,59 @@ func sanitizeErrorMessage(message []byte) []byte {
 
 type Conn struct {
 	net.Conn
-
 	addr       string
-	udp        bool
-	packetAddr bool
+	flushTimer *time.Timer
 
-	onceRead    bool
-	onceWrite   bool
-	writeBroken bool
-	writeMu     sync.Mutex
+	writeMu sync.Mutex
+	timerMu sync.Mutex
+
+	udp           bool
+	packetAddr    bool
+	onceRead      bool
+	onceWrite     bool
+	writeBroken   bool
+	hasFlushTimer atomic.Bool
+	closed        atomic.Bool
+	writeClosed   atomic.Bool
+}
+
+func newTCPConn(stream net.Conn, addr string) *Conn {
+	d := time.Duration(smuxInitialFlushDelay.Load())
+	if d <= 0 {
+		d = defaultInitialFlushDelay
+	}
+	return newTCPConnWithDelay(stream, addr, d)
+}
+
+func newTCPConnWithDelay(stream net.Conn, addr string, delay time.Duration) *Conn {
+	c := &Conn{Conn: stream, addr: addr}
+	c.timerMu.Lock()
+	c.hasFlushTimer.Store(true)
+	c.flushTimer = time.AfterFunc(delay, c.flushHeader)
+	c.timerMu.Unlock()
+	return c
+}
+
+func (c *Conn) stopFlushTimer() {
+	if c.hasFlushTimer.Load() {
+		c.timerMu.Lock()
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+			c.flushTimer = nil
+			c.hasFlushTimer.Store(false)
+		}
+		c.timerMu.Unlock()
+	}
+}
+
+func (c *Conn) flushHeader() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.stopFlushTimer()
+	if c.closed.Load() || c.writeClosed.Load() || c.onceWrite || c.writeBroken {
+		return
+	}
+	_, _ = c.writeStreamRequestLocked(nil)
 }
 
 func readUvarintError(r io.Reader) ([]byte, error) {
@@ -141,62 +196,79 @@ func WriteStreamRequest(buf *pool.PooledBuffer, streamRequest *StreamRequest) er
 	return socks5.WriteAddr(streamRequest.Destination, buf)
 }
 
+func (c *Conn) writeStreamRequestLocked(b []byte) (int, error) {
+	var flags uint16
+	if c.udp {
+		flags |= flagUDP
+	}
+	if c.packetAddr {
+		flags |= flagAddr
+	}
+	dest := c.addr
+	if c.packetAddr && dest == "" {
+		dest = muxDestination
+	}
+	addrInfo, aerr := socks5.AddressFromString(dest)
+	if aerr != nil {
+		return 0, aerr
+	}
+	var hdrBuf [2 + 1 + 1 + 255 + 2]byte
+	binary.BigEndian.PutUint16(hdrBuf[:2], flags)
+	addrLen, werr := socks5.WriteAddrInfoInplace(addrInfo, hdrBuf[2:])
+	if werr != nil {
+		return 0, werr
+	}
+	hdrLen := 2 + addrLen
+	buf := pool.GetBuffer(hdrLen + len(b))
+	defer pool.PutBuffer(buf)
+	copy(buf, hdrBuf[:hdrLen])
+	copy(buf[hdrLen:], b)
+	type enqueuedTracker interface {
+		BytesEnqueued() uint32
+	}
+	tracker, hasTracker := c.Conn.(enqueuedTracker)
+	var enqueuedBefore uint32
+	if hasTracker {
+		enqueuedBefore = tracker.BytesEnqueued()
+	}
+	written, werr := c.Conn.Write(buf)
+	if werr != nil {
+		var enqueued uint32
+		if hasTracker {
+			enqueued = tracker.BytesEnqueued() - enqueuedBefore
+		}
+		// For a header-only flush (len(b) == 0), if all hdrLen bytes were
+		// written or enqueued into sendLoop before a Phase-2 timeout, the
+		// StreamRequest will be delivered intact with no caller payload at
+		// risk: mark onceWrite instead of poisoning the stream.
+		if len(b) == 0 && (written == hdrLen || enqueued == uint32(hdrLen)) {
+			c.onceWrite = true
+			return 0, werr
+		}
+		// Also poison when a smux Stream enqueued the StreamRequest frame
+		// into sendLoop before timing out in Phase 2 (written == 0, yet
+		// sendLoop will still transmit the header on the wire).
+		if written > 0 || enqueued != 0 {
+			c.writeBroken = true
+		}
+		if written > hdrLen {
+			return written - hdrLen, werr
+		}
+		return 0, werr
+	}
+	c.onceWrite = true
+	return len(b), nil
+}
+
 func (c *Conn) Write(b []byte) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.writeBroken {
+	if c.closed.Load() || c.writeClosed.Load() || c.writeBroken {
 		return 0, net.ErrClosed
 	}
 	if !c.onceWrite {
-		var flags uint16
-		if c.udp {
-			flags |= flagUDP
-		}
-		if c.packetAddr {
-			flags |= flagAddr
-		}
-		dest := c.addr
-		if c.packetAddr && dest == "" {
-			dest = muxDestination
-		}
-		addrInfo, aerr := socks5.AddressFromString(dest)
-		if aerr != nil {
-			return 0, aerr
-		}
-		var hdrBuf [2 + 1 + 1 + 255 + 2]byte
-		binary.BigEndian.PutUint16(hdrBuf[:2], flags)
-		addrLen, werr := socks5.WriteAddrInfoInplace(addrInfo, hdrBuf[2:])
-		if werr != nil {
-			return 0, werr
-		}
-		hdrLen := 2 + addrLen
-		buf := pool.GetBuffer(hdrLen + len(b))
-		defer pool.PutBuffer(buf)
-		copy(buf, hdrBuf[:hdrLen])
-		copy(buf[hdrLen:], b)
-		type enqueuedTracker interface {
-			BytesEnqueued() uint32
-		}
-		tracker, hasTracker := c.Conn.(enqueuedTracker)
-		var enqueuedBefore uint32
-		if hasTracker {
-			enqueuedBefore = tracker.BytesEnqueued()
-		}
-		written, werr := c.Conn.Write(buf)
-		if werr != nil {
-			// Also poison when a smux Stream enqueued the StreamRequest frame
-			// into sendLoop before timing out in Phase 2 (written == 0, yet
-			// sendLoop will still transmit the header on the wire).
-			if written > 0 || (hasTracker && tracker.BytesEnqueued() != enqueuedBefore) {
-				c.writeBroken = true
-			}
-			if written > hdrLen {
-				return written - hdrLen, werr
-			}
-			return 0, werr
-		}
-		c.onceWrite = true
-		return len(b), nil
+		c.stopFlushTimer()
+		return c.writeStreamRequestLocked(b)
 	}
 	return c.Conn.Write(b)
 }
@@ -204,7 +276,17 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 // CloseWrite forwards half-close to the underlying smux stream so callers can
 // signal a clean FIN without tearing down the read direction.
 func (c *Conn) CloseWrite() error {
+	c.writeClosed.Store(true)
+	c.stopFlushTimer()
 	return netproxy.ForwardCloseWrite(c.Conn)
+}
+
+// Close stops any pending initial-flush timer and closes the underlying stream
+// without waiting on writeMu (which Write/flushHeader hold across blocking I/O).
+func (c *Conn) Close() error {
+	c.closed.Store(true)
+	c.stopFlushTimer()
+	return c.Conn.Close()
 }
 
 func (c *Conn) Upstream() any { return c.Conn }

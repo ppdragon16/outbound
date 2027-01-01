@@ -679,7 +679,7 @@ func (s *Smux) DialContext(ctx context.Context, network, addr string) (c net.Con
 		if err != nil {
 			return nil, err
 		}
-		return &Conn{Conn: stream, addr: addr}, nil
+		return newTCPConn(stream, addr), nil
 	case "udp":
 		conn, err := s.ListenPacket(ctx, addr)
 		if err != nil {
