@@ -67,6 +67,7 @@ type Peer struct {
 	dpdTimer          *time.Timer
 	keepalivePending  atomic.Bool
 	dpdPending        atomic.Bool
+	rekeyInFlight     atomic.Bool
 	lastSentData      atomic.Int64 // unix nanos
 	lastRecvData      atomic.Int64 // unix nanos
 	needNewHandshake  atomic.Bool

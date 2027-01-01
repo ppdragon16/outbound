@@ -820,7 +820,12 @@ func (d *Device) handleTransport(payload []byte, from netip.AddrPort) {
 		(!kp.isInitiator && kpAge >= rejectAfterTime-keepaliveTimeout-rekeyTimeout) {
 		p.needNewHandshake.Store(true)
 		if last := p.sentLastHandshake.Load(); last == 0 || now.Sub(time.Unix(0, last)) >= rekeyTimeout {
-			go p.sendHandshakeInitiation(false)
+			if p.rekeyInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer p.rekeyInFlight.Store(false)
+					p.sendHandshakeInitiation(false)
+				}()
+			}
 		}
 	}
 
