@@ -40,6 +40,7 @@ import (
 
 	"github.com/daeuniverse/outbound/common/quicwin"
 	"github.com/daeuniverse/outbound/pool"
+	"github.com/daeuniverse/outbound/protocol/masque"
 	"github.com/daeuniverse/outbound/protocol/tuic/congestion"
 	quiccongestion "github.com/daeuniverse/quic-go/congestion"
 	"github.com/daeuniverse/quic-go/quicvarint"
@@ -423,12 +424,18 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
+	capsuleEnabled := capsuleProtocolEnabled(r.Header.Values("Capsule-Protocol"))
+	var datagramsDisabled atomic.Bool
 
 	// Client -> target: HTTP datagrams carry a context id (0) prefix.
 	go func() {
 		for {
 			buf, err := str.ReceiveDatagram(ctx)
 			if err != nil {
+				if masque.IsDatagramDisabledErr(err) {
+					datagramsDisabled.Store(true)
+					return
+				}
 				cancel()
 				return
 			}
@@ -440,6 +447,24 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 			}
 			_, werr := up.Write(buf[consumed:])
 			release(buf)
+			if werr != nil {
+				cancel()
+				return
+			}
+			lastActive.Store(time.Now().UnixNano())
+		}
+	}()
+
+	// Client -> target: RFC 9297 DATAGRAM capsules on the CONNECT-UDP stream.
+	go func() {
+		for {
+			rawBuf, payload, err := masque.ReadDatagramCapsule(str)
+			if err != nil {
+				cancel()
+				return
+			}
+			_, werr := up.Write(payload)
+			pool.PutBuffer(rawBuf)
 			if werr != nil {
 				cancel()
 				return
@@ -469,12 +494,31 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 		if n > 0 {
 			now = time.Now()
 			lastActive.Store(now.UnixNano())
-			if err := str.SendDatagram(buf[:1+n]); err != nil {
-				var tooLarge *quic.DatagramTooLargeError
-				if errors.As(err, &tooLarge) {
-					continue
+			if datagramsDisabled.Load() {
+				if capsuleEnabled {
+					if err := masque.WriteDatagramCapsule(str, buf[1:1+n]); err != nil {
+						return
+					}
 				}
-				return
+			} else if err := str.SendDatagram(buf[:1+n]); err != nil {
+				var tooLarge *quic.DatagramTooLargeError
+				if masque.IsDatagramDisabledErr(err) {
+					datagramsDisabled.Store(true)
+					if !capsuleEnabled {
+						return
+					}
+					if werr := masque.WriteDatagramCapsule(str, buf[1:1+n]); werr != nil {
+						return
+					}
+				} else if errors.As(err, &tooLarge) {
+					if capsuleEnabled {
+						if werr := masque.WriteDatagramCapsule(str, buf[1:1+n]); werr != nil {
+							return
+						}
+					}
+				} else {
+					return
+				}
 			}
 			// Refresh the read deadline at most once per udpPollInterval/2
 			// instead of calling SetReadDeadline on every single UDP packet.
@@ -512,6 +556,19 @@ func initialCC(name string, bandwidth uint64, remoteAddr net.Addr) quiccongestio
 		return congestion.NewBrutalSenderWithBandwidth(bandwidth)
 	}
 	return congestion.NewInitialSender(name, remoteAddr)
+}
+
+// capsuleProtocolEnabled checks whether any Capsule-Protocol header carries
+// an RFC 8941 structured boolean true value (?1), ignoring parameters such as
+// "; foo=?1".
+func capsuleProtocolEnabled(vals []string) bool {
+	for _, v := range vals {
+		item, _, _ := strings.Cut(v, ";")
+		if strings.TrimSpace(item) == "?1" {
+			return true
+		}
+	}
+	return false
 }
 
 // udpPollInterval bounds how long a relay's socket read can delay shutdown.

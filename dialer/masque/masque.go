@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/dialer"
@@ -43,7 +44,13 @@ type Masque struct {
 	// Zero keeps the safe default (1280), which fits every path; set it only
 	// when the path is known to carry 1500-byte datagrams.
 	MTU int
-	ECH ech.Options
+	// Rotation proactively rotates the active HTTP/3 connection after this
+	// duration (from ?rotation= or ?connection_rotation_interval=).
+	Rotation time.Duration
+	// CapsuleFallback enables RFC 9297 DATAGRAM capsule send fallback (from
+	// ?capsule= or ?capsule_fallback=).
+	CapsuleFallback bool
+	ECH             ech.Options
 }
 
 // NewMasque builds a Masque from a link.
@@ -107,8 +114,34 @@ func parseMasqueURL(link string) (*Masque, error) {
 		CongestionControl: strings.ToLower(q.Get("congestion_control")),
 		Strict:            strictRequested(q),
 		Bandwidth:         bandwidthRequested(q),
+		Rotation:          rotationRequested(q),
+		CapsuleFallback:   capsuleRequested(q),
 		ECH:               echOpts,
 	}, nil
+}
+
+func rotationRequested(q url.Values) time.Duration {
+	v := q.Get("rotation")
+	if v == "" {
+		v = q.Get("connection_rotation_interval")
+	}
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+func capsuleRequested(q url.Values) bool {
+	v := q.Get("capsule")
+	if v == "" {
+		v = q.Get("capsule_fallback")
+	}
+	v = strings.ToLower(v)
+	return v == "1" || v == "true" || v == "yes"
 }
 
 // bandwidthRequested parses the ?bandwidth= (Mbps) parameter for Brutal.
@@ -150,6 +183,12 @@ func (s *Masque) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	}
 	if s.Username != "" || s.Password != "" {
 		d.SetBasicAuth(s.Username, s.Password)
+	}
+	if s.Rotation > 0 {
+		d.SetConnectionRotation(s.Rotation)
+	}
+	if s.CapsuleFallback {
+		d.SetCapsuleFallback(true)
 	}
 	if s.ECH.IsEnabled() {
 		if err := d.SetECH(dialer.ResolveECH(s.ECH, option)); err != nil {

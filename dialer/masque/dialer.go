@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/tlscert"
@@ -34,6 +35,8 @@ type Dialer struct {
 	congestionControl string
 	strict            bool
 	bandwidth         uint64
+	rotationInterval  time.Duration
+	capsuleFallback   bool
 	echState          *ech.State
 	compiledTLS       *tlscert.Compiled
 
@@ -78,6 +81,22 @@ func (d *Dialer) SetBasicAuth(username, password string) {
 	d.mu.Lock()
 	d.username = username
 	d.password = password
+	d.mu.Unlock()
+}
+
+// SetConnectionRotation configures proactive HTTP/3 connection rotation on
+// this dialer before the underlying MASQUE client is established.
+func (d *Dialer) SetConnectionRotation(interval time.Duration) {
+	d.mu.Lock()
+	d.rotationInterval = interval
+	d.mu.Unlock()
+}
+
+// SetCapsuleFallback enables or disables RFC 9297 DATAGRAM capsule send
+// fallback before the underlying MASQUE client is established.
+func (d *Dialer) SetCapsuleFallback(enabled bool) {
+	d.mu.Lock()
+	d.capsuleFallback = enabled
 	d.mu.Unlock()
 }
 
@@ -151,6 +170,12 @@ func (d *Dialer) client() (*masque.Client, error) {
 	}
 	if d.username != "" || d.password != "" {
 		opts = append(opts, masque.WithBasicAuth(d.username, d.password))
+	}
+	if d.rotationInterval > 0 {
+		opts = append(opts, masque.WithConnectionRotation(d.rotationInterval))
+	}
+	if d.capsuleFallback {
+		opts = append(opts, masque.WithCapsuleFallback())
 	}
 	c, err := masque.NewClient(d.addr, d.sni, d.allowInsecure, opts...)
 	if err != nil {

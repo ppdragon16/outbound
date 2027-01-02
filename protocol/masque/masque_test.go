@@ -489,7 +489,10 @@ func TestDialRedialsAfterConnectionDies(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		client.mu.Lock()
-		qconn := client.qconn
+		var qconn quic.Connection
+		if client.active != nil {
+			qconn = client.active.qconn
+		}
 		client.mu.Unlock()
 		if qconn != nil && qconn.Context().Err() != nil {
 			break

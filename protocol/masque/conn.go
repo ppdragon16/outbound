@@ -10,12 +10,14 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol"
 	quic "github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
@@ -37,6 +39,8 @@ type tcpConn struct {
 	respErr           error
 	responseValidated bool
 	cli               *Client
+	slot              *h3ConnSlot
+	releaseSlotOnce   sync.Once
 }
 
 // awaitConnectResponse validates the proxy's CONNECT response before any
@@ -55,7 +59,7 @@ func (c *tcpConn) awaitConnectResponse() error {
 			// 0-RTT off so the caller's next dial is a plain one instead of
 			// hitting the same rejection again.
 			if c.cli != nil {
-				c.cli.abandonEarlyData(err)
+				c.cli.abandonEarlyData(c.slot, err)
 			}
 			c.respErr = fmt.Errorf("masque: read CONNECT response: %w", err)
 			return
@@ -95,6 +99,9 @@ func (c *tcpConn) CloseWrite() error { return c.RequestStream.Close() }
 func (c *tcpConn) Close() error {
 	c.CancelRead(0)
 	c.CancelWrite(0)
+	if c.cli != nil && c.slot != nil {
+		c.releaseSlotOnce.Do(func() { c.cli.releaseSlot(c.slot) })
+	}
 	return nil
 }
 
@@ -113,6 +120,10 @@ type datagramMsg struct {
 	release  func([]byte)
 }
 
+type contextDatagramSender interface {
+	SendDatagramWithContextID(contextID byte, b []byte) error
+}
+
 // udpFlow is one CONNECT-UDP stream bound to a fixed UDP target.
 type udpFlow struct {
 	target netip.AddrPort
@@ -123,6 +134,16 @@ type udpFlow struct {
 	// release returns the pooled http3 receive buffer; nil when the http3
 	// layer does not expose it.
 	release func([]byte)
+	// sendCtx sends a datagram prefixed with a context ID without allocating
+	// or copying into an intermediate buffer when supported by http3.
+	sendCtx func(contextID byte, b []byte) error
+
+	client      *Client
+	slot        *h3ConnSlot
+	releaseOnce sync.Once
+
+	datagramsDisabled atomic.Bool
+	capsuleWriteMu    sync.Mutex
 }
 
 // destroy fully closes the flow's stream in both directions. CancelWrite
@@ -135,6 +156,9 @@ type udpFlow struct {
 func (f *udpFlow) destroy() {
 	f.str.CancelRead(0)
 	f.str.CancelWrite(0)
+	if f.client != nil && f.slot != nil {
+		f.releaseOnce.Do(func() { f.client.releaseSlot(f.slot) })
+	}
 }
 
 func (f *udpFlow) releaseBuf(b []byte) {
@@ -143,9 +167,37 @@ func (f *udpFlow) releaseBuf(b []byte) {
 	}
 }
 
+// datagramPayloadBudget computes the exact UDP payload budget for an RFC 9298
+// CONNECT-UDP datagram given QUIC's DatagramTooLargeError.MaxDataLen, taking
+// the variable-length quarter_stream_id (StreamID/4) and 1-byte context ID 0
+// into account.
+func datagramPayloadBudget(str http3.RequestStream, maxDataLen int64) int {
+	qidLen := 1
+	if str != nil && str.StreamID() >= 0 {
+		qidLen = quicvarint.Len(uint64(str.StreamID() / 4))
+	}
+	budget := maxDataLen - int64(qidLen) - 1
+	if budget < 0 {
+		return 0
+	}
+	return int(budget)
+}
+
+// IsDatagramDisabledErr reports whether err indicates that QUIC or HTTP/3
+// datagrams were not negotiated or are disabled on the connection/stream.
+func IsDatagramDisabledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "datagram support disabled") ||
+		strings.Contains(msg, "did not enable datagrams") ||
+		strings.Contains(msg, "missing quic datagram support")
+}
+
 // openFlow establishes a CONNECT-UDP tunnel toward raddr.
 func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, error) {
-	str, rsp, err := c.openConnectStream(ctx, "CONNECT-UDP", func() *http.Request {
+	str, rsp, slot, err := c.openConnectStream(ctx, "CONNECT-UDP", func() *http.Request {
 		return &http.Request{
 			Method: http.MethodConnect,
 			Proto:  connectUDPProtocol,
@@ -164,21 +216,32 @@ func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, 
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
 		str.CancelRead(0)
 		str.CancelWrite(0)
+		c.releaseSlot(slot)
 		return nil, fmt.Errorf("masque: CONNECT-UDP rejected: %s", rsp.Status)
 	}
-	flow := &udpFlow{target: raddr, udpAddr: net.UDPAddrFromAddrPort(raddr), str: str}
+	flow := &udpFlow{
+		target:  raddr,
+		udpAddr: net.UDPAddrFromAddrPort(raddr),
+		str:     str,
+		client:  c,
+		slot:    slot,
+	}
 	// The http3 layer hands out pooled receive buffers without exposing the
 	// release on its interface; use it when the concrete stream has it.
 	if r, ok := str.(interface{ ReleaseDatagram([]byte) }); ok {
 		flow.release = r.ReleaseDatagram
 	}
+	if sc, ok := str.(contextDatagramSender); ok {
+		flow.sendCtx = sc.SendDatagramWithContextID
+	}
 	return flow, nil
 }
 
 type masqueWriteReq struct {
-	flow *udpFlow
-	buf  []byte
-	res  chan error
+	flow    *udpFlow
+	buf     []byte // pooled buffer owned by writer after handoff
+	payload []byte
+	res     chan error
 }
 
 // packetConn multiplexes UDP targets onto CONNECT-UDP streams of the shared
@@ -198,11 +261,10 @@ type packetConn struct {
 	readDeadline  protocol.Deadline
 	writeDeadline atomic.Int64
 
-	// Write path state, guarded by writeMu: the reusable context-id buffer,
-	// one timer, one result channel, and a lazily-started persistent writer
-	// goroutine so deadlined UDP sends never spawn a goroutine per datagram.
+	// Write path state, guarded by writeMu: one timer, one result channel, and
+	// a lazily-started persistent writer goroutine so deadlined UDP sends
+	// never spawn a goroutine per datagram.
 	writeMu sync.Mutex
-	wbuf    []byte
 	wtimer  *time.Timer
 	wres    chan error
 	wreqCh  chan masqueWriteReq
@@ -228,10 +290,17 @@ func (pc *packetConn) ensureWriterLocked() (chan masqueWriteReq, error) {
 			select {
 			case req := <-ch:
 				if pc.ctx.Err() != nil {
+					if req.buf != nil {
+						pool.PutBuffer(req.buf)
+					}
 					req.res <- errMasqueClosed
 					return
 				}
-				req.res <- req.flow.str.SendDatagram(req.buf)
+				err := req.flow.str.SendDatagram(req.payload)
+				if req.buf != nil {
+					pool.PutBuffer(req.buf)
+				}
+				req.res <- err
 			case <-pc.ctx.Done():
 				return
 			}
@@ -325,9 +394,51 @@ func (pc *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return pc.WriteToAddrPort(p, ap)
 }
 
+// sendCapsule encodes and writes one UDP payload as an RFC 9297 DATAGRAM
+// capsule on flow's request stream. It returns attempted=true once
+// WriteDatagramCapsule has been invoked (so any error, including write timeout,
+// may have left partial bytes on the stream or marked it writeBroken).
+func (pc *packetConn) sendCapsule(flow *udpFlow, p []byte, deadlineNano int64) (attempted bool, err error) {
+	if deadlineNano != 0 {
+		if time.Until(time.Unix(0, deadlineNano)) <= 0 {
+			return false, os.ErrDeadlineExceeded
+		}
+		flow.capsuleWriteMu.Lock()
+		defer flow.capsuleWriteMu.Unlock()
+		if time.Until(time.Unix(0, deadlineNano)) <= 0 {
+			return false, os.ErrDeadlineExceeded
+		}
+		_ = flow.str.SetWriteDeadline(time.Unix(0, deadlineNano))
+		defer flow.str.SetWriteDeadline(time.Time{})
+		return true, WriteDatagramCapsule(flow.str, p)
+	}
+	flow.capsuleWriteMu.Lock()
+	defer flow.capsuleWriteMu.Unlock()
+	return true, WriteDatagramCapsule(flow.str, p)
+}
+
+func (pc *packetConn) writeCapsuleFlow(flow *udpFlow, p []byte, deadlineNano int64) error {
+	attempted, err := pc.sendCapsule(flow, p, deadlineNano)
+	if err == nil {
+		return nil
+	}
+	if attempted {
+		pc.dropFlow(flow)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return os.ErrDeadlineExceeded
+	}
+	return fmt.Errorf("masque: send datagram capsule: %w", err)
+}
+
 // WriteToAddrPort is the allocation-free form of WriteTo.
 func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error) {
-	if len(p) > maxDatagramSize {
+	capsuleFallback := pc.client != nil && pc.client.capsuleFallback
+	if capsuleFallback {
+		if len(p) > maxUDPPayloadSize {
+			return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram exceeds %d bytes: %w", maxUDPPayloadSize, io.ErrShortBuffer))
+		}
+	} else if len(p) > maxDatagramSize {
 		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram exceeds %d bytes: %w", maxDatagramSize, io.ErrShortBuffer))
 	}
 	unmapped := addr.Addr().Unmap()
@@ -341,7 +452,8 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if pc.ctx.Err() != nil {
 		return 0, errMasqueClosed
 	}
-	if d := pc.writeDeadline.Load(); d != 0 && time.Until(time.Unix(0, d)) <= 0 {
+	d := pc.writeDeadline.Load()
+	if d != 0 && time.Until(time.Unix(0, d)) <= 0 {
 		return 0, os.ErrDeadlineExceeded
 	}
 
@@ -349,16 +461,33 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	if err != nil {
 		return 0, err
 	}
-	// RFC 9298 section 4: HTTP datagram payload = context id + UDP payload.
-	// Context id 0 is a single zero byte; wbuf is reused across writes.
-	pc.wbuf = append(pc.wbuf[:0], 0)
-	pc.wbuf = append(pc.wbuf, p...)
+	// Reload deadline after potentially blocking flow establishment.
+	d = pc.writeDeadline.Load()
 
-	// Send without a deadline inline; with one, dispatch to the persistent
-	// per-conn writer goroutine and race against the deadline.
+	// Oversized payloads with capsule fallback opted in, or flows whose peer
+	// disabled QUIC/H3 datagrams, bypass QUIC datagrams directly.
+	if (capsuleFallback && len(p) > maxDatagramSize) || flow.datagramsDisabled.Load() {
+		if err := pc.writeCapsuleFlow(flow, p, d); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+
+	// RFC 9298 section 4: HTTP datagram payload = context id + UDP payload.
+	// Send without a deadline inline using the zero-copy context-ID fast path
+	// when available; with a deadline, copy into a pooled buffer owned by the
+	// persistent writer goroutine so timeouts never race on caller memory.
 	var sendErr error
-	if d := pc.writeDeadline.Load(); d == 0 {
-		sendErr = flow.str.SendDatagram(pc.wbuf)
+	if d == 0 {
+		if flow.sendCtx != nil {
+			sendErr = flow.sendCtx(0, p)
+		} else {
+			buf := pool.GetBuffer(1 + len(p))
+			buf[0] = 0
+			copy(buf[1:], p)
+			sendErr = flow.str.SendDatagram(buf[:1+len(p)])
+			pool.PutBuffer(buf)
+		}
 	} else {
 		rem := time.Until(time.Unix(0, d))
 		if rem <= 0 {
@@ -380,7 +509,10 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 			pc.wres = make(chan error, 1)
 		}
 		res := pc.wres
-		req := masqueWriteReq{flow: flow, buf: pc.wbuf, res: res}
+		buf := pool.GetBuffer(1 + len(p))
+		buf[0] = 0
+		copy(buf[1:], p)
+		req := masqueWriteReq{flow: flow, buf: buf, payload: buf[:1+len(p)], res: res}
 		select {
 		case reqCh <- req:
 			select {
@@ -389,28 +521,41 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 			case <-timeout:
 				sendErr = os.ErrDeadlineExceeded
 				// The writer goroutine still owns buf and res; force the next
-				// write onto fresh allocations instead of racing them.
-				pc.wbuf = nil
+				// write onto a fresh result channel instead of racing it.
 				pc.wres = nil
 			case <-pc.ctx.Done():
 				sendErr = errMasqueClosed
-				pc.wbuf = nil
 				pc.wres = nil
 			}
 		case <-timeout:
+			pool.PutBuffer(buf)
 			sendErr = os.ErrDeadlineExceeded
 		case <-pc.ctx.Done():
+			pool.PutBuffer(buf)
 			sendErr = errMasqueClosed
 		}
 	}
 	if sendErr == nil {
 		return len(p), nil
 	}
+	if IsDatagramDisabledErr(sendErr) {
+		flow.datagramsDisabled.Store(true)
+		if err := pc.writeCapsuleFlow(flow, p, d); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	var tooLarge *quic.DatagramTooLargeError
 	if errors.As(sendErr, &tooLarge) {
+		if capsuleFallback {
+			if err := pc.writeCapsuleFlow(flow, p, d); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
 		// Transient oversized datagram before PMTUD converges: drop only this
 		// packet without tearing down the healthy CONNECT-UDP flow.
-		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram of %d bytes exceeds the tunnel budget of %d bytes (budget grows as QUIC path MTU discovery completes; measure the path before raising the link's mtu=): %w", len(p), tooLarge.MaxDataLen-2, io.ErrShortBuffer))
+		return 0, netproxy.DatagramDropped(fmt.Errorf("masque: datagram of %d bytes exceeds the tunnel budget of %d bytes (budget grows as QUIC path MTU discovery completes; measure the path before raising the link's mtu=): %w", len(p), datagramPayloadBudget(flow.str, tooLarge.MaxDataLen), io.ErrShortBuffer))
 	}
 	if errors.Is(sendErr, os.ErrDeadlineExceeded) {
 		return 0, sendErr
@@ -422,7 +567,6 @@ func (pc *packetConn) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error
 	return 0, fmt.Errorf("masque: send datagram: %w", sendErr)
 }
 
-// flow returns (and lazily establishes) the CONNECT-UDP stream for raddr.
 // flow returns (and lazily establishes) the CONNECT-UDP stream for raddr.
 // Called with writeMu held.
 func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
@@ -467,11 +611,41 @@ func (pc *packetConn) flow(raddr netip.AddrPort) (*udpFlow, error) {
 		return existing, nil
 	}
 	pc.flows[raddr] = flow
-	pc.flowWG.Add(1)
+	pc.flowWG.Add(2)
 	pc.mu.Unlock()
 
 	go pc.flowReadLoop(flow)
+	go pc.flowCapsuleReadLoop(flow)
 	return flow, nil
+}
+
+// flowCapsuleReadLoop reads RFC 9297 DATAGRAM capsules on flow's CONNECT-UDP
+// stream without allocating an idle bufio.Reader. Any stream or framing error
+// (including EOF, since closing the CONNECT-UDP stream closes the tunnel per
+// RFC 9297 §3.4 / RFC 9298 §3.5) tears down the flow so resources are never
+// leaked.
+func (pc *packetConn) flowCapsuleReadLoop(flow *udpFlow) {
+	defer pc.flowWG.Done()
+	for {
+		rawBuf, payload, err := ReadDatagramCapsule(flow.str)
+		if err != nil {
+			pc.dropFlow(flow)
+			return
+		}
+		msg := datagramMsg{
+			data:     rawBuf,
+			payload:  payload,
+			addr:     flow.udpAddr,
+			addrPort: flow.target,
+			release:  pool.PutBuffer,
+		}
+		select {
+		case pc.readCh <- msg:
+		case <-pc.ctx.Done():
+			pool.PutBuffer(rawBuf)
+			return
+		}
+	}
 }
 
 // flowReadLoop pumps HTTP datagrams from one CONNECT-UDP stream.
@@ -488,6 +662,10 @@ func (pc *packetConn) flowReadLoop(flow *udpFlow) {
 	for {
 		buf, err := flow.str.ReceiveDatagram(fctx)
 		if err != nil {
+			if IsDatagramDisabledErr(err) {
+				flow.datagramsDisabled.Store(true)
+				return
+			}
 			pc.dropFlow(flow)
 			return
 		}
