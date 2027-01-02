@@ -48,6 +48,17 @@ type connectReadError struct{ err error }
 func (e *connectReadError) Error() string { return "masque: read CONNECT response: " + e.err.Error() }
 func (e *connectReadError) Unwrap() error { return e.err }
 
+func readConnectStatus(str http3.RequestStream) (int, string, error) {
+	if sr, ok := str.(connectStatusReader); ok {
+		return sr.ReadConnectStatus()
+	}
+	rsp, err := str.ReadResponse()
+	if err != nil {
+		return 0, "", err
+	}
+	return rsp.StatusCode, rsp.Status, nil
+}
+
 // awaitConnectResponse validates the proxy's CONNECT response before any
 // tunneled data is returned. A dial may be optimistic, in which case the
 // response is still in flight when DialContext returns and the status is only
@@ -58,19 +69,7 @@ func (c *tcpConn) awaitConnectResponse() error {
 		return nil
 	}
 	c.respOnce.Do(func() {
-		var statusCode int
-		var status string
-		var err error
-		if sr, ok := c.RequestStream.(connectStatusReader); ok {
-			statusCode, status, err = sr.ReadConnectStatus()
-		} else {
-			var rsp *http.Response
-			rsp, err = c.RequestStream.ReadResponse()
-			if err == nil {
-				statusCode = rsp.StatusCode
-				status = rsp.Status
-			}
-		}
+		statusCode, status, err := readConnectStatus(c.RequestStream)
 		if err != nil {
 			// A proxy that refuses the early data kills the connection; turn
 			// 0-RTT off so the caller's next dial is a plain one instead of

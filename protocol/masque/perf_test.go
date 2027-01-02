@@ -1363,3 +1363,109 @@ func BenchmarkMasqueTCPDialAndRead(b *testing.B) {
 		_ = conn.Close()
 	}
 }
+
+type fakeConnectSenderStream struct {
+	http3.RequestStream
+	called    bool
+	authority string
+	header    http.Header
+	err       error
+}
+
+func (f *fakeConnectSenderStream) SendConnectRequest(authority string, header http.Header) error {
+	f.called = true
+	f.authority = authority
+	f.header = header
+	return f.err
+}
+
+func (f *fakeConnectSenderStream) SendRequestHeader(*http.Request) error {
+	panic("unexpected SendRequestHeader call when SendConnectRequest is available")
+}
+
+type nestedTestErr struct{ err error }
+
+func (e *nestedTestErr) Error() string { return "http3: parsing frame failed: " + e.err.Error() }
+func (e *nestedTestErr) Unwrap() error { return e.err }
+
+func TestSendTCPConnectHeaderUsesFastPath(t *testing.T) {
+	c, err := NewClient("127.0.0.1:443", "masque.test", true, WithBasicAuth("alice", "secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	fs := &fakeConnectSenderStream{}
+	if err := c.sendTCPConnectHeader(fs, "example.com:443"); err != nil {
+		t.Fatalf("sendTCPConnectHeader: %v", err)
+	}
+	if !fs.called {
+		t.Fatal("expected SendConnectRequest to be called")
+	}
+	if fs.authority != "example.com:443" {
+		t.Fatalf("authority = %q, want example.com:443", fs.authority)
+	}
+	if fs.header.Get("Proxy-Authorization") != c.connectHeader.Get("Proxy-Authorization") {
+		t.Fatalf("Proxy-Authorization = %q, want %q",
+			fs.header.Get("Proxy-Authorization"), c.connectHeader.Get("Proxy-Authorization"))
+	}
+}
+
+func TestConnectReadErrorNestedUnwrapAndAttempt1Retire(t *testing.T) {
+	t.Run("nested_unwrap_abandons_0rtt", func(t *testing.T) {
+		c, err := NewClient("127.0.0.1:443", "masque.test", true, WithZeroRTT())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		slot := &h3ConnSlot{}
+		c.active = slot
+		fs := &fakeStatusStream{err: &nestedTestErr{err: quic.Err0RTTRejected}}
+		tc := &tcpConn{RequestStream: fs, cli: c, slot: slot}
+		got := tc.awaitConnectResponse()
+		if !errors.Is(got, quic.Err0RTTRejected) {
+			t.Fatalf("err = %v, want wrap of quic.Err0RTTRejected", got)
+		}
+		wantMsg := "masque: read CONNECT response: http3: parsing frame failed: " + quic.Err0RTTRejected.Error()
+		if got.Error() != wantMsg {
+			t.Fatalf("err string = %q, want %q", got.Error(), wantMsg)
+		}
+		c.mu.Lock()
+		active := c.active
+		stillZeroRTT := c.zeroRTT
+		c.mu.Unlock()
+		if active != nil || stillZeroRTT {
+			t.Fatalf("after nested Err0RTTRejected: active=%v zeroRTT=%v, want nil false", active, stillZeroRTT)
+		}
+	})
+
+	t.Run("attempt_1_retires_rejected_slot", func(t *testing.T) {
+		c, err := NewClient("127.0.0.1:443", "masque.test", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		var underlayClosed atomic.Bool
+		poisoned := &h3ConnSlot{
+			closeUnderlay: func() { underlayClosed.Store(true) },
+		}
+		poisoned.refs.Store(1)
+		c.mu.Lock()
+		c.active = poisoned
+		c.mu.Unlock()
+		if c.abandonEarlyData(poisoned, &connectReadError{err: &nestedTestErr{err: quic.Err0RTTRejected}}) {
+			t.Fatal("expected retry=false when zeroRTT is already disabled")
+		}
+		c.releaseSlot(poisoned)
+		c.mu.Lock()
+		active := c.active
+		slotClosed := poisoned.closed
+		_, stillDraining := c.draining[poisoned]
+		c.mu.Unlock()
+		if active != nil || !slotClosed || stillDraining || !underlayClosed.Load() {
+			t.Fatalf("poisoned slot not retired/closed: active=%v closed=%v draining=%v underlayClosed=%v",
+				active, slotClosed, stillDraining, underlayClosed.Load())
+		}
+	})
+}

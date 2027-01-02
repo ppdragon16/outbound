@@ -775,10 +775,10 @@ func (c *Client) openRequestStreamMode(ctx context.Context, withDatagrams bool) 
 	return nil, nil, fmt.Errorf("masque: open stream: exhausted connection expansion attempts")
 }
 
-// openConnectStream opens a CONNECT (op "CONNECT") or CONNECT-UDP (op
-// "CONNECT-UDP") request stream on an active H3 connection, sends req and
-// waits for the response headers. The stream and slot reference are left open
-// for tunneling; the caller owns both.
+// openConnectStream opens an extended CONNECT request stream (e.g.
+// CONNECT-UDP) that needs access to the full response headers on an active H3
+// connection, sends req and waits for the response headers. The stream and slot
+// reference are left open for tunneling; the caller owns both.
 //
 // When the proxy refuses the 0-RTT early data of the connection
 // (quic.Err0RTTRejected), that connection is retired and the request is retried
@@ -789,11 +789,11 @@ func (c *Client) openConnectStream(ctx context.Context, op string, req func() *h
 		if err == nil {
 			return str, rsp, slot, nil
 		}
-		if attempt == 0 && c.abandonEarlyData(slot, err) {
-			c.releaseSlot(slot)
+		retry := c.abandonEarlyData(slot, err)
+		c.releaseSlot(slot)
+		if attempt == 0 && retry {
 			continue
 		}
-		c.releaseSlot(slot)
 		return nil, nil, nil, err
 	}
 }
@@ -806,7 +806,8 @@ func (c *Client) tryConnectStream(ctx context.Context, op string, req func() *ht
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	dl, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		_ = str.SetDeadline(dl)
 	}
 	var stopCancel func() bool
@@ -841,7 +842,9 @@ func (c *Client) tryConnectStream(ctx context.Context, op string, req func() *ht
 		str.CancelWrite(0)
 		return nil, nil, slot, fmt.Errorf("masque: read %s response: %w", op, err)
 	}
-	_ = str.SetDeadline(time.Time{})
+	if hasDeadline {
+		_ = str.SetDeadline(time.Time{})
+	}
 	return str, rsp, slot, nil
 }
 
@@ -868,11 +871,11 @@ func (c *Client) openConnectStatusStream(ctx context.Context, address string) (h
 		if err == nil {
 			return str, statusCode, status, slot, nil
 		}
-		if attempt == 0 && c.abandonEarlyData(slot, err) {
-			c.releaseSlot(slot)
+		retry := c.abandonEarlyData(slot, err)
+		c.releaseSlot(slot)
+		if attempt == 0 && retry {
 			continue
 		}
-		c.releaseSlot(slot)
 		return nil, 0, "", nil, err
 	}
 }
@@ -894,7 +897,8 @@ func (c *Client) tryConnectStatusStream(ctx context.Context, address string) (ht
 	if err != nil {
 		return nil, 0, "", nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	dl, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		_ = str.SetDeadline(dl)
 	}
 	var stopCancel func() bool
@@ -915,18 +919,7 @@ func (c *Client) tryConnectStatusStream(ctx context.Context, address string) (ht
 		}
 		return nil, 0, "", slot, fmt.Errorf("masque: send CONNECT: %w", err)
 	}
-	var statusCode int
-	var status string
-	if sr, ok := str.(connectStatusReader); ok {
-		statusCode, status, err = sr.ReadConnectStatus()
-	} else {
-		var rsp *http.Response
-		rsp, err = str.ReadResponse()
-		if err == nil {
-			statusCode = rsp.StatusCode
-			status = rsp.Status
-		}
-	}
+	statusCode, status, err := readConnectStatus(str)
 	if stopCancel != nil {
 		stopCancel()
 	}
@@ -940,7 +933,9 @@ func (c *Client) tryConnectStatusStream(ctx context.Context, address string) (ht
 		str.CancelWrite(0)
 		return nil, 0, "", slot, &connectReadError{err: err}
 	}
-	_ = str.SetDeadline(time.Time{})
+	if hasDeadline {
+		_ = str.SetDeadline(time.Time{})
+	}
 	return str, statusCode, status, slot, nil
 }
 
@@ -979,11 +974,11 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			if err != nil {
 				str.CancelRead(0)
 				str.CancelWrite(0)
-				if attempt == 0 && c.abandonEarlyData(slot, err) {
-					c.releaseSlot(slot)
+				retry := c.abandonEarlyData(slot, err)
+				c.releaseSlot(slot)
+				if attempt == 0 && retry {
 					continue
 				}
-				c.releaseSlot(slot)
 				return nil, fmt.Errorf("masque: send CONNECT: %w", err)
 			}
 			return &tcpConn{
