@@ -82,7 +82,7 @@ func isUpgradeConnectUDP(r *http.Request) bool {
 
 func headerHasToken(vals []string, want string) bool {
 	for _, v := range vals {
-		for _, tok := range strings.Split(v, ",") {
+		for tok := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), want) {
 				return true
 			}
@@ -104,16 +104,21 @@ func bufferedReader(br *bufio.Reader, conn net.Conn) io.Reader {
 }
 
 type flushWriter struct {
-	w io.Writer
-	f http.Flusher
+	w     io.Writer
+	flush func() error
 }
 
 func (fw flushWriter) Write(p []byte) (int, error) {
 	n, err := fw.w.Write(p)
-	if n > 0 && fw.f != nil {
-		fw.f.Flush()
+	if err != nil {
+		return n, err
 	}
-	return n, err
+	if n > 0 && fw.flush != nil {
+		if ferr := fw.flush(); ferr != nil {
+			return n, ferr
+		}
+	}
+	return n, nil
 }
 
 func (s *Server) serveTCPH1(w http.ResponseWriter, up net.Conn) {
@@ -124,6 +129,7 @@ func (s *Server) serveTCPH1(w http.ResponseWriter, up net.Conn) {
 	}
 	conn, brw, err := hj.Hijack()
 	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
 		s.log.Warn("http/1.1 hijack failed", "err", err)
 		return
 	}
@@ -179,13 +185,11 @@ func (s *Server) serveTCPH1(w http.ResponseWriter, up net.Conn) {
 }
 
 func (s *Server) serveTCPH2(w http.ResponseWriter, r *http.Request, up net.Conn) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+	rc := http.NewResponseController(w)
+	w.WriteHeader(http.StatusOK)
+	if err := rc.Flush(); err != nil {
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
 
 	stopClose := context.AfterFunc(s.ctx, func() {
 		_ = up.Close()
@@ -205,7 +209,7 @@ func (s *Server) serveTCPH2(w http.ResponseWriter, r *http.Request, up net.Conn)
 		}
 	}()
 
-	_, _ = copyPooled(flushWriter{w: w, f: flusher}, up)
+	_, _ = copyPooled(flushWriter{w: w, flush: rc.Flush}, up)
 	_ = r.Body.Close()
 	_ = up.Close()
 	<-upDone
@@ -219,6 +223,7 @@ func (s *Server) serveUDPH1(w http.ResponseWriter, r *http.Request, up net.Conn)
 	}
 	conn, brw, err := hj.Hijack()
 	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
 		s.log.Warn("http/1.1 connect-udp hijack failed", "err", err)
 		return
 	}
@@ -232,30 +237,31 @@ func (s *Server) serveUDPH1(w http.ResponseWriter, r *http.Request, up net.Conn)
 		return
 	}
 	clientSrc := bufferedReader(brw.Reader, conn)
-	unblock := func() { _ = conn.Close() }
-	s.serveUDPCapsuleStream(r.Context(), up, clientSrc, conn, nil, unblock, unblock)
+	s.serveUDPCapsuleStream(
+		r.Context(),
+		up,
+		clientSrc,
+		conn,
+		nil,
+		func() { _ = conn.SetReadDeadline(time.Now()) },
+		func() { _ = conn.Close() },
+	)
 }
 
 func (s *Server) serveUDPH2(w http.ResponseWriter, r *http.Request, up net.Conn) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
+	rc := http.NewResponseController(w)
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
-	rc := http.NewResponseController(w)
 	s.serveUDPCapsuleStream(
 		r.Context(),
 		up,
 		r.Body,
 		w,
-		func() error {
-			flusher.Flush()
-			return nil
-		},
+		rc.Flush,
 		func() { _ = r.Body.Close() },
 		func() { _ = rc.SetWriteDeadline(time.Now().Add(-time.Second)) },
 	)
@@ -299,8 +305,9 @@ func (s *Server) serveUDPCapsuleStream(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var capScratch [8]byte
 		for {
-			rawBuf, payload, err := masque.ReadDatagramCapsule(clientR)
+			rawBuf, payload, err := masque.ReadDatagramCapsuleScratch(clientR, &capScratch)
 			if err != nil {
 				cancel()
 				return

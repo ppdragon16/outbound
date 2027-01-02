@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,6 +46,10 @@ func TestParseUDPPath(t *testing.T) {
 		"/.well-known/masque/udp/1.1.1.1/53//",
 		"/.well-known/masque/udp/evil.com%2Fextra/53/",
 		"/.well-known/masque/udp/%5B::1%5D/53/",
+		"/.well-known/masque/udp/fe80%3A%3A1%25eth0/53/",
+		"/.well-known/masque/udp/example.com%3A80/53/",
+		"/.well-known/masque/udp/bad%00host/53/",
+		"/.well-known/masque/udp/user%40example.com/53/",
 		"/.well-known/masque/udp//53/",
 		"/.well-known/masque/udp/%20/53/",
 		"/.well-known/masque/udp/127.0.0.1/0/",
@@ -82,6 +88,8 @@ func TestParseTargetValidation(t *testing.T) {
 		"127.0.0.1:70000",
 		"127.0.0.1:abc",
 		"no-port",
+		"[::1%lo]:443",
+		"[fe80::1%eth0]:53",
 	}
 	for _, addr := range invalid {
 		if got, err := parseTarget("tcp", addr, nil); err == nil {
@@ -261,5 +269,259 @@ func TestCapsuleWriteQueueSlowClientDropsAndUnblocks(t *testing.T) {
 	}
 	if !errCalled.Load() {
 		t.Fatal("expected onErr to be invoked on writer error")
+	}
+}
+
+type failingFlushRW struct {
+	header   http.Header
+	status   atomic.Int32
+	flushErr error
+	flushes  atomic.Int32
+}
+
+func (w *failingFlushRW) Header() http.Header         { return w.header }
+func (w *failingFlushRW) WriteHeader(code int)        { w.status.Store(int32(code)) }
+func (w *failingFlushRW) Write(p []byte) (int, error) { return len(p), nil }
+func (w *failingFlushRW) FlushError() error {
+	if w.flushes.Add(1) >= 2 {
+		return w.flushErr
+	}
+	return nil
+}
+
+func TestServeHTTPExtendedConnectAndH1Validation(t *testing.T) {
+	srv, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cases := []struct {
+		name string
+		req  func() *http.Request
+		want int
+	}{
+		{
+			name: "h3_unsupported_connect_ip",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "https://proxy.test/.well-known/masque/ip/", nil)
+				r.Proto = "connect-ip"
+				r.ProtoMajor = 3
+				return r
+			},
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "h2_unsupported_websocket",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "https://proxy.test/", nil)
+				r.Proto = "HTTP/2.0"
+				r.ProtoMajor = 2
+				r.Header.Set(":protocol", "websocket")
+				return r
+			},
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "h3_case_sensitive_CONNECT_UDP",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "https://proxy.test/.well-known/masque/udp/127.0.0.1/53/", nil)
+				r.Proto = "CONNECT-UDP"
+				r.ProtoMajor = 3
+				return r
+			},
+			want: http.StatusNotImplemented,
+		},
+		{
+			name: "http10_upgrade_rejected",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "http://proxy.test/.well-known/masque/udp/127.0.0.1/53/", nil)
+				r.Proto = "HTTP/1.0"
+				r.ProtoMajor = 1
+				r.ProtoMinor = 0
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "connect-udp")
+				return r
+			},
+			want: http.StatusMethodNotAllowed,
+		},
+		{
+			name: "h11_upgrade_with_body_rejected",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "http://proxy.test/.well-known/masque/udp/127.0.0.1/53/", bytes.NewReader([]byte("x")))
+				r.Proto = "HTTP/1.1"
+				r.ProtoMajor = 1
+				r.ProtoMinor = 1
+				r.ContentLength = 1
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "connect-udp")
+				return r
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "h11_connect_non_authority_path_rejected",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "/path", nil)
+				r.Host = "127.0.0.1:443"
+				r.Proto = "HTTP/1.1"
+				r.ProtoMajor = 1
+				r.ProtoMinor = 1
+				return r
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "h11_connect_with_body_rejected",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodConnect, "http://127.0.0.1:443", bytes.NewReader([]byte("body")))
+				r.URL.Path = ""
+				r.Host = "127.0.0.1:443"
+				r.Proto = "HTTP/1.1"
+				r.ProtoMajor = 1
+				r.ProtoMinor = 1
+				r.ContentLength = 4
+				return r
+			},
+			want: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, tc.req())
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlushWriterPropagatesError(t *testing.T) {
+	wantErr := errors.New("h2 flush failed")
+	rw := &failingFlushRW{header: make(http.Header), flushErr: wantErr}
+	rc := http.NewResponseController(rw)
+	fw := flushWriter{w: rw, flush: rc.Flush}
+	if _, err := fw.Write([]byte("first")); err != nil {
+		t.Fatalf("first write err = %v, want nil", err)
+	}
+	if _, err := fw.Write([]byte("second")); !errors.Is(err, wantErr) {
+		t.Fatalf("second write err = %v, want %v", err, wantErr)
+	}
+}
+
+func TestCapsuleWriteQueueSinglePacketAndStopPriority(t *testing.T) {
+	var buf bytes.Buffer
+	q := newCapsuleWriteQueue(&buf, nil, nil)
+	if err := q.Enqueue([]byte("solo")); err != nil {
+		t.Fatalf("Enqueue solo: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	q.Close(nil)
+
+	raw, payload, err := masque.ReadDatagramCapsule(&buf)
+	if err != nil {
+		t.Fatalf("ReadDatagramCapsule: %v", err)
+	}
+	got := string(payload)
+	pool.PutBuffer(raw)
+	if got != "solo" {
+		t.Fatalf("got %q, want %q", got, "solo")
+	}
+
+	// Stop priority: Close must drain queued frames promptly without stalling.
+	bw := &blockingWriter{entered: make(chan struct{}), unblock: make(chan struct{})}
+	q2 := newCapsuleWriteQueue(bw, nil, nil)
+	if err := q2.Enqueue([]byte("head")); err != nil {
+		t.Fatal(err)
+	}
+	<-bw.entered
+	for i := 0; i < 10; i++ {
+		if err := q2.Enqueue([]byte("queued")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var unblocked atomic.Bool
+	q2.Close(func() {
+		unblocked.Store(true)
+		close(bw.unblock)
+	})
+	if !unblocked.Load() {
+		t.Fatal("expected unblockWrite to be called for stalled writer")
+	}
+}
+
+func TestServeUDPH2FlushErrorTearsDown(t *testing.T) {
+	wantErr := errors.New("h2 stream reset")
+	rw := &failingFlushRW{header: make(http.Header), flushErr: wantErr}
+	reqR, reqW := io.Pipe()
+	defer reqW.Close()
+
+	srv, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	go func() {
+		b := make([]byte, 64)
+		for {
+			n, from, err := udpConn.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			_, _ = udpConn.WriteToUDP(b[:n], from)
+		}
+	}()
+
+	targetPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+	req := &http.Request{
+		Method:     http.MethodConnect,
+		Proto:      "HTTP/2.0",
+		ProtoMajor: 2,
+		ProtoMinor: 0,
+		Host:       "proxy.test",
+		URL: &url.URL{
+			Scheme: "https",
+			Host:   "proxy.test",
+			Path:   fmt.Sprintf("/.well-known/masque/udp/127.0.0.1/%d/", targetPort),
+		},
+		Header: http.Header{
+			":protocol":        []string{"connect-udp"},
+			"Capsule-Protocol": []string{"?1"},
+		},
+		Body: reqR,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeHTTP(rw, req)
+	}()
+
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- masque.WriteDatagramCapsule(reqW, []byte("ping"))
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		_ = reqW.Close()
+		t.Fatalf("serveUDPH2 did not tear down promptly after FlushError (status=%d flushes=%d)", rw.status.Load(), rw.flushes.Load())
+	}
+	if rw.status.Load() != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rw.status.Load())
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("WriteDatagramCapsule: %v", err)
+	}
+	if rw.flushes.Load() < 2 {
+		t.Fatalf("flushes = %d, want >= 2", rw.flushes.Load())
 	}
 }

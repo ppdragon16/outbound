@@ -209,8 +209,20 @@ func (s *Server) Close() error {
 // default 200 OK when no status was written yet, and a later WriteHeader is
 // then a no-op - validating after hijacking would silently turn rejections
 // into successful CONNECTs.
+func extendedConnectProtocol(r *http.Request) string {
+	if p := r.Header.Get(":protocol"); p != "" {
+		return p
+	}
+	// quic-go http3 sets r.Proto to the :protocol pseudo-header on
+	// extended CONNECT requests instead of "HTTP/3.0".
+	if r.Proto != "" && !strings.HasPrefix(r.Proto, "HTTP/") {
+		return r.Proto
+	}
+	return ""
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isH1UpgradeUDP := r.Method == http.MethodGet && r.ProtoMajor == 1 && isUpgradeConnectUDP(r)
+	isH1UpgradeUDP := r.Method == http.MethodGet && r.ProtoMajor == 1 && r.ProtoMinor == 1 && isUpgradeConnectUDP(r)
 	isConnect := r.Method == http.MethodConnect
 	if !isConnect && !isH1UpgradeUDP {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -222,8 +234,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("proxy auth rejected", "remote", r.RemoteAddr)
 		return
 	}
-	if isH1UpgradeUDP || r.Proto == connectUDPProtocol || r.Header.Get(":protocol") == connectUDPProtocol {
-		s.serveUDP(w, r, isH1UpgradeUDP)
+	if isH1UpgradeUDP {
+		s.serveUDP(w, r, true)
+		return
+	}
+	if proto := extendedConnectProtocol(r); proto != "" {
+		if proto != connectUDPProtocol {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		s.serveUDP(w, r, false)
 		return
 	}
 	s.serveTCP(w, r)
@@ -300,6 +320,10 @@ func hijackStream(w http.ResponseWriter) (http3.Stream, bool) {
 
 // serveTCP relays a plain CONNECT as a raw TCP tunnel.
 func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 1 && (r.URL.Path != "" || r.URL.RawQuery != "" || r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	target, err := parseTarget("tcp", r.Host, s.conf.AllowTarget)
 	if err != nil {
 		w.WriteHeader(http.StatusForbidden)
@@ -391,11 +415,17 @@ func (s *Server) serveTCPH3(w http.ResponseWriter, up net.Conn) {
 		}
 	}
 	str.CancelRead(0)
+	_ = up.Close()
+	<-upDone
 }
 
 // serveUDP relays an extended CONNECT-UDP or HTTP/1.1 Upgrade: connect-udp
 // flow to one UDP target.
 func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request, isH1Upgrade bool) {
+	if isH1Upgrade && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	escapedPath := r.URL.EscapedPath()
 	target, err := parseUDPPath(escapedPath)
 	if err != nil {
@@ -458,6 +488,11 @@ func inspectH3DatagramSupport(w http.ResponseWriter) (disabled bool, watch <-cha
 
 func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn) {
 	dgramDisabled, watch, h3Conn := inspectH3DatagramSupport(w)
+	capsuleEnabled := capsuleProtocolEnabled(r.Header.Values("Capsule-Protocol"))
+	if dgramDisabled && !capsuleEnabled {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 
 	w.Header().Set("Capsule-Protocol", "?1")
 	str, ok := hijackStream(w)
@@ -500,7 +535,6 @@ func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn)
 
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
-	capsuleEnabled := capsuleProtocolEnabled(r.Header.Values("Capsule-Protocol"))
 	var datagramsDisabled atomic.Bool
 	datagramsDisabled.Store(dgramDisabled)
 
@@ -521,6 +555,9 @@ func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn)
 				if err != nil {
 					if masque.IsDatagramDisabledErr(err) {
 						datagramsDisabled.Store(true)
+						if !capsuleEnabled {
+							cancel()
+						}
 						return
 					}
 					cancel()
@@ -547,8 +584,9 @@ func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var capScratch [8]byte
 		for {
-			rawBuf, payload, err := masque.ReadDatagramCapsule(str)
+			rawBuf, payload, err := masque.ReadDatagramCapsuleScratch(str, &capScratch)
 			if err != nil {
 				cancel()
 				return
@@ -595,10 +633,17 @@ func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn)
 				}
 			}
 			if datagramsDisabled.Load() {
-				if capsuleEnabled {
-					if err := enqueueCapsule(buf[1 : 1+n]); err != nil {
-						return
-					}
+				if !capsuleEnabled {
+					return
+				}
+				if err := enqueueCapsule(buf[1 : 1+n]); err != nil {
+					return
+				}
+			} else if watch != nil && capsuleEnabled {
+				// Peer SETTINGS has not arrived yet: use Capsules rather than
+				// sending an unnegotiated H3 DATAGRAM frame (RFC 9297 §2.1.1).
+				if err := enqueueCapsule(buf[1 : 1+n]); err != nil {
+					return
 				}
 			} else if err := str.SendDatagram(buf[:1+n]); err != nil {
 				var tooLarge *quic.DatagramTooLargeError
@@ -658,17 +703,9 @@ func initialCC(name string, bandwidth uint64, remoteAddr net.Addr) quiccongestio
 	return congestion.NewInitialSender(name, remoteAddr)
 }
 
-// capsuleProtocolEnabled checks whether any Capsule-Protocol header carries
-// an RFC 8941 structured boolean true value (?1), ignoring parameters such as
-// "; foo=?1".
+// capsuleProtocolEnabled delegates to masque.CapsuleProtocolEnabled.
 func capsuleProtocolEnabled(vals []string) bool {
-	for _, v := range vals {
-		item, _, _ := strings.Cut(v, ";")
-		if strings.TrimSpace(item) == "?1" {
-			return true
-		}
-	}
-	return false
+	return masque.CapsuleProtocolEnabled(vals)
 }
 
 // udpPollInterval bounds how long a relay's socket read can delay shutdown.
@@ -689,6 +726,9 @@ func parseTarget(network, addr string, allow func(string, netip.AddrPort) error)
 	}
 	ap := netip.AddrPort{}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return "", errors.New("IPv6 zone not allowed")
+		}
 		ap = netip.AddrPortFrom(ip.Unmap(), uint16(port))
 	}
 	if allow != nil {
@@ -716,8 +756,19 @@ func parseUDPPath(escapedPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("unescape host: %w", err)
 	}
-	if host == "" || strings.ContainsAny(host, "/\\[] \t\r\n") {
+	if host == "" || strings.ContainsAny(host, "/\\[] \t\r\n%@#?") {
 		return "", errors.New("invalid CONNECT-UDP host")
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] < 0x20 || host[i] >= 0x7f {
+			return "", errors.New("invalid CONNECT-UDP host")
+		}
+	}
+	if strings.Contains(host, ":") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return "", errors.New("invalid CONNECT-UDP host")
+		}
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil || port == 0 {

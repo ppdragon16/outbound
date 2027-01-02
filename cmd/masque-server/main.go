@@ -22,7 +22,7 @@ import (
 
 func main() {
 	listen := flag.String("listen", ":443", "listen address (UDP for HTTP/3, and TCP when -tcp is enabled)")
-	tcpFallback := flag.Bool("tcp", false, "also listen on TCP at -listen for HTTP/2 and HTTP/1.1 MASQUE fallback (TLS)")
+	tcpFallback := flag.Bool("tcp", false, "also listen on TCP at -listen for HTTP/2 and HTTP/1.1 MASQUE fallback (TLS; HTTP/2 extended CONNECT-UDP requires GODEBUG=http2xconnect=1)")
 	certFile := flag.String("cert", "", "TLS certificate (PEM)")
 	keyFile := flag.String("key", "", "TLS private key (PEM)")
 	idle := flag.Duration("idle-timeout", 5*time.Minute, "UDP flow idle timeout")
@@ -111,6 +111,9 @@ func main() {
 			log.Fatal(err)
 		}
 		return
+	}
+	if !strings.Contains(os.Getenv("GODEBUG"), "http2xconnect=1") {
+		log.Printf("masque-server: WARNING: -tcp enabled without GODEBUG=http2xconnect=1; HTTP/2 extended CONNECT-UDP will be rejected by Go's HTTP/2 server (HTTP/2 plain CONNECT, HTTP/1.1 CONNECT, and HTTP/1.1 Upgrade: connect-udp still work)")
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
