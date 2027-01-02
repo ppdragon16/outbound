@@ -16,11 +16,13 @@ func init() {
 }
 
 // Masque is the config-level representation of a MASQUE proxy, parsed from a
-// masque://host:port?peer=&insecure=1#name link.
+// masque://[user:pass@]host:port?peer=&insecure=1#name link.
 type Masque struct {
 	link     string
 	Name     string
 	Host     string
+	Username string
+	Password string
 	Sni      string
 	Insecure bool
 	// QuicV2 offers QUIC v2 (RFC 9369) in the first packet.
@@ -86,10 +88,17 @@ func parseMasqueURL(link string) (*Masque, error) {
 	if err != nil {
 		return nil, err
 	}
+	var username, password string
+	if u.User != nil {
+		username = u.User.Username()
+		password, _ = u.User.Password()
+	}
 	return &Masque{
 		link:              link,
 		Name:              name,
 		Host:              u.Host,
+		Username:          username,
+		Password:          password,
 		Sni:               sni,
 		Insecure:          dialer.ParseAllowInsecure(q),
 		QuicV2:            dialer.QuicV2Requested(q),
@@ -138,6 +147,9 @@ func (s *Masque) Dialer(option *dialer.ExtraOption, parentDialer netproxy.Dialer
 	d, err := NewDialer(parentDialer, s.Host, s.Sni, insecure, s.QuicV2, s.ZeroRTT, s.MTU, s.CongestionControl, s.Strict, s.Bandwidth)
 	if err != nil {
 		return nil, err
+	}
+	if s.Username != "" || s.Password != "" {
+		d.SetBasicAuth(s.Username, s.Password)
 	}
 	if s.ECH.IsEnabled() {
 		if err := d.SetECH(dialer.ResolveECH(s.ECH, option)); err != nil {

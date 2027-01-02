@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -29,6 +30,15 @@ func main() {
 	maxStreams := flag.Int64("max-incoming-streams", 1000, `concurrent streams (LAN connections) a client may have open on one QUIC connection; quic-go's default of 100 is easily exhausted by a household's worth of concurrent connections, which stalls the client's dials`)
 	bandwidth := flag.Uint64("bandwidth", 100, "Brutal target rate in Mbps (only used with -congestion-control brutal)")
 	allowTargets := flag.String("allow-targets", "", "comma-separated CIDRs of relayable targets; empty allows all (open relay!)")
+	users := map[string]string{}
+	flag.Func("auth", "Proxy-Authorization Basic credential in user:pass form (repeatable)", func(v string) error {
+		u, p, ok := strings.Cut(v, ":")
+		if !ok {
+			return errBadAuthFlag
+		}
+		users[u] = p
+		return nil
+	})
 	verbose := flag.Bool("v", false, "log every relayed target")
 	flag.Parse()
 
@@ -73,8 +83,8 @@ func main() {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	log.Printf("masque-server: listen=%s mtu=%d congestion-control=%q bandwidth=%dMbps max-incoming-streams=%d allow-targets=%v",
-		*listen, *mtu, *cc, *bandwidth, *maxStreams, *allowTargets != "")
+	log.Printf("masque-server: listen=%s mtu=%d congestion-control=%q bandwidth=%dMbps max-incoming-streams=%d auth-users=%d allow-targets=%v",
+		*listen, *mtu, *cc, *bandwidth, *maxStreams, len(users), *allowTargets != "")
 
 	srv, err := server.New(server.Config{
 		Certificate:        utls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey},
@@ -83,6 +93,7 @@ func main() {
 		CongestionControl:  *cc,
 		Bandwidth:          *bandwidth,
 		MaxIncomingStreams: *maxStreams,
+		Users:              users,
 		AllowTarget:        allow,
 		Logger:             logger,
 	})
@@ -104,6 +115,12 @@ type errTargetDeniedType struct{}
 func (errTargetDeniedType) Error() string { return "target not in -allow-targets" }
 
 var errTargetDenied error = errTargetDeniedType{}
+
+type errBadAuthFlagType struct{}
+
+func (errBadAuthFlagType) Error() string { return "must be in user:pass format" }
+
+var errBadAuthFlag error = errBadAuthFlagType{}
 
 func splitComma(s string) []string {
 	var out []string

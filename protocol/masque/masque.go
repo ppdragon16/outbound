@@ -9,6 +9,7 @@ package masque
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -55,6 +56,13 @@ type Client struct {
 	// authority is the value of the :authority pseudo header
 	// (defaults to the proxy address).
 	authority string
+
+	// proxyAuth is the pre-encoded "Basic <base64>" Proxy-Authorization header
+	// value, empty when authentication is disabled. connectHeader and
+	// connectUDPHeader are pre-built immutable headers reused across requests.
+	proxyAuth        string
+	connectHeader    http.Header
+	connectUDPHeader http.Header
 
 	tlsConf     *utls.Config
 	quicConf    *quic.Config
@@ -131,6 +139,19 @@ type Option func(*Client)
 // WithAuthority overrides the :authority pseudo header value.
 func WithAuthority(authority string) Option {
 	return func(c *Client) { c.authority = authority }
+}
+
+// WithBasicAuth configures HTTP Basic Proxy-Authorization credentials sent on
+// every CONNECT and CONNECT-UDP request. Leaving both username and password
+// empty disables authentication (the default).
+func WithBasicAuth(username, password string) Option {
+	return func(c *Client) {
+		if username == "" && password == "" {
+			c.proxyAuth = ""
+			return
+		}
+		c.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
+	}
 }
 
 // WithQuicV2 offers QUIC v2 first (RFC 9369), with v1 kept for fallback.
@@ -262,6 +283,15 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	c.alive.Store(true)
 	for _, opt := range opts {
 		opt(c)
+	}
+	c.connectUDPHeader = http.Header{
+		"capsule-protocol": []string{"?1"},
+	}
+	if c.proxyAuth != "" {
+		c.connectHeader = http.Header{
+			"Proxy-Authorization": []string{c.proxyAuth},
+		}
+		c.connectUDPHeader["Proxy-Authorization"] = []string{c.proxyAuth}
 	}
 
 	if c.compiledTLS != nil {
@@ -576,6 +606,7 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			Method: http.MethodConnect,
 			URL:    &url.URL{Host: address},
 			Host:   address,
+			Header: c.connectHeader,
 		}
 	}
 	// Optimistic dial: send the CONNECT and return without waiting for the

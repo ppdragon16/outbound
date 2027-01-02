@@ -25,6 +25,8 @@ type Dialer struct {
 	protocol.StatelessDialer
 	addr              string
 	sni               string
+	username          string
+	password          string
 	allowInsecure     bool
 	preferV2          bool
 	zeroRTT           bool
@@ -68,6 +70,15 @@ func NewDialer(parent netproxy.Dialer, addr, sni string, allowInsecure, preferV2
 		strict:            strict,
 		bandwidth:         bandwidth,
 	}, nil
+}
+
+// SetBasicAuth attaches HTTP Basic Proxy-Authorization credentials to this
+// dialer before the underlying MASQUE client is established.
+func (d *Dialer) SetBasicAuth(username, password string) {
+	d.mu.Lock()
+	d.username = username
+	d.password = password
+	d.mu.Unlock()
 }
 
 // SetECH validates and attaches ECH options to this dialer before the
@@ -137,6 +148,9 @@ func (d *Dialer) client() (*masque.Client, error) {
 	}
 	if d.echState != nil {
 		opts = append(opts, masque.WithECHState(d.echState))
+	}
+	if d.username != "" || d.password != "" {
+		opts = append(opts, masque.WithBasicAuth(d.username, d.password))
 	}
 	c, err := masque.NewClient(d.addr, d.sni, d.allowInsecure, opts...)
 	if err != nil {

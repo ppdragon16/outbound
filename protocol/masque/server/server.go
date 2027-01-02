@@ -11,12 +11,16 @@
 //     /.well-known/masque/udp/{host}/{port}/ (RFC 9298 section 3.2), payloads
 //     as RFC 9297 HTTP datagrams with context id 0.
 //
-// The protocol has no authentication: gate callers at the network layer or
-// via Config.AllowTarget.
+// Authentication is optional: set Config.Users or Config.Auth to enforce HTTP
+// Basic Proxy-Authorization (407 Proxy Authentication Required on failure).
+// Without either, gate callers at the network layer or via Config.AllowTarget.
 package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +62,15 @@ type Config struct {
 	// IdleTimeout caps how long a UDP flow may stay silent before its relay
 	// is torn down. Defaults to 5 minutes (the client's MaxIdleTimeout).
 	IdleTimeout time.Duration
+	// Users maps allowed Proxy-Authorization Basic usernames to passwords.
+	// Checked in constant time using SHA-256 digests so neither username
+	// existence nor password length leaks via timing. When both Users and Auth
+	// are empty/nil, authentication is disabled.
+	Users map[string]string
+	// Auth, when non-nil, validates HTTP Basic Proxy-Authorization credentials.
+	// If both Users and Auth are configured, either matching authorizes the
+	// request.
+	Auth func(username, password string) bool
 	// AllowTarget, when non-nil, gates every proxy target; returning an
 	// error rejects the request with 403. Without it every target is
 	// allowed - an open relay.
@@ -88,12 +101,18 @@ type Config struct {
 	ConnContext func(ctx context.Context, c quic.Connection) context.Context
 }
 
+type hashedUser struct {
+	userHash [sha256.Size]byte
+	passHash [sha256.Size]byte
+}
+
 // Server is a masque proxy server. Create one with New, then Serve it on a
 // UDP packet conn.
 type Server struct {
-	conf Config
-	log  *slog.Logger
-	h3   *http3.Server
+	conf  Config
+	users []hashedUser
+	log   *slog.Logger
+	h3    *http3.Server
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -138,7 +157,17 @@ func New(conf Config) (*Server, error) {
 		cfg.InitialCongestionControl = initialCC(conf.CongestionControl, conf.Bandwidth, remoteAddr)
 		return cfg, nil
 	}
-	s := &Server{conf: conf, log: conf.Logger}
+	var users []hashedUser
+	if len(conf.Users) > 0 {
+		users = make([]hashedUser, 0, len(conf.Users))
+		for u, p := range conf.Users {
+			users = append(users, hashedUser{
+				userHash: sha256.Sum256([]byte(u)),
+				passHash: sha256.Sum256([]byte(p)),
+			})
+		}
+	}
+	s := &Server{conf: conf, users: users, log: conf.Logger}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.h3 = &http3.Server{
 		Handler:    s,
@@ -176,11 +205,70 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.authenticate(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="masque"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+		s.log.Warn("proxy auth rejected", "remote", r.RemoteAddr)
+		return
+	}
 	if r.Proto == connectUDPProtocol {
 		s.serveUDP(w, r)
 		return
 	}
 	s.serveTCP(w, r)
+}
+
+const maxProxyAuthHeaderLen = 8192
+
+func (s *Server) authenticate(r *http.Request) bool {
+	if len(s.users) == 0 && s.conf.Auth == nil {
+		return true
+	}
+	vals := r.Header.Values("Proxy-Authorization")
+	if len(vals) != 1 {
+		return false
+	}
+	user, pass, ok := parseProxyBasicAuth(vals[0])
+	if !ok {
+		return false
+	}
+	if len(s.users) > 0 {
+		uh := sha256.Sum256([]byte(user))
+		ph := sha256.Sum256([]byte(pass))
+		var matched int
+		for i := range s.users {
+			uEq := subtle.ConstantTimeCompare(uh[:], s.users[i].userHash[:])
+			pEq := subtle.ConstantTimeCompare(ph[:], s.users[i].passHash[:])
+			matched |= uEq & pEq
+		}
+		if matched == 1 {
+			return true
+		}
+	}
+	if s.conf.Auth != nil {
+		return s.conf.Auth(user, pass)
+	}
+	return false
+}
+
+func parseProxyBasicAuth(header string) (user, pass string, ok bool) {
+	h := strings.TrimSpace(header)
+	if len(h) == 0 || len(h) > maxProxyAuthHeaderLen {
+		return "", "", false
+	}
+	sp := strings.IndexAny(h, " \t")
+	if sp <= 0 || !strings.EqualFold(h[:sp], "Basic") {
+		return "", "", false
+	}
+	token := strings.TrimSpace(h[sp+1:])
+	if token == "" {
+		return "", "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(token)
+	if err != nil {
+		return "", "", false
+	}
+	return strings.Cut(string(raw), ":")
 }
 
 // hijackStream commits a 200 response and takes over the raw stream. Call it

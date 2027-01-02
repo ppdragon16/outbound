@@ -154,10 +154,8 @@ func (c *Client) openFlow(ctx context.Context, raddr netip.AddrPort) (*udpFlow, 
 				Host:   c.authority,
 				Path:   udpPath(raddr.Addr().String(), int(raddr.Port())),
 			},
-			Host: c.authority,
-			Header: http.Header{
-				"capsule-protocol": []string{"?1"},
-			},
+			Host:   c.authority,
+			Header: c.connectUDPHeader,
 		}
 	})
 	if err != nil {
