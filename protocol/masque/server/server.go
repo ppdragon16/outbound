@@ -32,6 +32,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,9 +52,10 @@ const (
 	connectUDPProtocol = "connect-udp"
 	udpPathPrefix      = "/.well-known/masque/udp/"
 
-	defaultIdleTimeout    = 5 * time.Minute
-	dialTimeout           = 10 * time.Second
-	halfCloseDrainTimeout = 5 * time.Second
+	defaultIdleTimeout        = 5 * time.Minute
+	defaultMaxIncomingStreams = int64(4096)
+	dialTimeout               = 10 * time.Second
+	halfCloseDrainTimeout     = 5 * time.Second
 )
 
 // Config customizes the server.
@@ -94,7 +96,7 @@ type Config struct {
 	InitialPacketSize int
 	// MaxIncomingStreams caps how many concurrent streams (CONNECT and
 	// CONNECT-UDP flows) a client may have open on one connection. Zero
-	// keeps quic-go's default (100).
+	// defaults to 4096; negative values pass through to quic-go.
 	MaxIncomingStreams int64
 	// ConnContext, when set, is called with each accepted QUIC connection,
 	// mirroring http3.Server.ConnContext. Use it to tag request contexts with
@@ -114,6 +116,7 @@ type Server struct {
 	users []hashedUser
 	log   *slog.Logger
 	h3    *http3.Server
+	h12   *http.Server
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -126,6 +129,9 @@ func New(conf Config) (*Server, error) {
 	}
 	if conf.Logger == nil {
 		conf.Logger = slog.New(slog.DiscardHandler)
+	}
+	if conf.MaxIncomingStreams == 0 {
+		conf.MaxIncomingStreams = defaultMaxIncomingStreams
 	}
 	// Mirror the client's transport tuning: the relay carries whatever the
 	// peer sends, and the default cubic controller plus small windows cap a
@@ -181,6 +187,7 @@ func New(conf Config) (*Server, error) {
 		},
 		ConnContext: conf.ConnContext,
 	}
+	s.h12 = s.newTCPHTTPServer(conf)
 	return s, nil
 }
 
@@ -190,11 +197,12 @@ func (s *Server) Serve(pc net.PacketConn) error { return s.h3.Serve(pc) }
 // Close shuts the server down and unblocks every relay handler.
 func (s *Server) Close() error {
 	s.cancel()
-	return s.h3.Close()
+	return errors.Join(s.h3.Close(), s.h12.Close())
 }
 
 // ServeHTTP dispatches one request stream: plain CONNECT relays TCP,
-// extended CONNECT relays UDP datagrams.
+// extended CONNECT (HTTP/3, HTTP/2) and HTTP/1.1 Upgrade: connect-udp relay
+// UDP.
 //
 // The request stream is hijacked only after every check has passed and the
 // success status is committed: http3's HTTPStream() flushes, which commits a
@@ -202,7 +210,9 @@ func (s *Server) Close() error {
 // then a no-op - validating after hijacking would silently turn rejections
 // into successful CONNECTs.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodConnect {
+	isH1UpgradeUDP := r.Method == http.MethodGet && r.ProtoMajor == 1 && isUpgradeConnectUDP(r)
+	isConnect := r.Method == http.MethodConnect
+	if !isConnect && !isH1UpgradeUDP {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -212,8 +222,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("proxy auth rejected", "remote", r.RemoteAddr)
 		return
 	}
-	if r.Proto == connectUDPProtocol {
-		s.serveUDP(w, r)
+	if isH1UpgradeUDP || r.Proto == connectUDPProtocol || r.Header.Get(":protocol") == connectUDPProtocol {
+		s.serveUDP(w, r, isH1UpgradeUDP)
 		return
 	}
 	s.serveTCP(w, r)
@@ -308,6 +318,22 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer up.Close()
 
+	if _, isH3 := w.(http3.HTTPStreamer); isH3 {
+		s.serveTCPH3(w, up)
+		return
+	}
+	if r.ProtoMajor == 1 {
+		s.serveTCPH1(w, up)
+		return
+	}
+	if r.ProtoMajor == 2 {
+		s.serveTCPH2(w, r, up)
+		return
+	}
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+func (s *Server) serveTCPH3(w http.ResponseWriter, up net.Conn) {
 	str, ok := hijackStream(w)
 	if !ok {
 		return
@@ -367,12 +393,14 @@ func (s *Server) serveTCP(w http.ResponseWriter, r *http.Request) {
 	str.CancelRead(0)
 }
 
-// serveUDP relays an extended CONNECT-UDP flow as datagrams to one target.
-func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
-	target, err := parseUDPPath(r.URL.Path)
+// serveUDP relays an extended CONNECT-UDP or HTTP/1.1 Upgrade: connect-udp
+// flow to one UDP target.
+func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request, isH1Upgrade bool) {
+	escapedPath := r.URL.EscapedPath()
+	target, err := parseUDPPath(escapedPath)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		s.log.Warn("udp path rejected", "path", r.URL.Path, "err", err)
+		s.log.Warn("udp path rejected", "path", escapedPath, "err", err)
 		return
 	}
 	addr, err := parseTarget("udp", target, s.conf.AllowTarget)
@@ -393,6 +421,44 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer up.Close()
 
+	if _, isH3 := w.(http3.HTTPStreamer); isH3 {
+		s.serveUDPH3(w, r, up)
+		return
+	}
+	if isH1Upgrade {
+		s.serveUDPH1(w, r, up)
+		return
+	}
+	if r.ProtoMajor == 2 {
+		s.serveUDPH2(w, r, up)
+		return
+	}
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+func inspectH3DatagramSupport(w http.ResponseWriter) (disabled bool, watch <-chan struct{}, conn http3.Connection) {
+	hj, ok := w.(http3.Hijacker)
+	if !ok {
+		return false, nil, nil
+	}
+	conn = hj.Connection()
+	if conn == nil {
+		return false, nil, nil
+	}
+	select {
+	case <-conn.ReceivedSettings():
+		if st := conn.Settings(); st != nil && !st.EnableDatagrams {
+			return true, nil, conn
+		}
+		return false, nil, conn
+	default:
+		return false, conn.ReceivedSettings(), conn
+	}
+}
+
+func (s *Server) serveUDPH3(w http.ResponseWriter, r *http.Request, up net.Conn) {
+	dgramDisabled, watch, h3Conn := inspectH3DatagramSupport(w)
+
 	w.Header().Set("Capsule-Protocol", "?1")
 	str, ok := hijackStream(w)
 	if !ok {
@@ -407,14 +473,24 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 		_ = up.SetReadDeadline(time.Now())
 	})
 	defer stopWake()
-	// When the relay is done, finish the stream in both directions. Without
-	// this a client that only resets its send side would leave the stream
-	// open here for good, permanently occupying a slot in
-	// MaxIncomingStreams until the whole QUIC connection goes away.
+
+	var capQ *capsuleWriteQueue
+	var wg sync.WaitGroup
+	// When the relay is done, finish the stream in both directions. Wait for
+	// any queued Capsule batch to flush cleanly (cancelling write only if a
+	// slow client stalls past capsuleCloseGrace) and wait for reader goroutines
+	// so slots in MaxIncomingStreams and goroutines are always reclaimed.
 	defer func() {
+		cancel()
 		str.CancelRead(0)
+		_ = up.Close()
+		if capQ != nil {
+			capQ.Close(func() { str.CancelWrite(0) })
+		}
 		_ = str.Close()
+		wg.Wait()
 	}()
+
 	// ReceiveDatagram hands out pooled buffers; return them after copying the
 	// payload to the target, so the datagram path stays allocation-free.
 	release := func([]byte) {}
@@ -426,37 +502,51 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 	lastActive.Store(time.Now().UnixNano())
 	capsuleEnabled := capsuleProtocolEnabled(r.Header.Values("Capsule-Protocol"))
 	var datagramsDisabled atomic.Bool
+	datagramsDisabled.Store(dgramDisabled)
+
+	enqueueCapsule := func(payload []byte) error {
+		if capQ == nil {
+			capQ = newCapsuleWriteQueue(str, nil, cancel)
+		}
+		return capQ.Enqueue(payload)
+	}
 
 	// Client -> target: HTTP datagrams carry a context id (0) prefix.
-	go func() {
-		for {
-			buf, err := str.ReceiveDatagram(ctx)
-			if err != nil {
-				if masque.IsDatagramDisabledErr(err) {
-					datagramsDisabled.Store(true)
+	if !dgramDisabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				buf, err := str.ReceiveDatagram(ctx)
+				if err != nil {
+					if masque.IsDatagramDisabledErr(err) {
+						datagramsDisabled.Store(true)
+						return
+					}
+					cancel()
 					return
 				}
-				cancel()
-				return
-			}
-			contextID, consumed, err := quicvarint.Parse(buf)
-			if err != nil || contextID != 0 {
-				// Unknown context: RFC 9298 says drop, not fail.
+				contextID, consumed, err := quicvarint.Parse(buf)
+				if err != nil || contextID != 0 {
+					// Unknown context: RFC 9298 says drop, not fail.
+					release(buf)
+					continue
+				}
+				_, werr := up.Write(buf[consumed:])
 				release(buf)
-				continue
+				if werr != nil {
+					cancel()
+					return
+				}
+				lastActive.Store(time.Now().UnixNano())
 			}
-			_, werr := up.Write(buf[consumed:])
-			release(buf)
-			if werr != nil {
-				cancel()
-				return
-			}
-			lastActive.Store(time.Now().UnixNano())
-		}
-	}()
+		}()
+	}
 
 	// Client -> target: RFC 9297 DATAGRAM capsules on the CONNECT-UDP stream.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			rawBuf, payload, err := masque.ReadDatagramCapsule(str)
 			if err != nil {
@@ -494,9 +584,19 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 		if n > 0 {
 			now = time.Now()
 			lastActive.Store(now.UnixNano())
+			if watch != nil {
+				select {
+				case <-watch:
+					watch = nil
+					if st := h3Conn.Settings(); st != nil && !st.EnableDatagrams {
+						datagramsDisabled.Store(true)
+					}
+				default:
+				}
+			}
 			if datagramsDisabled.Load() {
 				if capsuleEnabled {
-					if err := masque.WriteDatagramCapsule(str, buf[1:1+n]); err != nil {
+					if err := enqueueCapsule(buf[1 : 1+n]); err != nil {
 						return
 					}
 				}
@@ -507,12 +607,12 @@ func (s *Server) serveUDP(w http.ResponseWriter, r *http.Request) {
 					if !capsuleEnabled {
 						return
 					}
-					if werr := masque.WriteDatagramCapsule(str, buf[1:1+n]); werr != nil {
+					if werr := enqueueCapsule(buf[1 : 1+n]); werr != nil {
 						return
 					}
 				} else if errors.As(err, &tooLarge) {
 					if capsuleEnabled {
-						if werr := masque.WriteDatagramCapsule(str, buf[1:1+n]); werr != nil {
+						if werr := enqueueCapsule(buf[1 : 1+n]); werr != nil {
 							return
 						}
 					}
@@ -580,8 +680,11 @@ func parseTarget(network, addr string, allow func(string, netip.AddrPort) error)
 	if err != nil {
 		return "", fmt.Errorf("target needs host:port: %w", err)
 	}
+	if host == "" {
+		return "", errors.New("empty target host")
+	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
+	if err != nil || port == 0 {
 		return "", fmt.Errorf("invalid port %q", portStr)
 	}
 	ap := netip.AddrPort{}
@@ -596,28 +699,31 @@ func parseTarget(network, addr string, allow func(string, netip.AddrPort) error)
 	return net.JoinHostPort(host, portStr), nil
 }
 
-// parseUDPPath decodes the RFC 9298 CONNECT-UDP path the client builds:
-// /well-known/masque/udp/{percent-escaped host}/{port}/. The host keeps its
-// colons escaped as %3A by the client, so it is unescaped here.
-func parseUDPPath(path string) (string, error) {
-	rest, ok := strings.CutPrefix(path, udpPathPrefix)
+// parseUDPPath decodes the RFC 9298 CONNECT-UDP path from EscapedPath:
+// /.well-known/masque/udp/{percent-escaped host}/{port}/. Parsing the escaped
+// path guarantees percent-encoded slashes cannot confuse segment splitting.
+func parseUDPPath(escapedPath string) (string, error) {
+	rest, ok := strings.CutPrefix(escapedPath, udpPathPrefix)
 	if !ok {
 		return "", errors.New("malformed CONNECT-UDP path")
 	}
 	rest = strings.TrimSuffix(rest, "/")
-	sep := strings.LastIndex(rest, "/")
-	if sep <= 0 || sep == len(rest)-1 {
+	hostEscaped, portStr, ok := strings.Cut(rest, "/")
+	if !ok || hostEscaped == "" || portStr == "" || strings.Contains(portStr, "/") {
 		return "", errors.New("malformed CONNECT-UDP path")
 	}
-	host, err := url.PathUnescape(rest[:sep])
+	host, err := url.PathUnescape(hostEscaped)
 	if err != nil {
 		return "", fmt.Errorf("unescape host: %w", err)
 	}
-	port := rest[sep+1:]
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return "", fmt.Errorf("invalid port %q", port)
+	if host == "" || strings.ContainsAny(host, "/\\[] \t\r\n") {
+		return "", errors.New("invalid CONNECT-UDP host")
 	}
-	return net.JoinHostPort(host, port), nil
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return "", fmt.Errorf("invalid port %q", portStr)
+	}
+	return net.JoinHostPort(host, portStr), nil
 }
 
 type onlyWriter struct{ io.Writer }

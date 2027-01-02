@@ -21,13 +21,14 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", ":443", "UDP listen address")
+	listen := flag.String("listen", ":443", "listen address (UDP for HTTP/3, and TCP when -tcp is enabled)")
+	tcpFallback := flag.Bool("tcp", false, "also listen on TCP at -listen for HTTP/2 and HTTP/1.1 MASQUE fallback (TLS)")
 	certFile := flag.String("cert", "", "TLS certificate (PEM)")
 	keyFile := flag.String("key", "", "TLS private key (PEM)")
 	idle := flag.Duration("idle-timeout", 5*time.Minute, "UDP flow idle timeout")
 	mtu := flag.Int("mtu", 0, "QUIC Initial packet size (path MTU budget); 0 = safe default 1280, 1452 for 1500-MTU paths")
 	cc := flag.String("congestion-control", "", `relay send-direction congestion control: "bbrv3" (default) or "bbr" (BBRv1)`)
-	maxStreams := flag.Int64("max-incoming-streams", 1000, `concurrent streams (LAN connections) a client may have open on one QUIC connection; quic-go's default of 100 is easily exhausted by a household's worth of concurrent connections, which stalls the client's dials`)
+	maxStreams := flag.Int64("max-incoming-streams", 4096, `concurrent streams (LAN connections) a client may have open on one connection; quic-go's default of 100 is easily exhausted by a household's worth of concurrent connections, which stalls the client's dials`)
 	bandwidth := flag.Uint64("bandwidth", 100, "Brutal target rate in Mbps (only used with -congestion-control brutal)")
 	allowTargets := flag.String("allow-targets", "", "comma-separated CIDRs of relayable targets; empty allows all (open relay!)")
 	users := map[string]string{}
@@ -83,8 +84,8 @@ func main() {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	log.Printf("masque-server: listen=%s mtu=%d congestion-control=%q bandwidth=%dMbps max-incoming-streams=%d auth-users=%d allow-targets=%v",
-		*listen, *mtu, *cc, *bandwidth, *maxStreams, len(users), *allowTargets != "")
+	log.Printf("masque-server: listen=%s tcp=%v mtu=%d congestion-control=%q bandwidth=%dMbps max-incoming-streams=%d auth-users=%d allow-targets=%v",
+		*listen, *tcpFallback, *mtu, *cc, *bandwidth, *maxStreams, len(users), *allowTargets != "")
 
 	srv, err := server.New(server.Config{
 		Certificate:        utls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey},
@@ -104,8 +105,24 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen %s: %v", *listen, err)
 	}
-	logger.Info("masque-server listening", "addr", pc.LocalAddr().String())
-	if err := srv.Serve(pc); err != nil {
+	if !*tcpFallback {
+		logger.Info("masque-server listening", "addr", pc.LocalAddr().String(), "proto", "h3")
+		if err := srv.Serve(pc); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		_ = pc.Close()
+		log.Fatalf("listen tcp %s: %v", *listen, err)
+	}
+	logger.Info("masque-server listening", "udp", pc.LocalAddr().String(), "tcp", ln.Addr().String(), "proto", "h3+h2+h1")
+	errCh := make(chan error, 2)
+	go func() { errCh <- srv.Serve(pc) }()
+	go func() { errCh <- srv.ServeTCP(ln) }()
+	if err := <-errCh; err != nil {
+		_ = srv.Close()
 		log.Fatal(err)
 	}
 }
