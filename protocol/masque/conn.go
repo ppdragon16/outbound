@@ -43,6 +43,11 @@ type tcpConn struct {
 	releaseSlotOnce   sync.Once
 }
 
+type connectReadError struct{ err error }
+
+func (e *connectReadError) Error() string { return "masque: read CONNECT response: " + e.err.Error() }
+func (e *connectReadError) Unwrap() error { return e.err }
+
 // awaitConnectResponse validates the proxy's CONNECT response before any
 // tunneled data is returned. A dial may be optimistic, in which case the
 // response is still in flight when DialContext returns and the status is only
@@ -53,7 +58,19 @@ func (c *tcpConn) awaitConnectResponse() error {
 		return nil
 	}
 	c.respOnce.Do(func() {
-		rsp, err := c.RequestStream.ReadResponse()
+		var statusCode int
+		var status string
+		var err error
+		if sr, ok := c.RequestStream.(connectStatusReader); ok {
+			statusCode, status, err = sr.ReadConnectStatus()
+		} else {
+			var rsp *http.Response
+			rsp, err = c.RequestStream.ReadResponse()
+			if err == nil {
+				statusCode = rsp.StatusCode
+				status = rsp.Status
+			}
+		}
 		if err != nil {
 			// A proxy that refuses the early data kills the connection; turn
 			// 0-RTT off so the caller's next dial is a plain one instead of
@@ -61,11 +78,11 @@ func (c *tcpConn) awaitConnectResponse() error {
 			if c.cli != nil {
 				c.cli.abandonEarlyData(c.slot, err)
 			}
-			c.respErr = fmt.Errorf("masque: read CONNECT response: %w", err)
+			c.respErr = &connectReadError{err: err}
 			return
 		}
-		if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
-			c.respErr = fmt.Errorf("masque: CONNECT rejected: %s", rsp.Status)
+		if statusCode < 200 || statusCode > 299 {
+			c.respErr = fmt.Errorf("masque: CONNECT rejected: %s", status)
 		}
 	})
 	return c.respErr

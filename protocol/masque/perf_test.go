@@ -1146,3 +1146,220 @@ func TestReadDatagramCapsuleScratchZeroAllocs(t *testing.T) {
 		t.Fatalf("ReadDatagramCapsuleScratch allocs = %v, want 0", allocs)
 	}
 }
+
+type fakeStatusStream struct {
+	http3.RequestStream
+	called     atomic.Bool
+	statusCode int
+	status     string
+	err        error
+}
+
+func (f *fakeStatusStream) ReadConnectStatus() (int, string, error) {
+	f.called.Store(true)
+	return f.statusCode, f.status, f.err
+}
+
+func (f *fakeStatusStream) ReadResponse() (*http.Response, error) {
+	panic("unexpected ReadResponse call when ReadConnectStatus is available")
+}
+
+func TestTCPConnAwaitConnectResponseUsesFastPath(t *testing.T) {
+	t.Run("200_OK", func(t *testing.T) {
+		fs := &fakeStatusStream{statusCode: http.StatusOK, status: "200 OK"}
+		tc := &tcpConn{RequestStream: fs}
+		if err := tc.awaitConnectResponse(); err != nil {
+			t.Fatalf("awaitConnectResponse: %v", err)
+		}
+		if !fs.called.Load() {
+			t.Fatal("expected ReadConnectStatus to be called")
+		}
+	})
+
+	t.Run("403_rejected", func(t *testing.T) {
+		fs := &fakeStatusStream{statusCode: http.StatusForbidden, status: "403 Forbidden"}
+		tc := &tcpConn{RequestStream: fs}
+		err := tc.awaitConnectResponse()
+		if err == nil || err.Error() != "masque: CONNECT rejected: 403 Forbidden" {
+			t.Fatalf("err = %v, want CONNECT rejected: 403 Forbidden", err)
+		}
+	})
+
+	t.Run("error_wraps_and_abandons_0rtt", func(t *testing.T) {
+		c, err := NewClient("127.0.0.1:443", "masque.test", true, WithZeroRTT())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		slot := &h3ConnSlot{}
+		c.active = slot
+		fs := &fakeStatusStream{err: quic.Err0RTTRejected}
+		tc := &tcpConn{RequestStream: fs, cli: c, slot: slot}
+		got := tc.awaitConnectResponse()
+		if !errors.Is(got, quic.Err0RTTRejected) {
+			t.Fatalf("err = %v, want wrap of quic.Err0RTTRejected", got)
+		}
+		if got.Error() != "masque: read CONNECT response: "+quic.Err0RTTRejected.Error() {
+			t.Fatalf("err string = %q", got.Error())
+		}
+		c.mu.Lock()
+		stillZeroRTT := c.zeroRTT
+		c.mu.Unlock()
+		if stillZeroRTT {
+			t.Fatal("expected 0-RTT disabled after Err0RTTRejected")
+		}
+	})
+}
+
+func TestMasqueTCPDialAndUDPShareH3Conn(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect && r.Proto == connectUDPProtocol {
+			w.Header().Set("Capsule-Protocol", "?1")
+			w.WriteHeader(http.StatusOK)
+			str := w.(http3.HTTPStreamer).HTTPStream()
+			pkt, err := str.ReceiveDatagram(r.Context())
+			if err != nil {
+				return
+			}
+			_ = str.SendDatagram(pkt)
+			return
+		}
+		if r.Method == http.MethodConnect {
+			w.Header().Set("Server", "masque-test")
+			w.WriteHeader(http.StatusOK)
+			str := w.(http3.HTTPStreamer).HTTPStream()
+			_, _ = io.Copy(str, str)
+			_ = str.Close()
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
+	srv := &http3.Server{
+		Handler:         handler,
+		TLSConfig:       &utls.Config{Certificates: []utls.Certificate{selfSignedCert(t)}},
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(udpConn)
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = udpConn.Close()
+	})
+
+	for _, strict := range []bool{false, true} {
+		name := "optimistic"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			var opts []Option
+			if strict {
+				opts = append(opts, WithStrictConnect())
+			}
+			c, err := NewClient(udpConn.LocalAddr().String(), "masque.test", true, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			conn, err := c.DialContext(ctx, "tcp", "example.com:443")
+			if err != nil {
+				t.Fatalf("DialContext: %v", err)
+			}
+			if _, err := conn.Write([]byte("echo-tcp")); err != nil {
+				_ = conn.Close()
+				t.Fatalf("Write: %v", err)
+			}
+			buf := make([]byte, 32)
+			n, err := io.ReadFull(conn, buf[:len("echo-tcp")])
+			_ = conn.Close()
+			if err != nil || string(buf[:n]) != "echo-tcp" {
+				t.Fatalf("TCP echo got %q, err=%v", string(buf[:n]), err)
+			}
+
+			// Verify CONNECT-UDP datagrams still work on the same H3 connection.
+			pc, err := c.ListenPacket(ctx)
+			if err != nil {
+				t.Fatalf("ListenPacket: %v", err)
+			}
+			defer pc.Close()
+			target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.55:53"))
+			if _, err := pc.WriteTo([]byte("echo-udp"), target); err != nil {
+				t.Fatalf("UDP WriteTo: %v", err)
+			}
+			_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+			n, _, err = pc.ReadFrom(buf)
+			if err != nil || string(buf[:n]) != "echo-udp" {
+				t.Fatalf("UDP echo got %q, err=%v", string(buf[:n]), err)
+			}
+		})
+	}
+}
+
+func BenchmarkMasqueTCPDialAndRead(b *testing.B) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Server", "masque-bench")
+		w.Header().Set("Date", "Sat, 02 Jan 2027 15:00:00 GMT")
+		w.WriteHeader(http.StatusOK)
+		str := w.(http3.HTTPStreamer).HTTPStream()
+		_, _ = str.Write([]byte("ok"))
+		_ = str.Close()
+		str.CancelRead(0)
+	})
+	cert := selfSignedCert(b)
+	srv := &http3.Server{
+		Handler:         handler,
+		TLSConfig:       &utls.Config{Certificates: []utls.Certificate{cert}},
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true, MaxIncomingStreams: 1024},
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		b.Fatal(err)
+	}
+	go srv.Serve(udpConn)
+	b.Cleanup(func() {
+		_ = srv.Close()
+		_ = udpConn.Close()
+	})
+
+	c, err := NewClient(udpConn.LocalAddr().String(), "masque.test", true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+
+	// Warm up the H3 connection.
+	warm, err := c.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		b.Fatal(err)
+	}
+	var buf [16]byte
+	_, _ = io.ReadFull(warm, buf[:2])
+	_ = warm.Close()
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		conn, err := c.DialContext(ctx, "tcp", "example.com:443")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, buf[:2]); err != nil {
+			_ = conn.Close()
+			b.Fatal(err)
+		}
+		_ = conn.Close()
+	}
+}

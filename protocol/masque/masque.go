@@ -54,6 +54,19 @@ type tryRequestStreamOpener interface {
 	TryOpenRequestStream() (http3.RequestStream, error)
 }
 
+type noDatagramStreamOpener interface {
+	OpenRequestStreamNoDatagrams(context.Context) (http3.RequestStream, error)
+	TryOpenRequestStreamNoDatagrams() (http3.RequestStream, error)
+}
+
+type connectRequestSender interface {
+	SendConnectRequest(authority string, header http.Header) error
+}
+
+type connectStatusReader interface {
+	ReadConnectStatus() (statusCode int, status string, err error)
+}
+
 type dialOffer struct {
 	done           chan struct{}
 	err            error
@@ -694,6 +707,10 @@ func (c *Client) releaseSlot(slot *h3ConnSlot) {
 // once when the connection died concurrently. On success the caller owns a
 // reference on the returned slot and must call releaseSlot when done.
 func (c *Client) openRequestStream(ctx context.Context) (http3.RequestStream, *h3ConnSlot, error) {
+	return c.openRequestStreamMode(ctx, true)
+}
+
+func (c *Client) openRequestStreamMode(ctx context.Context, withDatagrams bool) (http3.RequestStream, *h3ConnSlot, error) {
 	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -704,6 +721,16 @@ func (c *Client) openRequestStream(ctx context.Context) (http3.RequestStream, *h
 			return nil, nil, err
 		}
 		var str http3.RequestStream
+		if !withDatagrams {
+			if nd, ok := any(slot.h3conn).(noDatagramStreamOpener); ok {
+				if slot.activeRefs() > 1 {
+					str, err = nd.TryOpenRequestStreamNoDatagrams()
+				} else {
+					str, err = nd.OpenRequestStreamNoDatagrams(ctx)
+				}
+				goto opened
+			}
+		}
 		if slot.activeRefs() > 1 {
 			if opener, ok := any(slot.h3conn).(tryRequestStreamOpener); ok {
 				str, err = opener.TryOpenRequestStream()
@@ -720,6 +747,7 @@ func (c *Client) openRequestStream(ctx context.Context) (http3.RequestStream, *h
 		} else {
 			str, err = slot.h3conn.OpenRequestStream(ctx)
 		}
+	opened:
 		if err == nil {
 			return str, slot, nil
 		}
@@ -834,18 +862,92 @@ func (c *Client) abandonEarlyData(slot *h3ConnSlot, err error) bool {
 	return wasZeroRTT
 }
 
+func (c *Client) openConnectStatusStream(ctx context.Context, address string) (http3.RequestStream, int, string, *h3ConnSlot, error) {
+	for attempt := 0; ; attempt++ {
+		str, statusCode, status, slot, err := c.tryConnectStatusStream(ctx, address)
+		if err == nil {
+			return str, statusCode, status, slot, nil
+		}
+		if attempt == 0 && c.abandonEarlyData(slot, err) {
+			c.releaseSlot(slot)
+			continue
+		}
+		c.releaseSlot(slot)
+		return nil, 0, "", nil, err
+	}
+}
+
+func (c *Client) sendTCPConnectHeader(str http3.RequestStream, address string) error {
+	if sender, ok := str.(connectRequestSender); ok {
+		return sender.SendConnectRequest(address, c.connectHeader)
+	}
+	return str.SendRequestHeader(&http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: address},
+		Host:   address,
+		Header: c.connectHeader,
+	})
+}
+
+func (c *Client) tryConnectStatusStream(ctx context.Context, address string) (http3.RequestStream, int, string, *h3ConnSlot, error) {
+	str, slot, err := c.openRequestStreamMode(ctx, false)
+	if err != nil {
+		return nil, 0, "", nil, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = str.SetDeadline(dl)
+	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			str.CancelRead(0)
+			str.CancelWrite(0)
+		})
+	}
+	if err := c.sendTCPConnectHeader(str, address); err != nil {
+		if stopCancel != nil {
+			stopCancel()
+		}
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		if ctx.Err() != nil {
+			return nil, 0, "", slot, ctx.Err()
+		}
+		return nil, 0, "", slot, fmt.Errorf("masque: send CONNECT: %w", err)
+	}
+	var statusCode int
+	var status string
+	if sr, ok := str.(connectStatusReader); ok {
+		statusCode, status, err = sr.ReadConnectStatus()
+	} else {
+		var rsp *http.Response
+		rsp, err = str.ReadResponse()
+		if err == nil {
+			statusCode = rsp.StatusCode
+			status = rsp.Status
+		}
+	}
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		return nil, 0, "", slot, ctxErr
+	}
+	if err != nil {
+		str.CancelRead(0)
+		str.CancelWrite(0)
+		return nil, 0, "", slot, &connectReadError{err: err}
+	}
+	_ = str.SetDeadline(time.Time{})
+	return str, statusCode, status, slot, nil
+}
+
 // DialContext opens a TCP tunnel via a plain HTTP/3 CONNECT to address.
 func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if network != "tcp" {
 		return nil, fmt.Errorf("masque: unsupported network %q, only tcp", network)
-	}
-	req := func() *http.Request {
-		return &http.Request{
-			Method: http.MethodConnect,
-			URL:    &url.URL{Host: address},
-			Host:   address,
-			Header: c.connectHeader,
-		}
 	}
 	// Optimistic dial: send the CONNECT and return without waiting for the
 	// response, which the proxy only sends after it has dialed the target.
@@ -853,16 +955,21 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	// turns 0-RTT off if the proxy rejected the early data.
 	if !c.strictConnect {
 		for attempt := 0; ; attempt++ {
-			str, slot, err := c.openRequestStream(ctx)
+			str, slot, err := c.openRequestStreamMode(ctx, false)
 			if err != nil {
 				return nil, err
 			}
-			stop := context.AfterFunc(ctx, func() {
-				str.CancelRead(0)
-				str.CancelWrite(0)
-			})
-			err = str.SendRequestHeader(req())
-			stop()
+			var stop func() bool
+			if ctx.Done() != nil {
+				stop = context.AfterFunc(ctx, func() {
+					str.CancelRead(0)
+					str.CancelWrite(0)
+				})
+			}
+			err = c.sendTCPConnectHeader(str, address)
+			if stop != nil {
+				stop()
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				str.CancelRead(0)
 				str.CancelWrite(0)
@@ -888,15 +995,15 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 			}, nil
 		}
 	}
-	str, rsp, slot, err := c.openConnectStream(ctx, "CONNECT", req)
+	str, statusCode, status, slot, err := c.openConnectStatusStream(ctx, address)
 	if err != nil {
 		return nil, err
 	}
-	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+	if statusCode < 200 || statusCode > 299 {
 		str.CancelRead(0)
 		str.CancelWrite(0)
 		c.releaseSlot(slot)
-		return nil, fmt.Errorf("masque: CONNECT rejected: %s", rsp.Status)
+		return nil, fmt.Errorf("masque: CONNECT rejected: %s", status)
 	}
 	return &tcpConn{
 		RequestStream:     str,
