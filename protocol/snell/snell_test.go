@@ -3,6 +3,7 @@ package snell
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
 	"crypto/cipher"
 	cryptorand "crypto/rand"
 	"encoding/binary"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
+	"golang.org/x/crypto/argon2"
 )
 
 type fakeNetDialer struct {
@@ -3974,4 +3976,136 @@ func TestReuseColdDialWarmEdgeCases(t *testing.T) {
 			t.Fatalf("after Disconnect during cold dial got entries=%d warming=%v, want 0 false", entries, warming)
 		}
 	})
+}
+
+func TestArgon2id3x8MatchesXCrypto(t *testing.T) {
+	salt16 := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	cases := []struct {
+		name string
+		psk  []byte
+		salt []byte
+	}{
+		{"empty_psk", nil, salt16},
+		{"1b_psk", []byte("a"), salt16},
+		{"12b_psk", []byte("0123456789ab"), salt16},
+		{"16b_psk", []byte("0123456789abcdef"), salt16},
+		{"32b_psk", bytes.Repeat([]byte("k"), 32), salt16},
+		{"64b_psk", bytes.Repeat([]byte("z"), 64), salt16},
+		{"255b_psk", bytes.Repeat([]byte{0xa5}, 255), salt16},
+		{"500b_psk_fallback", bytes.Repeat([]byte{0x5a}, 500), salt16},
+		{"short_salt", []byte("test-psk-123456"), []byte{1, 2, 3, 4}},
+		{"empty_salt", []byte("test-psk-123456"), nil},
+		{"long_salt_fallback", bytes.Repeat([]byte("p"), 200), bytes.Repeat([]byte("s"), 400)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := argon2id3x8(tc.psk, tc.salt)
+			want := argon2.IDKey(tc.psk, tc.salt, 3, 8, 1, 32)[:16]
+			if !bytes.Equal(got[:], want) {
+				t.Fatalf("mismatch for %s: got %x, want %x", tc.name, got, want)
+			}
+		})
+	}
+
+	// Random PSK/salt pairs including varied lengths.
+	for i := range 64 {
+		psk := make([]byte, (i*17)%300)
+		salt := make([]byte, (i*7)%32)
+		if _, err := cryptorand.Read(psk); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cryptorand.Read(salt); err != nil {
+			t.Fatal(err)
+		}
+		got := argon2id3x8(psk, salt)
+		want := argon2.IDKey(psk, salt, 3, 8, 1, 32)[:16]
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("random case %d (psk=%d, salt=%d): got %x, want %x", i, len(psk), len(salt), got, want)
+		}
+	}
+
+	// Concurrent pool isolation check under -race.
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			psk := bytes.Repeat([]byte{byte(id + 1)}, 16+id)
+			var salt [16]byte
+			for j := range 20 {
+				salt[0] = byte(id)
+				salt[1] = byte(j)
+				got := argon2id3x8(psk, salt[:])
+				want := argon2.IDKey(psk, salt[:], 3, 8, 1, 32)[:16]
+				if !bytes.Equal(got[:], want) {
+					t.Errorf("goroutine %d iter %d mismatch: got %x, want %x", id, j, got, want)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestArgon2id3x8ZeroAllocs(t *testing.T) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	// Warm the pool.
+	_ = argon2id3x8(psk, salt)
+	allocs := testing.AllocsPerRun(200, func() {
+		_ = argon2id3x8(psk, salt)
+	})
+	if allocs != 0 {
+		t.Fatalf("argon2id3x8 allocs/op = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkArgon2id3x8(b *testing.B) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = argon2id3x8(psk, salt)
+	}
+}
+
+func BenchmarkArgon2idXCrypto(b *testing.B) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = argon2.IDKey(psk, salt, 3, 8, 1, 32)
+	}
+}
+
+func BenchmarkDeriveAEAD(b *testing.B) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := deriveAEAD(psk, salt); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDeriveAEADStd(b *testing.B) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b.ReportAllocs()
+	for b.Loop() {
+		key := argon2.IDKey(psk, salt, 3, 8, 1, 32)[:16]
+		blk, err := newAESGCMForBench(key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = blk
+	}
+}
+
+func newAESGCMForBench(key []byte) (cipher.AEAD, error) {
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(blk)
 }

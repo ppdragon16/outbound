@@ -11,7 +11,6 @@ import (
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
-	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -194,8 +193,8 @@ func readFullResumable(r io.Reader, dst []byte, progress *int, allowCleanEOF boo
 }
 
 func deriveAEAD(psk, salt []byte) (cipher.AEAD, error) {
-	key := argon2.IDKey(psk, salt, 3, 8, 1, 32)[:16]
-	blk, err := aes.NewCipher(key)
+	key := argon2id3x8(psk, salt)
+	blk, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, err
 	}
