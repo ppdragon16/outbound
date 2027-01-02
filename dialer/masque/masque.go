@@ -1,6 +1,8 @@
 package masque
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -74,6 +76,10 @@ func NewMasque(link string) (dialer.Dialer, *dialer.Property, error) {
 func parseMasqueURL(link string) (*Masque, error) {
 	u, err := url.Parse(link)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return nil, fmt.Errorf("masque: invalid link: %w", ue.Err)
+		}
 		return nil, err
 	}
 	if u.Hostname() == "" {
@@ -98,6 +104,9 @@ func parseMasqueURL(link string) (*Masque, error) {
 	var username, password string
 	if u.User != nil {
 		username = u.User.Username()
+		if strings.Contains(username, ":") {
+			return nil, dialer.InvalidParameterErr
+		}
 		password, _ = u.User.Password()
 	}
 	return &Masque{

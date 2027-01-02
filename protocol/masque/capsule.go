@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/daeuniverse/outbound/common/iout"
 	"github.com/daeuniverse/outbound/pool"
@@ -16,52 +17,77 @@ const (
 	// maxCapsuleLength bounds a single capsule payload read to prevent
 	// unbounded allocations from malformed peers.
 	maxCapsuleLength uint64 = 1 << 20
-	// maxCapsuleBatchSize coalesces small outbound capsules into one write
+	// MaxCapsuleBatchSize coalesces small outbound capsules into one write
 	// matching outbound/pool's 64 KiB class.
-	maxCapsuleBatchSize = 64 << 10
-	// maxUDPPayloadSize is the maximum UDP datagram payload size.
-	maxUDPPayloadSize = 65535
+	MaxCapsuleBatchSize = 64 << 10
+	// MaxUDPPayloadSize is the maximum UDP datagram payload size.
+	MaxUDPPayloadSize = 65535
+
+	maxCapsuleBatchSize = MaxCapsuleBatchSize
+	maxUDPPayloadSize   = MaxUDPPayloadSize
 )
 
-// readCapsuleVarint reads one QUIC variable-length integer from r using a
-// stack-allocated buffer so idle CONNECT-UDP flows never retain a 4 KiB
-// bufio.Reader.
-func readCapsuleVarint(r io.Reader) (uint64, error) {
-	var first [1]byte
-	if _, err := io.ReadFull(r, first[:]); err != nil {
+// CapsuleProtocolEnabled checks whether any Capsule-Protocol header carries
+// an RFC 8941 structured boolean true value (?1), ignoring parameters such as
+// "; foo=?1".
+func CapsuleProtocolEnabled(vals []string) bool {
+	for _, v := range vals {
+		item, _, _ := strings.Cut(v, ";")
+		if strings.TrimSpace(item) == "?1" {
+			return true
+		}
+	}
+	return false
+}
+
+// readCapsuleVarint reads one QUIC variable-length integer from r using the
+// caller-supplied scratch array so idle CONNECT-UDP flows never retain a 4 KiB
+// bufio.Reader and active flows do not heap-allocate per varint.
+func readCapsuleVarint(r io.Reader, scratch *[8]byte) (uint64, error) {
+	if _, err := io.ReadFull(r, scratch[:1]); err != nil {
 		return 0, err
 	}
-	length := 1 << (first[0] >> 6)
-	v := uint64(first[0] & 0x3f)
+	length := 1 << (scratch[0] >> 6)
+	v := uint64(scratch[0] & 0x3f)
 	if length == 1 {
 		return v, nil
 	}
-	var rest [7]byte
-	if _, err := io.ReadFull(r, rest[:length-1]); err != nil {
+	if _, err := io.ReadFull(r, scratch[1:length]); err != nil {
 		if errors.Is(err, io.EOF) {
 			return 0, io.ErrUnexpectedEOF
 		}
 		return 0, err
 	}
-	for i := 0; i < length-1; i++ {
-		v = (v << 8) | uint64(rest[i])
+	for i := 1; i < length; i++ {
+		v = (v << 8) | uint64(scratch[i])
 	}
 	return v, nil
 }
 
 // ReadDatagramCapsule reads the next RFC 9297 DATAGRAM capsule with RFC 9298
 // context ID 0 from r. Unknown capsule types, non-zero context IDs, empty
-// payloads, and payloads exceeding maxUDPPayloadSize are skipped cleanly.
+// payloads, and payloads exceeding MaxUDPPayloadSize are skipped cleanly.
 //
 // On a nil error, the caller owns rawBuf and must return it via
 // pool.PutBuffer(rawBuf) after copying or consuming payload.
 func ReadDatagramCapsule(r io.Reader) (rawBuf []byte, payload []byte, err error) {
+	return ReadDatagramCapsuleScratch(r, nil)
+}
+
+// ReadDatagramCapsuleScratch behaves like ReadDatagramCapsule but reuses the
+// caller-provided scratch array for capsule header varint decoding to avoid
+// per-packet heap allocations.
+func ReadDatagramCapsuleScratch(r io.Reader, scratch *[8]byte) (rawBuf []byte, payload []byte, err error) {
+	if scratch == nil {
+		var tmp [8]byte
+		scratch = &tmp
+	}
 	for {
-		capsuleType, err := readCapsuleVarint(r)
+		capsuleType, err := readCapsuleVarint(r, scratch)
 		if err != nil {
 			return nil, nil, err
 		}
-		capsuleLen, err := readCapsuleVarint(r)
+		capsuleLen, err := readCapsuleVarint(r, scratch)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, nil, io.ErrUnexpectedEOF
@@ -104,18 +130,28 @@ func ReadDatagramCapsule(r io.Reader) (rawBuf []byte, payload []byte, err error)
 	}
 }
 
-// capsuleEncodedLen returns the wire length of a DATAGRAM capsule carrying a
+// CapsuleEncodedLen returns the wire length of a DATAGRAM capsule carrying a
 // payload of payloadLen bytes with context ID 0.
-func capsuleEncodedLen(payloadLen int) int {
+func CapsuleEncodedLen(payloadLen int) int {
 	valueLen := 1 + payloadLen
 	return 1 + quicvarint.Len(uint64(valueLen)) + valueLen
 }
 
-func appendDatagramCapsule(dst []byte, payload []byte) []byte {
+// AppendDatagramCapsule appends payload encoded as an RFC 9297 DATAGRAM
+// capsule (context ID 0) to dst and returns the extended slice.
+func AppendDatagramCapsule(dst []byte, payload []byte) []byte {
 	dst = append(dst, byte(capsuleTypeDatagram))
 	dst = quicvarint.Append(dst, uint64(1+len(payload)))
 	dst = append(dst, 0) // RFC 9298 context ID 0
 	return append(dst, payload...)
+}
+
+func capsuleEncodedLen(payloadLen int) int {
+	return CapsuleEncodedLen(payloadLen)
+}
+
+func appendDatagramCapsule(dst []byte, payload []byte) []byte {
+	return AppendDatagramCapsule(dst, payload)
 }
 
 // WriteDatagramCapsule encodes payload as an RFC 9297 DATAGRAM capsule with

@@ -66,10 +66,9 @@ type h3ConnSlot struct {
 	closeUnderlay func()
 	rotateAt      time.Time
 
-	mu       sync.Mutex
-	refs     int64
-	draining bool
-	closed   bool
+	refs     atomic.Int64 // mutated under Client.mu; read atomically by activeRefs
+	draining bool         // guarded by Client.mu
+	closed   bool         // guarded by Client.mu
 }
 
 func (s *h3ConnSlot) isDead() bool {
@@ -81,10 +80,7 @@ func (s *h3ConnSlot) shouldRotate(now time.Time) bool {
 }
 
 func (s *h3ConnSlot) activeRefs() int64 {
-	s.mu.Lock()
-	n := s.refs
-	s.mu.Unlock()
-	return n
+	return s.refs.Load()
 }
 
 func (s *h3ConnSlot) closeNow() {
@@ -125,6 +121,7 @@ type Client struct {
 	// value, empty when authentication is disabled. connectHeader and
 	// connectUDPHeader are pre-built immutable headers reused across requests.
 	proxyAuth        string
+	authErr          error
 	connectHeader    http.Header
 	connectUDPHeader http.Header
 
@@ -222,10 +219,16 @@ func WithAuthority(authority string) Option {
 // empty disables authentication (the default).
 func WithBasicAuth(username, password string) Option {
 	return func(c *Client) {
-		if username == "" && password == "" {
-			c.proxyAuth = ""
+		if strings.Contains(username, ":") {
+			c.authErr = errors.New("masque: basic auth username must not contain ':'")
 			return
 		}
+		if username == "" && password == "" {
+			c.proxyAuth = ""
+			c.authErr = nil
+			return
+		}
+		c.authErr = nil
 		c.proxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	}
 }
@@ -389,6 +392,9 @@ func NewClient(addr string, sni string, allowInsecure bool, opts ...Option) (*Cl
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.authErr != nil {
+		return nil, c.authErr
+	}
 	c.connectUDPHeader = http.Header{
 		"capsule-protocol": []string{"?1"},
 	}
@@ -461,6 +467,9 @@ func (c *Client) ensureConn(ctx context.Context) (*http3.ClientConn, error) {
 // Callers must pair every non-nil slot with releaseSlot.
 func (c *Client) acquireConn(ctx context.Context) (*h3ConnSlot, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
@@ -475,9 +484,7 @@ func (c *Client) acquireConn(ctx context.Context) (*h3ConnSlot, error) {
 				toClose = c.retireSlotLocked(c.active, false)
 			default:
 				slot := c.active
-				slot.mu.Lock()
-				slot.refs++
-				slot.mu.Unlock()
+				slot.refs.Add(1)
 				c.mu.Unlock()
 				return slot, nil
 			}
@@ -530,9 +537,7 @@ func (c *Client) acquireConn(ctx context.Context) (*h3ConnSlot, error) {
 			if c.active != nil {
 				discard = c.retireSlotLocked(c.active, c.active.isDead())
 			}
-			slot.mu.Lock()
-			slot.refs = 1
-			slot.mu.Unlock()
+			slot.refs.Store(1)
 			c.active = slot
 		}
 		offer.err = err
@@ -645,13 +650,11 @@ func (c *Client) retireSlotLocked(slot *h3ConnSlot, forceClose bool) *h3ConnSlot
 	if c.active == slot {
 		c.active = nil
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
 	if slot.closed {
 		return nil
 	}
 	slot.draining = true
-	if forceClose || slot.refs == 0 {
+	if forceClose || slot.refs.Load() == 0 {
 		slot.closed = true
 		delete(c.draining, slot)
 		return slot
@@ -675,14 +678,11 @@ func (c *Client) releaseSlot(slot *h3ConnSlot) {
 		return
 	}
 	c.mu.Lock()
-	slot.mu.Lock()
-	slot.refs--
-	shouldClose := slot.refs == 0 && slot.draining && !slot.closed
+	shouldClose := slot.refs.Add(-1) == 0 && slot.draining && !slot.closed
 	if shouldClose {
 		slot.closed = true
 		delete(c.draining, slot)
 	}
-	slot.mu.Unlock()
 	c.mu.Unlock()
 	if shouldClose {
 		slot.closeNow()
@@ -696,32 +696,32 @@ func (c *Client) releaseSlot(slot *h3ConnSlot) {
 func (c *Client) openRequestStream(ctx context.Context) (http3.RequestStream, *h3ConnSlot, error) {
 	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		slot, err := c.acquireConn(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
 		var str http3.RequestStream
-		if opener, ok := any(slot.h3conn).(tryRequestStreamOpener); ok {
-			str, err = opener.TryOpenRequestStream()
-		} else if slot.activeRefs() > 1 {
-			probeCtx, cancelProbe := context.WithTimeout(ctx, streamLimitProbeTO)
-			str, err = slot.h3conn.OpenRequestStream(probeCtx)
-			cancelProbe()
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				c.retireSlot(slot, false)
-				c.releaseSlot(slot)
-				continue
+		if slot.activeRefs() > 1 {
+			if opener, ok := any(slot.h3conn).(tryRequestStreamOpener); ok {
+				str, err = opener.TryOpenRequestStream()
+			} else {
+				probeCtx, cancelProbe := context.WithTimeout(ctx, streamLimitProbeTO)
+				str, err = slot.h3conn.OpenRequestStream(probeCtx)
+				cancelProbe()
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					c.retireSlot(slot, false)
+					c.releaseSlot(slot)
+					continue
+				}
 			}
 		} else {
 			str, err = slot.h3conn.OpenRequestStream(ctx)
 		}
 		if err == nil {
 			return str, slot, nil
-		}
-		if isStreamLimitErr(err) {
-			c.retireSlot(slot, false)
-			c.releaseSlot(slot)
-			continue
 		}
 		if errors.Is(err, quic.Err0RTTRejected) {
 			retry := c.abandonEarlyData(slot, err)
@@ -733,6 +733,11 @@ func (c *Client) openRequestStream(ctx context.Context) (http3.RequestStream, *h
 		}
 		if attempt < maxAttempts-1 && slot.isDead() {
 			c.retireSlot(slot, true)
+			c.releaseSlot(slot)
+			continue
+		}
+		if isStreamLimitErr(err) {
+			c.retireSlot(slot, false)
 			c.releaseSlot(slot)
 			continue
 		}
@@ -850,9 +855,6 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		for attempt := 0; ; attempt++ {
 			str, slot, err := c.openRequestStream(ctx)
 			if err != nil {
-				if attempt == 0 && ctx.Err() == nil && c.abandonEarlyData(nil, err) {
-					continue
-				}
 				return nil, err
 			}
 			stop := context.AfterFunc(ctx, func() {
@@ -946,12 +948,10 @@ func (c *Client) Close() error {
 		}
 	}
 	for s := range c.draining {
-		s.mu.Lock()
 		if !s.closed {
 			s.closed = true
 			toClose = append(toClose, s)
 		}
-		s.mu.Unlock()
 		delete(c.draining, s)
 	}
 	c.dialing = nil

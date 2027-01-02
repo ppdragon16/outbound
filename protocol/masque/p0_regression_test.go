@@ -45,6 +45,10 @@ func (m *mockDatagramStream) SendDatagram(b []byte) error {
 func (m *mockDatagramStream) CancelRead(quic.StreamErrorCode)  { m.canceled.Store(true) }
 func (m *mockDatagramStream) CancelWrite(quic.StreamErrorCode) { m.canceled.Store(true) }
 
+type countingReleaser struct{ released *atomic.Int64 }
+
+func (r countingReleaser) ReleaseDatagram([]byte) { r.released.Add(1) }
+
 func TestPacketConnCloseConcurrentWithFlowReadLoopNoPanicAndReleasesBuffers(t *testing.T) {
 	target := netip.MustParseAddrPort("1.1.1.1:53")
 	for iter := 0; iter < 50; iter++ {
@@ -70,10 +74,10 @@ func TestPacketConnCloseConcurrentWithFlowReadLoopNoPanicAndReleasesBuffers(t *t
 			},
 		}
 		flow := &udpFlow{
-			target:  target,
-			udpAddr: net.UDPAddrFromAddrPort(target),
-			str:     str,
-			release: func([]byte) { released.Add(1) },
+			target:   target,
+			udpAddr:  net.UDPAddrFromAddrPort(target),
+			str:      str,
+			releaser: countingReleaser{released: &released},
 		}
 
 		pc.mu.Lock()
@@ -133,10 +137,10 @@ func TestFlowReadLoopNilReleaseDoesNotPanic(t *testing.T) {
 		},
 	}
 	flow := &udpFlow{
-		target:  target,
-		udpAddr: net.UDPAddrFromAddrPort(target),
-		str:     str,
-		release: nil, // explicitly nil as when stream does not implement ReleaseDatagram
+		target:   target,
+		udpAddr:  net.UDPAddrFromAddrPort(target),
+		str:      str,
+		releaser: nil, // explicitly nil as when stream does not implement ReleaseDatagram
 	}
 
 	pc.mu.Lock()
@@ -170,10 +174,10 @@ func TestFlowReadLoopNilReleaseDoesNotPanic(t *testing.T) {
 		},
 	}
 	flow2 := &udpFlow{
-		target:  target,
-		udpAddr: net.UDPAddrFromAddrPort(target),
-		str:     str2,
-		release: nil,
+		target:   target,
+		udpAddr:  net.UDPAddrFromAddrPort(target),
+		str:      str2,
+		releaser: nil,
 	}
 	pc2.mu.Lock()
 	pc2.flows[target] = flow2

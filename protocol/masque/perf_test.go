@@ -482,7 +482,7 @@ func TestContextDatagramSenderAndDisableCompression(t *testing.T) {
 		str:    spy,
 	}
 	if sc, ok := flow.str.(contextDatagramSender); ok {
-		flow.sendCtx = sc.SendDatagramWithContextID
+		flow.sendCtx = sc
 	}
 	pctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -595,7 +595,6 @@ func TestErr0RTTRejectedDuringOpenRequestStreamRetiresSlot(t *testing.T) {
 			closed.Store(true)
 			sCancel()
 		},
-		refs: 0,
 	}
 	poisoned.qconn = &fakeEarlyRejectConn{ctx: sCtx, cancel: sCancel}
 	// First check abandonEarlyData when c.zeroRTT is already false.
@@ -995,5 +994,155 @@ func TestUDPFlowSlotReclaimedAfterRotation(t *testing.T) {
 	c.mu.Unlock()
 	if drainingAfter != 0 {
 		t.Fatalf("expected draining slot reclaimed after pc1.Close(), got %d", drainingAfter)
+	}
+}
+
+func TestWithBasicAuthRejectsColonInUsername(t *testing.T) {
+	if _, err := NewClient("127.0.0.1:443", "masque.test", true, WithBasicAuth("a:b", "pass")); err == nil {
+		t.Fatal("expected error for colon in Basic Auth username")
+	}
+}
+
+func TestOpenRequestStreamCanceledContextPreservesActiveSlot(t *testing.T) {
+	proxyAddr := startH3Proxy(t)
+	c := newTestClient(t, proxyAddr)
+	slot, err := c.acquireConn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.releaseSlot(slot)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := c.openRequestStream(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("openRequestStream(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	c.mu.Lock()
+	active := c.active
+	draining := len(c.draining)
+	c.mu.Unlock()
+	if active != slot || slot.closed || slot.draining || draining != 0 {
+		t.Fatalf("canceled caller disturbed healthy active slot (same=%v closed=%v draining=%v drainingLen=%d)",
+			active == slot, slot.closed, slot.draining, draining)
+	}
+}
+
+func TestH3SettingsDatagramDisabledRoutesFirstPacketViaCapsule(t *testing.T) {
+	var sawH3Datagram atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Proto != connectUDPProtocol {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Capsule-Protocol", "?1")
+		w.WriteHeader(http.StatusOK)
+		str := w.(http3.HTTPStreamer).HTTPStream()
+		go func() {
+			if _, err := str.ReceiveDatagram(r.Context()); err == nil {
+				sawH3Datagram.Store(true)
+			}
+		}()
+		for {
+			rawBuf, payload, err := ReadDatagramCapsule(str)
+			if err != nil {
+				return
+			}
+			werr := WriteDatagramCapsule(str, payload)
+			pool.PutBuffer(rawBuf)
+			if werr != nil {
+				return
+			}
+		}
+	})
+	// QUIC enables transport datagrams while HTTP/3 advertises SETTINGS_H3_DATAGRAM=0.
+	srv := &http3.Server{
+		Handler:         handler,
+		TLSConfig:       &utls.Config{Certificates: []utls.Certificate{selfSignedCert(t)}},
+		EnableDatagrams: false,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(udpConn)
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = udpConn.Close()
+	})
+
+	c := newTestClient(t, udpConn.LocalAddr().String())
+	slot, err := c.acquireConn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slot.h3conn.ReceivedSettings():
+	case <-time.After(3 * time.Second):
+		c.releaseSlot(slot)
+		t.Fatal("timed out waiting for peer SETTINGS")
+	}
+	c.releaseSlot(slot)
+
+	pc, err := c.ListenPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.12:53"))
+	if _, err := pc.WriteTo([]byte("first-pkt"), target); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 256)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if string(buf[:n]) != "first-pkt" {
+		t.Fatalf("echo = %q, want %q", buf[:n], "first-pkt")
+	}
+	if sawH3Datagram.Load() {
+		t.Fatal("client sent forbidden H3 DATAGRAM when peer advertised SETTINGS_H3_DATAGRAM=0")
+	}
+}
+
+func TestOversizedCapsuleFallbackRequiresCapsuleProtocolHeader(t *testing.T) {
+	proxyAddr := startH3Proxy(t) // responds 200 OK without Capsule-Protocol: ?1
+	c := newTestClient(t, proxyAddr, WithCapsuleFallback())
+	pc, err := c.ListenPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	_, err = pc.WriteTo(make([]byte, maxDatagramSize+10), net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.13:53")))
+	if err == nil {
+		t.Fatal("expected oversized datagram to be dropped when peer omitted Capsule-Protocol: ?1")
+	}
+}
+
+func TestReadDatagramCapsuleScratchZeroAllocs(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x42}, 128) // >=63B exercises 2-byte length varint
+	wire := AppendDatagramCapsule(nil, payload)
+	// Warm the pool class first.
+	warm := pool.GetBuffer(1 + len(payload))
+	pool.PutBuffer(warm)
+
+	var reader bytes.Reader
+	var scratch [8]byte
+	allocs := testing.AllocsPerRun(200, func() {
+		reader.Reset(wire)
+		raw, got, err := ReadDatagramCapsuleScratch(&reader, &scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(payload) {
+			t.Fatalf("len = %d, want %d", len(got), len(payload))
+		}
+		pool.PutBuffer(raw)
+	})
+	if allocs != 0 {
+		t.Fatalf("ReadDatagramCapsuleScratch allocs = %v, want 0", allocs)
 	}
 }

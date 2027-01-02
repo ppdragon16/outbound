@@ -78,6 +78,22 @@ func TestParseMasqueURLBasicAuth(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reject_colon_in_username", func(t *testing.T) {
+		if _, _, err := NewMasque("masque://a%3Ab:pass@proxy.example.com:443"); err == nil {
+			t.Fatal("expected error for colon in basic auth username")
+		}
+	})
+
+	t.Run("redact_credentials_on_url_parse_error", func(t *testing.T) {
+		_, _, err := NewMasque("masque://alice:supersecret%zz@proxy.example.com:443")
+		if err == nil {
+			t.Fatal("expected error for malformed percent-escape in password")
+		}
+		if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "alice") {
+			t.Fatalf("parse error leaked credentials: %v", err)
+		}
+	})
 }
 
 func TestDialerBasicAuthEndToEnd(t *testing.T) {
