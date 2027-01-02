@@ -24,11 +24,7 @@ type argon2Block [argon2BlockLen]uint64
 
 type argon2Scratch struct {
 	b          [argon2Memory]argon2Block
-	addresses  argon2Block
-	in         argon2Block
-	zero       argon2Block
 	tmp        argon2Block
-	blockBuf   [1024]byte
 	extractBuf [4 + 1024]byte
 	h0         [blake2b.Size + 8]byte
 	firstIn    [4 + blake2b.Size + 8]byte
@@ -38,12 +34,30 @@ var argon2ScratchPool = sync.Pool{
 	New: func() any { return new(argon2Scratch) },
 }
 
+// argon2Slice1Offsets holds the input-independent Argon2i reference block
+// offsets for the only populated Argon2i slice (n=0, slice=1) at fixed
+// parameters (time=3, memory=8, threads=1).
+var argon2Slice1Offsets [argon2Segments]uint32
+
+func init() {
+	var in, addresses, zero, tmp argon2Block
+	in[0] = 0
+	in[1] = 0
+	in[2] = 1
+	in[3] = argon2Memory
+	in[4] = argon2Time
+	in[5] = argon2ModeID
+	in[6] = 1
+	argon2ProcessBlock(&addresses, &in, &zero, &tmp, false)
+	argon2ProcessBlock(&addresses, &addresses, &zero, &tmp, false)
+	for index := uint32(0); index < argon2Segments; index++ {
+		argon2Slice1Offsets[index] = argon2IndexAlpha(addresses[index], 0, 1, index)
+	}
+}
+
 func (s *argon2Scratch) reset() {
 	clear(s.b[:])
-	clear(s.addresses[:])
-	clear(s.in[:])
 	clear(s.tmp[:])
-	clear(s.blockBuf[:])
 	clear(s.extractBuf[:])
 	clear(s.h0[:])
 	clear(s.firstIn[:])
@@ -56,55 +70,37 @@ func argon2id3x8(psk, salt []byte) [16]byte {
 	s := argon2ScratchPool.Get().(*argon2Scratch)
 	argon2InitHash(&s.h0, psk, salt)
 
-	// Fill lane 0 initial blocks 0 and 1.
+	// Reuse s.extractBuf[4:] as the 1024-byte output buffer during initial block
+	// fill (its lifetime does not overlap with final key extraction).
+	blockBuf := (*[1024]byte)(s.extractBuf[4:])
 	binary.LittleEndian.PutUint32(s.h0[blake2b.Size+4:], 0)
 	for j := uint32(0); j < 2; j++ {
 		binary.LittleEndian.PutUint32(s.h0[blake2b.Size:], j)
-		blake2bHash1024(&s.blockBuf, &s.h0, &s.firstIn)
+		blake2bHash1024(blockBuf, &s.h0, &s.firstIn)
 		for i := range s.b[j] {
-			s.b[j][i] = binary.LittleEndian.Uint64(s.blockBuf[i*8:])
+			s.b[j][i] = binary.LittleEndian.Uint64(blockBuf[i*8:])
 		}
 	}
 
 	for n := uint32(0); n < argon2Time; n++ {
+		xor := n > 0
 		for slice := uint32(0); slice < argon2SyncPoints; slice++ {
-			argon2i := n == 0 && slice < argon2SyncPoints/2
-			if argon2i {
-				clear(s.in[:])
-				s.in[0] = uint64(n)
-				s.in[1] = 0
-				s.in[2] = uint64(slice)
-				s.in[3] = argon2Memory
-				s.in[4] = argon2Time
-				s.in[5] = argon2ModeID
-			}
-			index := uint32(0)
 			if n == 0 && slice == 0 {
-				index = 2
-				s.in[6]++
-				argon2ProcessBlock(&s.addresses, &s.in, &s.zero, &s.tmp, false)
-				argon2ProcessBlock(&s.addresses, &s.addresses, &s.zero, &s.tmp, false)
+				continue
 			}
-			offset := slice*argon2Segments + index
-			for index < argon2Segments {
+			offset := slice * argon2Segments
+			for index := uint32(0); index < argon2Segments; index++ {
 				prev := offset - 1
-				if index == 0 && slice == 0 {
-					prev += argon2Lanes
+				if offset == 0 {
+					prev = argon2Lanes - 1
 				}
-				var randVal uint64
-				if argon2i {
-					if index%argon2BlockLen == 0 {
-						s.in[6]++
-						argon2ProcessBlock(&s.addresses, &s.in, &s.zero, &s.tmp, false)
-						argon2ProcessBlock(&s.addresses, &s.addresses, &s.zero, &s.tmp, false)
-					}
-					randVal = s.addresses[index%argon2BlockLen]
+				var newOffset uint32
+				if n == 0 && slice == 1 {
+					newOffset = argon2Slice1Offsets[index]
 				} else {
-					randVal = s.b[prev][0]
+					newOffset = argon2IndexAlpha(s.b[prev][0], n, slice, index)
 				}
-				newOffset := argon2IndexAlpha(randVal, n, slice, index)
-				argon2ProcessBlock(&s.b[offset], &s.b[prev], &s.b[newOffset], &s.tmp, true)
-				index++
+				argon2ProcessBlock(&s.b[offset], &s.b[prev], &s.b[newOffset], &s.tmp, xor)
 				offset++
 			}
 		}

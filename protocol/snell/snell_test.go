@@ -3985,6 +3985,7 @@ func TestArgon2id3x8MatchesXCrypto(t *testing.T) {
 		psk  []byte
 		salt []byte
 	}{
+		{"both_empty", nil, nil},
 		{"empty_psk", nil, salt16},
 		{"1b_psk", []byte("a"), salt16},
 		{"12b_psk", []byte("0123456789ab"), salt16},
@@ -3992,6 +3993,9 @@ func TestArgon2id3x8MatchesXCrypto(t *testing.T) {
 		{"32b_psk", bytes.Repeat([]byte("k"), 32), salt16},
 		{"64b_psk", bytes.Repeat([]byte("z"), 64), salt16},
 		{"255b_psk", bytes.Repeat([]byte{0xa5}, 255), salt16},
+		{"total_511_boundary", bytes.Repeat([]byte{0x11}, 455), salt16},
+		{"total_512_boundary", bytes.Repeat([]byte{0x22}, 456), salt16},
+		{"total_513_boundary", bytes.Repeat([]byte{0x33}, 457), salt16},
 		{"500b_psk_fallback", bytes.Repeat([]byte{0x5a}, 500), salt16},
 		{"short_salt", []byte("test-psk-123456"), []byte{1, 2, 3, 4}},
 		{"empty_salt", []byte("test-psk-123456"), nil},
